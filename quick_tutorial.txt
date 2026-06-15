@@ -1,0 +1,13 @@
+set up a virtual environment for python using python -m venv .venv, then .\.venv\Scripts\Activate.ps1  . Then download the requirements.txt file using the pip install -r requirements.txt command
+
+The following are example commands that you can run in order to test what I've built :
+
+
+python -m stac.cli --bbox 24.90 35.15 25.40 35.50 --start-date 2026-03-02 --end-date 2026-03-02 --collections sentinel-1-grd --assets VV VH --s3-download --download-dir output/downloads
+python -m stac.cli --bbox 24.563219 35.279150 24.573219 35.289150 --start-date 2026-03-05 --end-date 2026-03-05 --collections sentinel-2-l1c --assets B02 B03 B04 B08 --s3-download --download-dir output/downloads
+python -m stac.cli --bbox 23.30 34.80 26.40 35.80 --start-date 2026-03-01 --end-date 2026-03-01 --collections sentinel-3-olci-1-efr-ntc --s3-download --download-dir output/downloads
+
+
+python -m stac.cli --bbox 23.30 34.80 26.40 35.80 --start-date 2026-03-01 --end-date 2026-03-10 --collections sentinel-3-olci-1-efr-ntc --simple-by-date  
+
+python -m stac.cli --bbox 24.90 35.15 25.40 35.50 --start-date 2026-03-01 --end-date 2026-03-10 --collections sentinel-2-l1c --assets B04(normal mode)
