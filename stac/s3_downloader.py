@@ -256,6 +256,8 @@ def should_keep_sentinel_2_object(key: str) -> bool:
     filename = Path(lowered).name
     if filename.startswith("tci_") or "_tci_" in filename:
         return False
+    if "_pvi." in filename or filename.endswith("pvi.jp2") or filename.endswith("pvi.tif"):
+        return False
 
     # Main imagery and masks.
     if "/granule/" in lowered and "/img_data/" in lowered:

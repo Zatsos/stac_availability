@@ -145,6 +145,11 @@ def parse_args() -> argparse.Namespace:
     action="store_true",
     help="Keep original JP2 files after successful GeoTIFF conversion.",
     )
+    parser.add_argument(
+    "--clip-to-bbox",
+    action="store_true",
+    help="Clip converted GeoTIFF rasters to the requested bbox and delete full-size raster intermediates.",
+    )
     return parser.parse_args()
 
 
@@ -164,6 +169,8 @@ def main() -> None:
             limit=args.limit,
             convert_to_geotiff=not args.no_geotiff_conversion,
             delete_source_jp2=not args.keep_jp2,
+            clip_to_bbox=args.clip_to_bbox,
+            delete_full_raster_after_clip=True,
         )
 
         print(json.dumps(result["counts"], indent=2, ensure_ascii=False))
@@ -202,7 +209,17 @@ def main() -> None:
                         ensure_ascii=False,
                     )
                 )
-
+            if args.clip_to_bbox:
+                print("\nBBox clipping counts:")
+                print(
+                    json.dumps(
+                        result.get("clip_counts", {}),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                print("\nClip metadata:")
+                print(f"- {result.get('clip_metadata_path')}")                
         return
     
     if args.simple_by_date:

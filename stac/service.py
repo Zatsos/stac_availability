@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 from typing import Any
-from stac.geotiff_converter import convert_download_results_to_geotiffs
+
 from stac.client import search_stac_items
+from stac.geotiff_converter import convert_download_results_to_geotiffs
 from stac.parser import normalize_stac_items
-from stac.validation import validate_availability_request
+from stac.raster_clipper import (
+    clip_conversion_results_to_bbox,
+    write_clip_metadata,
+)
 from stac.s3_downloader import build_s3_download_manifest, download_manifest
+from stac.validation import validate_availability_request
+
 
 def group_availability(
     records: list[dict[str, Any]],
@@ -172,9 +178,7 @@ def get_available_dates(
     limit: int = 100,
 ) -> dict[str, Any]:
     """
-    Main service function.
-
-    This is the function the future team pipeline should call.
+    Main service function for checking STAC availability.
     """
     validate_availability_request(
         bbox=bbox,
@@ -217,6 +221,7 @@ def get_available_dates(
         "grouped": grouped,
     }
 
+
 def get_available_assets_by_date(
     bbox: list[float],
     start_date: str,
@@ -229,49 +234,12 @@ def get_available_assets_by_date(
 ) -> dict[str, list[str]]:
     """
     Return a simplified dictionary of available assets by date.
-    This function is an adapter around get_available_dates(...).
-    It is intended for the specific requirement:
-        Input:
-            bbox
-            timeframe
-            mission/product type
-        Output:
-            {
-                "2026-03-03": ["B02", "B03", "B04", "B08"],
-                "2026-03-05": ["B02", "B03", "B04", "B08"],
-            }
 
-    Args:
-        bbox:
-            Bounding box in EPSG:4326:
-            [min_lon, min_lat, max_lon, max_lat]
-        start_date:
-            Start date in YYYY-MM-DD format.
-        end_date:
-            End date in YYYY-MM-DD format.
-        collection:
-            Single STAC collection/product type, for example:
-            "sentinel-2-l1c"
-            "sentinel-1-grd"
-            "sentinel-1-slc"
-        requested_assets:
-            Optional requested bands/channels/assets.
-            If provided, the output values contain only the available requested assets.
-            If not provided, the output values contain all available catalogue assets.
-        include_processing_assets:
-            If True, include available processing assets such as DATAMASK
-            when they were requested.
-        use_datetime:
-            If False, keys are date-only:
-                "2026-03-03"
-            If True, keys are acquisition datetimes:
-                "2026-03-03T09:20:31.025000Z"
-        limit:
-            STAC page size.
-    Returns:
-        Dictionary where:
-            key   = date or datetime
-            value = sorted list of available assets
+    Example:
+        {
+            "2026-03-03": ["B02", "B03", "B04", "B08"],
+            "2026-03-05": ["B02", "B03", "B04", "B08"],
+        }
     """
     result = get_available_dates(
         bbox=bbox,
@@ -317,6 +285,7 @@ def get_available_assets_by_date(
         for key, values in sorted(output.items())
     }
 
+
 def download_available_assets_from_s3(
     bbox: list[float],
     start_date: str,
@@ -329,11 +298,12 @@ def download_available_assets_from_s3(
     limit: int = 100,
     convert_to_geotiff: bool = True,
     delete_source_jp2: bool = True,
+    clip_to_bbox: bool = False,
+    delete_full_raster_after_clip: bool = True,
 ) -> dict[str, Any]:
     """
-    Search STAC, build an S3 download manifest, and optionally download assets.
-
-    This function uses raw STAC item assets, not normalized/conceptual assets.
+    Search STAC, build an S3 download manifest, optionally download files,
+    convert JP2 rasters to GeoTIFF, and optionally clip GeoTIFFs to bbox.
     """
     validate_availability_request(
         bbox=bbox,
@@ -369,6 +339,8 @@ def download_available_assets_from_s3(
             "overwrite": overwrite,
             "convert_to_geotiff": convert_to_geotiff,
             "delete_source_jp2": delete_source_jp2,
+            "clip_to_bbox": clip_to_bbox,
+            "delete_full_raster_after_clip": delete_full_raster_after_clip,
         },
         "counts": {
             "raw_items": len(raw_items),
@@ -379,6 +351,11 @@ def download_available_assets_from_s3(
 
     if dry_run:
         result["download_results"] = []
+        result["download_counts"] = {}
+        result["conversion_results"] = []
+        result["conversion_counts"] = {}
+        result["clip_results"] = []
+        result["clip_counts"] = {}
         return result
 
     download_results = download_manifest(
@@ -388,13 +365,17 @@ def download_available_assets_from_s3(
 
     result["download_results"] = download_results
     result["download_counts"] = {
-        "downloaded": sum(1 for row in download_results if row["status"] == "downloaded"),
+        "downloaded": sum(
+            1 for row in download_results if row["status"] == "downloaded"
+        ),
         "skipped_existing": sum(
             1 for row in download_results if row["status"] == "skipped_existing"
         ),
-        "failed": sum(1 for row in download_results if row["status"] == "failed"),
+        "failed": sum(
+            1 for row in download_results if row["status"] == "failed"
+        ),
     }
-    
+
     if convert_to_geotiff:
         conversion_results = convert_download_results_to_geotiffs(
             download_results=download_results,
@@ -414,14 +395,71 @@ def download_available_assets_from_s3(
                 1 for row in conversion_results if row["status"] == "skipped_not_jp2"
             ),
             "skipped_download_failed": sum(
-                1 for row in conversion_results if row["status"] == "skipped_download_failed"
+                1
+                for row in conversion_results
+                if row["status"] == "skipped_download_failed"
             ),
             "failed": sum(
                 1 for row in conversion_results if row["status"] == "failed"
             ),
         }
     else:
+        conversion_results = []
         result["conversion_results"] = []
         result["conversion_counts"] = {}
+
+    if clip_to_bbox:
+        if not convert_to_geotiff:
+            result["clip_results"] = []
+            result["clip_metadata_path"] = None
+            result["clip_counts"] = {
+                "clipped": 0,
+                "skipped_existing": 0,
+                "skipped_not_converted": 0,
+                "skipped_not_geotiff": 0,
+                "failed": 1,
+                "reason": "clip_to_bbox requires GeoTIFF conversion to be enabled",
+            }
+            return result
+
+        clip_results = clip_conversion_results_to_bbox(
+            conversion_results=conversion_results,
+            bbox=bbox,
+            overwrite=overwrite,
+            delete_source=delete_full_raster_after_clip,
+        )
+
+        clip_metadata_path = write_clip_metadata(
+            output_dir=output_dir,
+            bbox=bbox,
+            collections=collections,
+            start_date=start_date,
+            end_date=end_date,
+            clip_results=clip_results,
+        )
+
+        result["clip_results"] = clip_results
+        result["clip_metadata_path"] = str(clip_metadata_path)
+        result["clip_counts"] = {
+            "clipped": sum(
+                1 for row in clip_results if row["status"] == "clipped"
+            ),
+            "skipped_existing": sum(
+                1 for row in clip_results if row["status"] == "skipped_existing"
+            ),
+            "skipped_not_converted": sum(
+                1 for row in clip_results if row["status"] == "skipped_not_converted"
+            ),
+            "skipped_not_geotiff": sum(
+                1 for row in clip_results if row["status"] == "skipped_not_geotiff"
+            ),
+            "failed": sum(
+                1 for row in clip_results if row["status"] == "failed"
+            ),
+        }
+    else:
+        result["clip_results"] = []
+        result["clip_metadata_path"] = None
+        result["clip_counts"] = {}
 
     return result
