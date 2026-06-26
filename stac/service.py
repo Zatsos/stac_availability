@@ -5,13 +5,18 @@ from typing import Any
 from stac.client import search_stac_items
 from stac.geotiff_converter import convert_download_results_to_geotiffs
 from stac.parser import normalize_stac_items
+
+from stac.s3_downloader import build_s3_download_manifest, download_manifest
+from stac.validation import validate_availability_request
 from stac.raster_clipper import (
     clip_conversion_results_to_bbox,
     write_clip_metadata,
 )
-from stac.s3_downloader import build_s3_download_manifest, download_manifest
-from stac.validation import validate_availability_request
-
+from stac.netcdf_clipper import (
+    clip_download_results_to_netcdf_bbox,
+    summarize_netcdf_clip_results,
+    write_netcdf_clip_metadata,
+)
 
 def group_availability(
     records: list[dict[str, Any]],
@@ -168,6 +173,28 @@ def build_summary(
 
     return summary
 
+def summarize_clip_results(
+    clip_results: list[dict[str, Any]],
+) -> dict[str, int]:
+    """
+    Summarize raster clipping result statuses.
+    """
+    statuses = [
+        "clipped",
+        "skipped_existing",
+        "skipped_not_converted",
+        "skipped_not_geotiff",
+        "skipped_download_failed",
+        "failed",
+    ]
+
+    summary = {status: 0 for status in statuses}
+
+    for row in clip_results:
+        status = row.get("status", "unknown")
+        summary[status] = summary.get(status, 0) + 1
+
+    return summary
 
 def get_available_dates(
     bbox: list[float],
@@ -409,7 +436,28 @@ def download_available_assets_from_s3(
         result["conversion_counts"] = {}
 
     if clip_to_bbox:
-        if not convert_to_geotiff:
+        # Sentinel-2 / JP2-derived GeoTIFF clipping.
+        if convert_to_geotiff:
+            clip_results = clip_conversion_results_to_bbox(
+                conversion_results=conversion_results,
+                bbox=bbox,
+                overwrite=overwrite,
+                delete_source=delete_full_raster_after_clip,
+            )
+
+            clip_metadata_path = write_clip_metadata(
+                output_dir=output_dir,
+                bbox=bbox,
+                collections=collections,
+                start_date=start_date,
+                end_date=end_date,
+                clip_results=clip_results,
+            )
+
+            result["clip_results"] = clip_results
+            result["clip_metadata_path"] = str(clip_metadata_path)
+            result["clip_counts"] = summarize_clip_results(clip_results)
+        else:
             result["clip_results"] = []
             result["clip_metadata_path"] = None
             result["clip_counts"] = {
@@ -418,48 +466,44 @@ def download_available_assets_from_s3(
                 "skipped_not_converted": 0,
                 "skipped_not_geotiff": 0,
                 "failed": 1,
-                "reason": "clip_to_bbox requires GeoTIFF conversion to be enabled",
             }
-            return result
 
-        clip_results = clip_conversion_results_to_bbox(
-            conversion_results=conversion_results,
+        # Sentinel-3 NetCDF clipping.
+        netcdf_clip_results = clip_download_results_to_netcdf_bbox(
+            download_results=download_results,
             bbox=bbox,
             overwrite=overwrite,
-            delete_source=delete_full_raster_after_clip,
+            delete_source=True,
+            pad_pixels=10,
         )
 
-        clip_metadata_path = write_clip_metadata(
+        netcdf_clip_metadata_path = write_netcdf_clip_metadata(
             output_dir=output_dir,
             bbox=bbox,
             collections=collections,
             start_date=start_date,
             end_date=end_date,
-            clip_results=clip_results,
+            clip_results=netcdf_clip_results,
         )
 
-        result["clip_results"] = clip_results
-        result["clip_metadata_path"] = str(clip_metadata_path)
-        result["clip_counts"] = {
-            "clipped": sum(
-                1 for row in clip_results if row["status"] == "clipped"
-            ),
-            "skipped_existing": sum(
-                1 for row in clip_results if row["status"] == "skipped_existing"
-            ),
-            "skipped_not_converted": sum(
-                1 for row in clip_results if row["status"] == "skipped_not_converted"
-            ),
-            "skipped_not_geotiff": sum(
-                1 for row in clip_results if row["status"] == "skipped_not_geotiff"
-            ),
-            "failed": sum(
-                1 for row in clip_results if row["status"] == "failed"
-            ),
-        }
+        result["netcdf_clip_results"] = netcdf_clip_results
+        result["netcdf_clip_metadata_path"] = str(netcdf_clip_metadata_path)
+        result["netcdf_clip_counts"] = summarize_netcdf_clip_results(
+            netcdf_clip_results
+        )
     else:
         result["clip_results"] = []
         result["clip_metadata_path"] = None
-        result["clip_counts"] = {}
+        result["clip_counts"] = {
+            "clipped": 0,
+            "skipped_existing": 0,
+            "skipped_not_converted": 0,
+            "skipped_not_geotiff": 0,
+            "failed": 0,
+        }
 
-    return result
+        result["netcdf_clip_results"] = []
+        result["netcdf_clip_metadata_path"] = None
+        result["netcdf_clip_counts"] = summarize_netcdf_clip_results([])
+
+    return result    
