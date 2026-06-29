@@ -219,7 +219,23 @@ def main() -> None:
                     )
                 )
                 print("\nClip metadata:")
-                print(f"- {result.get('clip_metadata_path')}")                
+                print(f"- {result.get('clip_metadata_path')}") 
+                print("\nSentinel-3 NetCDF clipping counts:")
+                print(
+                    json.dumps(
+                        result.get("netcdf_clip_counts", {}),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+                print("\nSentinel-3 NetCDF to GeoTIFF counts:")
+                print(
+                    json.dumps(
+                        result.get("netcdf_geotiff_counts", {}),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )               
         return
     
     if args.simple_by_date:

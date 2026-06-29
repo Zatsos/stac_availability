@@ -5,7 +5,10 @@ from typing import Any
 from stac.client import search_stac_items
 from stac.geotiff_converter import convert_download_results_to_geotiffs
 from stac.parser import normalize_stac_items
-
+from stac.netcdf_to_geotiff import (
+    convert_netcdf_clip_results_to_geotiffs,
+    summarize_netcdf_geotiff_results,
+)
 from stac.s3_downloader import build_s3_download_manifest, download_manifest
 from stac.validation import validate_availability_request
 from stac.raster_clipper import (
@@ -383,6 +386,8 @@ def download_available_assets_from_s3(
         result["conversion_counts"] = {}
         result["clip_results"] = []
         result["clip_counts"] = {}
+        result["netcdf_geotiff_results"] = []
+        result["netcdf_geotiff_counts"] = {}
         return result
 
     download_results = download_manifest(
@@ -467,8 +472,7 @@ def download_available_assets_from_s3(
                 "skipped_not_geotiff": 0,
                 "failed": 1,
             }
-
-        # Sentinel-3 NetCDF clipping.
+                # Sentinel-3 NetCDF clipping.
         netcdf_clip_results = clip_download_results_to_netcdf_bbox(
             download_results=download_results,
             bbox=bbox,
@@ -491,6 +495,19 @@ def download_available_assets_from_s3(
         result["netcdf_clip_counts"] = summarize_netcdf_clip_results(
             netcdf_clip_results
         )
+
+        # Sentinel-3 clipped NetCDF -> GeoTIFF conversion.
+        netcdf_geotiff_results = convert_netcdf_clip_results_to_geotiffs(
+            netcdf_clip_results=netcdf_clip_results,
+            overwrite=overwrite,
+            delete_source_nc=True,
+        )
+
+        result["netcdf_geotiff_results"] = netcdf_geotiff_results
+        result["netcdf_geotiff_counts"] = summarize_netcdf_geotiff_results(
+            netcdf_geotiff_results
+        )
+
     else:
         result["clip_results"] = []
         result["clip_metadata_path"] = None
@@ -501,9 +518,10 @@ def download_available_assets_from_s3(
             "skipped_not_geotiff": 0,
             "failed": 0,
         }
-
         result["netcdf_clip_results"] = []
         result["netcdf_clip_metadata_path"] = None
         result["netcdf_clip_counts"] = summarize_netcdf_clip_results([])
+        result["netcdf_geotiff_results"] = []
+        result["netcdf_geotiff_counts"] = {}
 
     return result    

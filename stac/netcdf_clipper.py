@@ -745,12 +745,19 @@ def clip_slstr_product_folder(
         suffix = detect_slstr_suffix_for_file(nc_file, suffixes)
 
         if suffix is None:
+            source_deleted = False
+
+            if delete_source and nc_file.exists():
+                nc_file.unlink()
+                source_deleted = True
+
             results.append(
                 {
                     "status": "skipped_no_grid_suffix",
                     "input_path": str(nc_file),
                     "product_dir": str(product_dir),
                     "strategy": "slstr_suffix_grid",
+                    "source_deleted": source_deleted,
                 }
             )
             continue
@@ -758,6 +765,12 @@ def clip_slstr_product_folder(
         window = windows.get(suffix)
 
         if window is None:
+            source_deleted = False
+
+            if delete_source and nc_file.exists():
+                nc_file.unlink()
+                source_deleted = True
+
             results.append(
                 {
                     "status": "skipped_no_bbox_overlap_for_grid",
@@ -765,6 +778,7 @@ def clip_slstr_product_folder(
                     "product_dir": str(product_dir),
                     "strategy": "slstr_suffix_grid",
                     "suffix": suffix,
+                    "source_deleted": source_deleted,
                 }
             )
             continue
