@@ -16,6 +16,11 @@ def is_jp2_file(path: str | Path) -> bool:
     """
     return Path(path).suffix.lower() in {".jp2", ".j2k", ".j2c"}
 
+def is_geotiff_file(path: str | Path) -> bool:
+    """
+    Return True if the path looks like an existing GeoTIFF file.
+    """
+    return Path(path).suffix.lower() in {".tif", ".tiff"}
 
 def build_geotiff_output_path(source_path: str | Path) -> Path:
     """
@@ -132,7 +137,33 @@ def convert_download_results_to_geotiffs(
 
         input_path = result.get("output_path")
 
-        if not input_path or not is_jp2_file(input_path):
+        if not input_path:
+            conversion_results.append(
+                {
+                    "status": "skipped_not_jp2",
+                    "input_path": input_path,
+                    "asset_name": result.get("asset_name"),
+                }
+            )
+            continue
+
+        if is_geotiff_file(input_path):
+            conversion_results.append(
+                {
+                    "status": "converted",
+                    "input_path": input_path,
+                    "output_path": input_path,
+                    "collection": result.get("collection"),
+                    "date": result.get("date"),
+                    "item_id": result.get("item_id"),
+                    "asset_name": result.get("asset_name"),
+                    "source_format": "existing_geotiff",
+                    "source_deleted": False,
+                }
+            )
+            continue
+
+        if not is_jp2_file(input_path):
             conversion_results.append(
                 {
                     "status": "skipped_not_jp2",
