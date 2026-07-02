@@ -330,6 +330,7 @@ def download_available_assets_from_s3(
     delete_source_jp2: bool = True,
     clip_to_bbox: bool = False,
     delete_full_raster_after_clip: bool = True,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """
     Search STAC, build an S3 download manifest, optionally download files,
@@ -393,6 +394,7 @@ def download_available_assets_from_s3(
     download_results = download_manifest(
         manifest=manifest,
         overwrite=overwrite,
+        verbose=verbose,
     )
 
     result["download_results"] = download_results
@@ -413,6 +415,7 @@ def download_available_assets_from_s3(
             download_results=download_results,
             overwrite=overwrite,
             delete_source=delete_source_jp2,
+            verbose=verbose,
         )
 
         result["conversion_results"] = conversion_results
@@ -448,6 +451,7 @@ def download_available_assets_from_s3(
                 bbox=bbox,
                 overwrite=overwrite,
                 delete_source=delete_full_raster_after_clip,
+                verbose=verbose,
             )
 
             clip_metadata_path = write_clip_metadata(

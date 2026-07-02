@@ -19,9 +19,145 @@ from stac.service import (
 )
 
 
+_CLI_EPILOG = r"""
+SUPPORTED COLLECTIONS
+─────────────────────
+  Sentinel-1 (SAR radar — downloaded as GeoTIFF):
+    sentinel-1-grd    Ground Range Detected — amplitude backscatter images
+    sentinel-1-slc    Single Look Complex — phase + amplitude (interferometry)
+
+  Sentinel-2 (Multispectral optical — JP2 converted to GeoTIFF on download):
+    sentinel-2-l1c    Level-1C — top-of-atmosphere reflectance
+    sentinel-2-l2a    Level-2A — surface reflectance + scene classification
+
+  Sentinel-3 OLCI (Ocean/Land Colour — downloaded as NetCDF):
+    sentinel-3-olci-1-efr-nrt    Level-1 EFR — Near Real Time
+    sentinel-3-olci-1-efr-ntc    Level-1 EFR — Non Time Critical (reprocessed)
+    sentinel-3-olci-2-lfr-nrt    Level-2 Land — Near Real Time
+    sentinel-3-olci-2-lfr-ntc    Level-2 Land — Non Time Critical
+    sentinel-3-olci-2-wfr-nrt    Level-2 Water — Near Real Time
+    sentinel-3-olci-2-wfr-ntc    Level-2 Water — Non Time Critical
+
+  Sentinel-3 SLSTR (Surface Temperature Radiometer — downloaded as NetCDF):
+    sentinel-3-sl-1-rbt-nrt    Level-1 RBT — Near Real Time
+    sentinel-3-sl-1-rbt-ntc    Level-1 RBT — Non Time Critical
+
+  SHORT-FORM ALIASES (accepted by --collections):
+    olci, olci-efr, olci-l1      -> sentinel-3-olci-1-efr-ntc
+    olci-l1-efr-nrt              -> sentinel-3-olci-1-efr-nrt
+    olci-l2, olci-l2-land        -> sentinel-3-olci-2-lfr-ntc
+    olci-l2-land-nrt             -> sentinel-3-olci-2-lfr-nrt
+    olci-l2-water                -> sentinel-3-olci-2-wfr-ntc
+    olci-l2-water-nrt            -> sentinel-3-olci-2-wfr-nrt
+    slstr, slstr-l1b             -> sentinel-3-sl-1-rbt-ntc
+    slstr-l1b-nrt                -> sentinel-3-sl-1-rbt-nrt
+
+AVAILABLE ASSETS PER MISSION
+─────────────────────────────
+  Sentinel-1:
+    VV  VH  HH  HV
+
+  Sentinel-2:
+    Spectral:   B01 B02 B03 B04 B05 B06 B07 B08 B8A B09 B10 B11 B12
+    L2A only:   SCL (scene classification)  AOT (aerosol)  WVP (water vapour)
+    Processing: DATAMASK (always available for S2, not a native STAC asset)
+
+  Sentinel-3 OLCI Level-1 (21 radiance bands):
+    OA01_RADIANCEDATA  OA02_RADIANCEDATA  ...  OA21_RADIANCEDATA
+
+  Sentinel-3 OLCI Level-2:
+    CHL  TSM  OGVI  IWV  RC681  RC709  PAR  WQSF
+
+  Sentinel-3 SLSTR Level-1B:
+    S1  S2  S3  S4  S5  S6  S7  S8  S9  F1  F2
+
+BOUNDING BOX  --bbox MIN_LON MIN_LAT MAX_LON MAX_LAT
+─────────────────────────────────────────────────────
+  All coordinates in EPSG:4326 / WGS84 decimal degrees.
+
+  Wide area over Crete, Greece (good for Sentinel-1/2):
+    --bbox 24.90 35.15 25.40 35.50
+
+  Narrow area for a single Sentinel-2 granule:
+    --bbox 24.563 35.279 24.574 35.290
+
+  Tip: Sentinel-3 footprints span ~300-500 km. Use a bbox at least 3x3 degrees
+       to reliably intersect a product:  --bbox 23.30 34.80 26.40 35.80
+
+OUTPUT MODES
+────────────
+  (default)         Full grouped JSON + summary; saved to output/availability.{json,csv}
+  --table           Human-readable ASCII table (date / mission / product / assets)
+  --simple-by-date  Compact {date: [asset,...]} dict — requires exactly one collection
+  --show-grouped    Also print the full grouped dict to stdout
+  --no-save         Skip writing JSON/CSV output files
+  --append-history  Append to a timestamped JSONL/CSV history file (preserves past runs)
+  --verbose         Show live progress bars and per-file details during download
+
+EXAMPLES
+────────
+  # Check Sentinel-1 availability for a single day, print as table
+  python -m stac.cli --bbox 24.90 35.15 25.40 35.50 \
+    --start-date 2026-03-02 --end-date 2026-03-02 \
+    --collections sentinel-1-grd --assets VV VH --table
+
+  # Check Sentinel-2 over a date range, table view
+  python -m stac.cli --bbox 24.90 35.15 25.40 35.50 \
+    --start-date 2026-03-01 --end-date 2026-03-10 \
+    --collections sentinel-2-l1c --assets B04 --table
+
+  # Compact date -> assets map for Sentinel-3 OLCI
+  python -m stac.cli --bbox 23.30 34.80 26.40 35.80 \
+    --start-date 2026-03-01 --end-date 2026-03-10 \
+    --collections sentinel-3-olci-1-efr-ntc --simple-by-date
+
+  # Download Sentinel-1 GRD VV+VH with live progress bars and bbox clipping
+  python -m stac.cli --bbox 24.90 35.15 25.40 35.50 \
+    --start-date 2026-03-02 --end-date 2026-03-02 \
+    --collections sentinel-1-grd --assets VV VH \
+    --s3-download --download-dir output/downloads --clip-to-bbox --verbose
+
+  # Download Sentinel-2 RGB+NIR bands for a single day
+  python -m stac.cli --bbox 24.563 35.279 24.574 35.290 \
+    --start-date 2026-03-05 --end-date 2026-03-05 \
+    --collections sentinel-2-l1c --assets B02 B03 B04 B08 \
+    --s3-download --download-dir output/downloads --verbose
+
+  # Dry-run: inspect the download manifest without downloading anything
+  python -m stac.cli --bbox 24.90 35.15 25.40 35.50 \
+    --start-date 2026-03-02 --end-date 2026-03-02 \
+    --collections sentinel-1-grd --assets VV VH \
+    --s3-download --dry-run --dry-run-output output/manifest.txt
+
+  # Keep a running history across multiple availability queries
+  python -m stac.cli --bbox 24.90 35.15 25.40 35.50 \
+    --start-date 2026-03-01 --end-date 2026-03-10 \
+    --collections sentinel-2-l1c --append-history
+
+S3 DOWNLOAD CREDENTIALS
+───────────────────────
+  --s3-download pulls files from CDSE's S3-compatible object storage (eodata bucket).
+  The STAC catalogue query needs no credentials; the actual file download does.
+
+  Create a .env file in the project root:
+
+    CDSE_S3_ENDPOINT_URL=https://eodata.dataspace.copernicus.eu
+    CDSE_S3_ACCESS_KEY=<your_access_key>
+    CDSE_S3_SECRET_KEY=<your_secret_key>
+    CDSE_S3_BUCKET=eodata          # optional, default: eodata
+
+  Register at: https://dataspace.copernicus.eu
+"""
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Query Copernicus STAC availability for a bbox and date range."
+        description=(
+            "Query the Copernicus Data Space Ecosystem (CDSE) STAC catalogue for\n"
+            "Sentinel satellite imagery availability and optionally download products."
+        ),
+        epilog=_CLI_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
     parser.add_argument(
@@ -150,7 +286,54 @@ def parse_args() -> argparse.Namespace:
     action="store_true",
     help="Clip converted GeoTIFF rasters to the requested bbox and delete full-size raster intermediates.",
     )
+    parser.add_argument(
+    "--table",
+    action="store_true",
+    help="Print the availability summary as a human-readable table instead of JSON.",
+    )
+    parser.add_argument(
+    "--verbose",
+    action="store_true",
+    help="Show live progress bars and per-file details during download.",
+    )
     return parser.parse_args()
+
+
+def _print_summary_table(summary: list) -> None:
+    if not summary:
+        print("\nNo results found.")
+        return
+
+    col_widths = {"date": 10, "mission": 10, "product": 7, "items": 5}
+    asset_col_width = 50
+
+    header = (
+        f"{'Date':<{col_widths['date']}}  "
+        f"{'Mission':<{col_widths['mission']}}  "
+        f"{'Product':<{col_widths['product']}}  "
+        f"{'Items':>{col_widths['items']}}  "
+        f"Available Assets"
+    )
+    separator = (
+        f"{'-' * col_widths['date']}  "
+        f"{'-' * col_widths['mission']}  "
+        f"{'-' * col_widths['product']}  "
+        f"{'-' * col_widths['items']}  "
+        f"{'-' * asset_col_width}"
+    )
+
+    print(f"\n{header}")
+    print(separator)
+
+    for row in summary:
+        assets = " ".join(row.get("available_assets", []))
+        print(
+            f"{row.get('date', ''):<{col_widths['date']}}  "
+            f"{row.get('mission', ''):<{col_widths['mission']}}  "
+            f"{row.get('product', ''):<{col_widths['product']}}  "
+            f"{row.get('item_count', 0):>{col_widths['items']}}  "
+            f"{assets}"
+        )
 
 
 def main() -> None:
@@ -171,6 +354,7 @@ def main() -> None:
             delete_source_jp2=not args.keep_jp2,
             clip_to_bbox=args.clip_to_bbox,
             delete_full_raster_after_clip=True,
+            verbose=args.verbose,
         )
 
         print(json.dumps(result["counts"], indent=2, ensure_ascii=False))
@@ -270,8 +454,11 @@ def main() -> None:
 
     print(json.dumps(result["counts"], indent=2))
 
-    print("\nSummary:")
-    print(json.dumps(result["summary"], indent=2, ensure_ascii=False))
+    if args.table:
+        _print_summary_table(result["summary"])
+    else:
+        print("\nSummary:")
+        print(json.dumps(result["summary"], indent=2, ensure_ascii=False))
 
     if args.show_grouped:
         print("\nGrouped:")

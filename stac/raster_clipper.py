@@ -8,6 +8,7 @@ import rasterio
 from rasterio.mask import mask
 from rasterio.warp import calculate_default_transform, reproject, Resampling, transform_bounds
 from rasterio.io import MemoryFile
+from tqdm import tqdm
 
 
 class RasterClipError(RuntimeError):
@@ -246,6 +247,7 @@ def clip_conversion_results_to_bbox(
     bbox: list[float],
     overwrite: bool = False,
     delete_source: bool = True,
+    verbose: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Clip converted GeoTIFF files from conversion_results.
@@ -254,6 +256,21 @@ def clip_conversion_results_to_bbox(
     Non-GeoTIFF rows are skipped.
     """
     clip_results: list[dict[str, Any]] = []
+
+    if verbose:
+        clip_count = sum(
+            1 for r in conversion_results
+            if r.get("status") in {"converted", "skipped_existing"}
+            and is_geotiff_file(r.get("output_path") or "")
+        )
+        pbar = tqdm(
+            total=clip_count,
+            desc="  Clipping GeoTIFFs to bbox",
+            unit="file",
+            leave=True,
+        )
+    else:
+        pbar = None
 
     for result in conversion_results:
         if result.get("status") not in {"converted", "skipped_existing"}:
@@ -307,6 +324,12 @@ def clip_conversion_results_to_bbox(
                     "error": str(exc),
                 }
             )
+
+        if pbar is not None:
+            pbar.update(1)
+
+    if pbar is not None:
+        pbar.close()
 
     return clip_results
 

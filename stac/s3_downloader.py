@@ -6,6 +6,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from stac.s3_client import create_cdse_s3_client, get_cdse_bucket_name
+from tqdm import tqdm
 
 
 class S3DownloadError(RuntimeError):
@@ -428,11 +429,25 @@ def build_s3_download_manifest(
     return manifest
 
 
+def _format_size(size_bytes: int | None) -> str:
+    if size_bytes is None:
+        return "unknown size"
+    if size_bytes < 1_024:
+        return f"{size_bytes} B"
+    if size_bytes < 1_024 ** 2:
+        return f"{size_bytes / 1_024:.1f} KB"
+    if size_bytes < 1_024 ** 3:
+        return f"{size_bytes / 1_024 ** 2:.1f} MB"
+    return f"{size_bytes / 1_024 ** 3:.2f} GB"
+
+
 def download_s3_object(
     bucket: str,
     key: str,
     output_path: Path,
     overwrite: bool = False,
+    total_size: int | None = None,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """
     Download one S3 object.
@@ -443,23 +458,62 @@ def download_s3_object(
             "bucket": bucket,
             "key": key,
             "output_path": str(output_path),
-            "size_bytes": output_path.stat().st_size if output_path.exists() else None,
+            "size_bytes": output_path.stat().st_size,
         }
+
+    if not overwrite:
+        suffix = output_path.suffix.lower()
+        # JP2 was converted to TIF and source deleted — check both converted and clipped paths
+        if suffix in {".jp2", ".j2k", ".j2c"}:
+            tif_path = output_path.with_suffix(".tif")
+            if tif_path.exists():
+                return {"status": "skipped_existing", "bucket": bucket, "key": key, "output_path": str(output_path), "size_bytes": None}
+            clipped_tif = tif_path.with_name(f"{tif_path.stem}_clipped.tif")
+            if clipped_tif.exists():
+                return {"status": "skipped_existing", "bucket": bucket, "key": key, "output_path": str(output_path), "size_bytes": None}
+        # TIF was clipped and full-size source deleted — check for _clipped version
+        if suffix in {".tif", ".tiff"}:
+            clipped = output_path.with_name(f"{output_path.stem}_clipped{output_path.suffix}")
+            if clipped.exists():
+                return {"status": "skipped_existing", "bucket": bucket, "key": key, "output_path": str(output_path), "size_bytes": None}
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     s3 = create_cdse_s3_client()
+    filename = Path(key).name
 
-    try:
-        s3.download_file(
-            Bucket=bucket,
-            Key=key,
-            Filename=str(output_path),
-        )
-    except Exception as exc:
-        raise S3DownloadError(
-            f"Failed to download s3://{bucket}/{key} -> {output_path}: {exc}"
-        ) from exc
+    if verbose:
+        with tqdm(
+            total=total_size,
+            unit="B",
+            unit_scale=True,
+            unit_divisor=1024,
+            desc=f"  {filename[:56]}",
+            ncols=90,
+            leave=True,
+        ) as pbar:
+            try:
+                s3.download_file(
+                    Bucket=bucket,
+                    Key=key,
+                    Filename=str(output_path),
+                    Callback=pbar.update,
+                )
+            except Exception as exc:
+                raise S3DownloadError(
+                    f"Failed to download s3://{bucket}/{key} -> {output_path}: {exc}"
+                ) from exc
+    else:
+        try:
+            s3.download_file(
+                Bucket=bucket,
+                Key=key,
+                Filename=str(output_path),
+            )
+        except Exception as exc:
+            raise S3DownloadError(
+                f"Failed to download s3://{bucket}/{key} -> {output_path}: {exc}"
+            ) from exc
 
     return {
         "status": "downloaded",
@@ -473,20 +527,50 @@ def download_s3_object(
 def download_manifest(
     manifest: list[dict[str, Any]],
     overwrite: bool = False,
+    verbose: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Download all records in a manifest.
     """
     results: list[dict[str, Any]] = []
 
-    for record in manifest:
+    total_files = len(manifest)
+    total_bytes = sum(r.get("size_bytes") or 0 for r in manifest)
+
+    if verbose:
+        sep = "─" * 72
+        print(f"\n{sep}")
+        print(
+            f"  Downloading {total_files} file(s)"
+            f"   Total: {_format_size(total_bytes)}"
+        )
+        print(sep)
+
+    for i, record in enumerate(manifest, 1):
+        size_bytes = record.get("size_bytes")
+
+        if verbose:
+            print(f"\n[{i}/{total_files}]  {record.get('item_id', '')}")
+            print(
+                f"         Collection : {record.get('collection', '')}"
+                f"  |  Date : {record.get('date', '')}"
+                f"  |  Size : {_format_size(size_bytes)}"
+            )
+            print(f"         Asset      : {record.get('asset_name', '')}")
+
         try:
             result = download_s3_object(
                 bucket=record["bucket"],
                 key=record["key"],
                 output_path=Path(record["output_path"]),
                 overwrite=overwrite,
+                total_size=size_bytes,
+                verbose=verbose,
             )
+
+            if verbose and result["status"] == "skipped_existing":
+                print("         → Already exists, skipping.")
+
             result.update(
                 {
                     "collection": record["collection"],
@@ -499,6 +583,8 @@ def download_manifest(
             results.append(result)
 
         except Exception as exc:
+            if verbose:
+                print(f"         → FAILED: {exc}")
             results.append(
                 {
                     "status": "failed",
@@ -513,5 +599,8 @@ def download_manifest(
                     "error": str(exc),
                 }
             )
+
+    if verbose:
+        print(f"\n{'─' * 72}")
 
     return results

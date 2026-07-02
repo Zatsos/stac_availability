@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import rasterio
+from tqdm import tqdm
 
 
 class GeoTiffConversionError(RuntimeError):
@@ -114,6 +115,7 @@ def convert_download_results_to_geotiffs(
     download_results: list[dict[str, Any]],
     overwrite: bool = False,
     delete_source: bool = True,
+    verbose: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Convert downloaded JP2 files in-place to GeoTIFF.
@@ -121,6 +123,21 @@ def convert_download_results_to_geotiffs(
     Non-JP2 files are skipped.
     """
     conversion_results: list[dict[str, Any]] = []
+
+    if verbose:
+        jp2_count = sum(
+            1 for r in download_results
+            if r.get("status") in {"downloaded", "skipped_existing"}
+            and is_jp2_file(r.get("output_path") or "")
+        )
+        pbar = tqdm(
+            total=jp2_count,
+            desc="  Converting JP2→GeoTIFF",
+            unit="file",
+            leave=True,
+        )
+    else:
+        pbar = None
 
     for result in download_results:
         if result.get("status") not in {"downloaded", "skipped_existing"}:
@@ -204,5 +221,11 @@ def convert_download_results_to_geotiffs(
                     "error": str(exc),
                 }
             )
+
+        if pbar is not None:
+            pbar.update(1)
+
+    if pbar is not None:
+        pbar.close()
 
     return conversion_results
