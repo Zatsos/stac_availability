@@ -142,8 +142,9 @@ def validate_requested_assets(
     if not requested_assets:
         return
 
-    # 'ALL' is a special keyword meaning "download everything at native resolution".
-    if any(a.strip().upper() == "ALL" for a in requested_assets):
+    # Special keywords that bypass name validation.
+    _BYPASS = {"ALL", "10M", "20M", "60M"}
+    if any(a.strip().upper() in _BYPASS for a in requested_assets):
         return
 
     valid_assets = get_valid_assets_for_collections(collections)
