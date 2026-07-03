@@ -54,12 +54,21 @@ SUPPORTED COLLECTIONS
 
 AVAILABLE ASSETS PER MISSION
 ─────────────────────────────
+  Pass --assets ALL (or omit --assets entirely) to download everything at native resolution.
+  Pass specific names to download only those bands/polarizations.
+  Pass resolution shortcuts (Sentinel-2 only) to download all bands at that resolution:
+    --assets 10m   →  B02 B03 B04 B08 AOT WVP
+    --assets 20m   →  B05 B06 B07 B8A B11 B12 SCL
+    --assets 60m   →  B01 B09 B10
+  Shortcuts can be mixed with band names, e.g.:  --assets 10m B01 SCL
+
   Sentinel-1:
     VV  VH  HH  HV
 
-  Sentinel-2:
-    Spectral:   B01 B02 B03 B04 B05 B06 B07 B08 B8A B09 B10 B11 B12
-    L2A only:   SCL (scene classification)  AOT (aerosol)  WVP (water vapour)
+  Sentinel-2 native resolutions (each band downloaded once, from its native folder):
+    10m:  B02 B03 B04 B08  AOT WVP
+    20m:  B05 B06 B07 B8A B11 B12  SCL
+    60m:  B01 B09 B10  (B10 exists in L1C only)
     Processing: DATAMASK (always available for S2, not a native STAC asset)
 
   Sentinel-3 OLCI Level-1 (21 radiance bands):
@@ -192,7 +201,10 @@ def parse_args() -> argparse.Namespace:
         "--assets",
         nargs="*",
         default=None,
-        help="Optional requested assets/bands/channels, for example: VV VH B02 B03 B04 B08.",
+        help=(
+            "Assets/bands to download. Examples: VV VH  or  B02 B03 B04 B08  or  ALL. "
+            "If omitted or ALL, every band at its native resolution is downloaded."
+        ),
     )
 
     parser.add_argument(

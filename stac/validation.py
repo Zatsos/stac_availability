@@ -142,6 +142,10 @@ def validate_requested_assets(
     if not requested_assets:
         return
 
+    # 'ALL' is a special keyword meaning "download everything at native resolution".
+    if any(a.strip().upper() == "ALL" for a in requested_assets):
+        return
+
     valid_assets = get_valid_assets_for_collections(collections)
 
     normalized_requested_assets = [

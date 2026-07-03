@@ -9,6 +9,12 @@ from stac.netcdf_to_geotiff import (
     convert_netcdf_clip_results_to_geotiffs,
     summarize_netcdf_geotiff_results,
 )
+from stac.config import (
+    SENTINEL_2_NATIVE_10M_BANDS,
+    SENTINEL_2_NATIVE_20M_BANDS,
+    SENTINEL_2_NATIVE_60M_BANDS,
+)
+from stac.download_journal import DownloadJournal
 from stac.s3_downloader import build_s3_download_manifest, download_manifest
 from stac.validation import validate_availability_request
 from stac.raster_clipper import (
@@ -20,6 +26,50 @@ from stac.netcdf_clipper import (
     summarize_netcdf_clip_results,
     write_netcdf_clip_metadata,
 )
+
+_S2_RESOLUTION_ALIASES: dict[str, list[str]] = {
+    "10M": sorted(SENTINEL_2_NATIVE_10M_BANDS),
+    "20M": sorted(SENTINEL_2_NATIVE_20M_BANDS),
+    "60M": sorted(SENTINEL_2_NATIVE_60M_BANDS),
+}
+
+
+def _normalize_requested_assets(
+    requested_assets: list[str] | None,
+) -> list[str] | None:
+    """
+    Normalize requested_assets before validation and download:
+
+    - None or [] → None  (no filter, download everything at native resolution)
+    - ["ALL"]    → None  (same)
+    - ["10m"]    → all native 10m band names
+    - ["20m"]    → all native 20m band names
+    - ["60m"]    → all native 60m band names
+    - Mixed, e.g. ["10m", "B01"] → expanded 10m bands + B01, deduplicated
+    """
+    if not requested_assets:
+        return None
+
+    if any(a.strip().upper() == "ALL" for a in requested_assets):
+        return None
+
+    expanded: list[str] = []
+    seen: set[str] = set()
+
+    for a in requested_assets:
+        key = a.strip().upper()
+        if key in _S2_RESOLUTION_ALIASES:
+            for band in _S2_RESOLUTION_ALIASES[key]:
+                if band not in seen:
+                    expanded.append(band)
+                    seen.add(band)
+        else:
+            if key not in seen:
+                expanded.append(a)
+                seen.add(key)
+
+    return expanded if expanded else None
+
 
 def group_availability(
     records: list[dict[str, Any]],
@@ -336,6 +386,8 @@ def download_available_assets_from_s3(
     Search STAC, build an S3 download manifest, optionally download files,
     convert JP2 rasters to GeoTIFF, and optionally clip GeoTIFFs to bbox.
     """
+    requested_assets = _normalize_requested_assets(requested_assets)
+
     validate_availability_request(
         bbox=bbox,
         start_date=start_date,
@@ -391,10 +443,24 @@ def download_available_assets_from_s3(
         result["netcdf_geotiff_counts"] = {}
         return result
 
+    run_params = {
+        "bbox": bbox,
+        "collections": sorted(collections),
+        "start_date": start_date,
+        "end_date": end_date,
+        "requested_assets": sorted(requested_assets) if requested_assets else [],
+    }
+    journal = DownloadJournal(output_dir=output_dir, run_params=run_params)
+
+    deleted_parts = DownloadJournal.cleanup_partial_files(output_dir)
+    if deleted_parts and verbose:
+        print(f"\n  Cleaned up {deleted_parts} partial download(s) from a previous interrupted run.")
+
     download_results = download_manifest(
         manifest=manifest,
         overwrite=overwrite,
         verbose=verbose,
+        journal=journal,
     )
 
     result["download_results"] = download_results

@@ -4,9 +4,12 @@ import pytest
 import rasterio
 from rasterio.warp import transform_bounds
 
+from stac.raster_clipper import open_raster_with_gcp_warp_if_needed
+
 
 SENTINEL_1_FOLDER = Path(
-    r"C:\Users\gzaxarakis\Desktop\stac_availability\stac_availability\output\downloads\sentinel-1-grd\2026-03-02\S1A_IW_GRDH_1SDV_20260302T161448_20260302T161513_063451_07F8AF_EF83_COG"
+    "output/downloads/sentinel-1-grd/2026-03-02"
+    "/S1A_IW_GRDH_1SDV_20260302T161448_20260302T161513_063451_07F8AF_EF83_COG"
 )
 
 # Requested bbox in EPSG:4326 format:
@@ -44,8 +47,8 @@ def test_sentinel_1_tiff_has_geospatial_metadata(polarization):
     - raster bounds intersect the requested bbox
     """
 
-    candidates = list(SENTINEL_1_FOLDER.glob(f"*{polarization}*.tif")) + list(
-        SENTINEL_1_FOLDER.glob(f"*{polarization}*.tiff")
+    candidates = list(SENTINEL_1_FOLDER.rglob(f"*{polarization}*.tif")) + list(
+        SENTINEL_1_FOLDER.rglob(f"*{polarization}*.tiff")
     )
 
     assert candidates, (
@@ -54,43 +57,57 @@ def test_sentinel_1_tiff_has_geospatial_metadata(polarization):
 
     raster_path = candidates[0]
 
-    with rasterio.open(raster_path) as src:
-        assert src.crs is not None, "Raster has no CRS"
-        assert src.transform is not None, "Raster has no affine transform"
+    # Sentinel-1 GRD TIFFs store geolocation as GCPs (no embedded CRS).
+    # Warp to EPSG:4326 in memory before checking geospatial metadata.
+    memory_file = open_raster_with_gcp_warp_if_needed(raster_path)
 
-        assert src.width > 0, "Raster width is invalid"
-        assert src.height > 0, "Raster height is invalid"
-        assert src.count >= 1, "Raster has no bands"
+    try:
+        if memory_file is not None:
+            src_context = memory_file.open()
+        else:
+            src_context = rasterio.open(raster_path)
 
-        assert src.bounds is not None, "Raster has no bounds"
+        with src_context as src:
+            assert src.crs is not None, "Raster has no CRS (even after GCP warp)"
+            assert src.transform is not None, "Raster has no affine transform"
 
-        raster_bounds_4326 = transform_bounds(
-            src.crs,
-            "EPSG:4326",
-            src.bounds.left,
-            src.bounds.bottom,
-            src.bounds.right,
-            src.bounds.top,
-            densify_pts=21,
-        )
+            assert src.width > 0, "Raster width is invalid"
+            assert src.height > 0, "Raster height is invalid"
+            assert src.count >= 1, "Raster has no bands"
 
-        assert bounds_intersect(
-            raster_bounds_4326,
-            REQUESTED_BBOX,
-        ), (
-            "Raster bounds do not intersect requested bbox.\n"
-            f"Raster path: {raster_path}\n"
-            f"Raster CRS: {src.crs}\n"
-            f"Raster bounds EPSG:4326: {raster_bounds_4326}\n"
-            f"Requested bbox EPSG:4326: {REQUESTED_BBOX}"
-        )
+            assert src.bounds is not None, "Raster has no bounds"
 
-        print("\nRaster check passed")
-        print("File:", raster_path)
-        print("CRS:", src.crs)
-        print("Native bounds:", src.bounds)
-        print("Bounds EPSG:4326:", raster_bounds_4326)
-        print("Width:", src.width)
-        print("Height:", src.height)
-        print("Bands:", src.count)
-        print("Dtypes:", src.dtypes)
+            raster_bounds_4326 = transform_bounds(
+                src.crs,
+                "EPSG:4326",
+                src.bounds.left,
+                src.bounds.bottom,
+                src.bounds.right,
+                src.bounds.top,
+                densify_pts=21,
+            )
+
+            assert bounds_intersect(
+                raster_bounds_4326,
+                REQUESTED_BBOX,
+            ), (
+                "Raster bounds do not intersect requested bbox.\n"
+                f"Raster path: {raster_path}\n"
+                f"Raster CRS: {src.crs}\n"
+                f"Raster bounds EPSG:4326: {raster_bounds_4326}\n"
+                f"Requested bbox EPSG:4326: {REQUESTED_BBOX}"
+            )
+
+            print("\nRaster check passed")
+            print("File:", raster_path)
+            print("CRS:", src.crs)
+            print("Native bounds:", src.bounds)
+            print("Bounds EPSG:4326:", raster_bounds_4326)
+            print("Width:", src.width)
+            print("Height:", src.height)
+            print("Bands:", src.count)
+            print("Dtypes:", src.dtypes)
+
+    finally:
+        if memory_file is not None:
+            memory_file.close()

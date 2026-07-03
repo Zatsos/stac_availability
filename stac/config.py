@@ -118,6 +118,21 @@ SENTINEL_2_VALID_ASSETS = (
     + SENTINEL_2_PROCESSING_ASSETS
 )
 
+# Which bands/assets are native (not upscaled copies) at each S2 resolution folder.
+# Each band appears only once — in its native folder. The other resolution folders
+# contain ESA-resampled duplicates that we skip to avoid downloading 3x the data.
+SENTINEL_2_NATIVE_10M_BANDS = frozenset({
+    "B02", "B03", "B04", "B08",
+    "AOT", "WVP",
+})
+SENTINEL_2_NATIVE_20M_BANDS = frozenset({
+    "B05", "B06", "B07", "B8A", "B11", "B12",
+    "SCL",
+})
+SENTINEL_2_NATIVE_60M_BANDS = frozenset({
+    "B01", "B09", "B10",
+})
+
 SENTINEL_1_POLARIZATIONS = [
     "VV",
     "VH",

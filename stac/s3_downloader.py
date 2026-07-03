@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from stac.config import (
+    SENTINEL_2_NATIVE_10M_BANDS,
+    SENTINEL_2_NATIVE_20M_BANDS,
+    SENTINEL_2_NATIVE_60M_BANDS,
+)
+from stac.download_journal import DownloadJournal
 from stac.s3_client import create_cdse_s3_client, get_cdse_bucket_name
 from tqdm import tqdm
 
@@ -14,18 +21,10 @@ class S3DownloadError(RuntimeError):
 
 
 def sanitize_filename(value: str) -> str:
-    """
-    Make a safe folder/file name.
-    """
     return re.sub(r"[^A-Za-z0-9_.=-]+", "_", value).strip("_")
 
 
 def is_s3_href(href: str) -> bool:
-    """
-    Return True only for hrefs that point to CDSE S3/eodata objects.
-
-    OData links are ignored.
-    """
     if not href:
         return False
 
@@ -53,9 +52,6 @@ def is_s3_href(href: str) -> bool:
 
 
 def extract_s3_key_from_href(href: str) -> str | None:
-    """
-    Convert a STAC asset href into an S3 object key.
-    """
     if not href:
         return None
 
@@ -77,16 +73,6 @@ def extract_s3_key_from_href(href: str) -> str | None:
 
 
 def extract_product_prefix_from_key(key: str) -> str | None:
-    """
-    Extract the product folder prefix from an S3 object key.
-
-    Examples:
-      Sentinel-1/.../PRODUCT.SAFE/measurement/vv.tiff
-      -> Sentinel-1/.../PRODUCT.SAFE/
-
-      Sentinel-3/.../PRODUCT.SEN3/file.nc
-      -> Sentinel-3/.../PRODUCT.SEN3/
-    """
     if not key:
         return None
 
@@ -104,11 +90,7 @@ def extract_product_prefix_from_key(key: str) -> str | None:
 
 
 def find_product_prefixes_for_item(item: dict[str, Any]) -> list[str]:
-    """
-    Find unique S3 product folder prefixes for one STAC item.
-    """
     assets = item.get("assets", {}) or {}
-
     prefixes: set[str] = set()
 
     for asset_info in assets.values():
@@ -134,9 +116,6 @@ def list_s3_objects_under_prefix(
     bucket: str,
     prefix: str,
 ) -> list[dict[str, Any]]:
-    """
-    List every object under an S3 product prefix.
-    """
     s3 = create_cdse_s3_client()
     objects: list[dict[str, Any]] = []
 
@@ -171,16 +150,10 @@ def list_s3_objects_under_prefix(
 
 
 def normalize_key_for_filtering(key: str) -> str:
-    """
-    Normalize an S3 key for filtering decisions.
-    """
     return key.replace("\\", "/").lower()
 
 
 def is_preview_or_browser_file(key: str) -> bool:
-    """
-    Return True for files/folders that are mainly human preview/browser/report content.
-    """
     lowered = normalize_key_for_filtering(key)
 
     blocked_parts = (
@@ -222,10 +195,42 @@ def is_preview_or_browser_file(key: str) -> bool:
     return False
 
 
+def _parse_s2_img_band(filename: str) -> str | None:
+    """
+    Extract band/asset name from a Sentinel-2 IMG_DATA filename.
+
+    Examples:
+        T34SGD_20250602T085721_B02_10m.jp2  ->  B02
+        T34SGD_20250602T085721_SCL_20m.jp2  ->  SCL
+        T34SGD_20250602T085721_B8A_20m.jp2  ->  B8A
+    """
+    stem = Path(filename).stem
+    parts = stem.split("_")
+    if len(parts) >= 2:
+        return parts[-2].upper()
+    return None
+
+
+def _s2_img_resolution(key: str) -> str | None:
+    """Return the resolution folder name from an S2 IMG_DATA key, or None."""
+    lowered = normalize_key_for_filtering(key)
+    if "/r10m/" in lowered:
+        return "r10m"
+    if "/r20m/" in lowered:
+        return "r20m"
+    if "/r60m/" in lowered:
+        return "r60m"
+    return None
+
+
+_S2_NATIVE_BY_RES = {
+    "r10m": SENTINEL_2_NATIVE_10M_BANDS,
+    "r20m": SENTINEL_2_NATIVE_20M_BANDS,
+    "r60m": SENTINEL_2_NATIVE_60M_BANDS,
+}
+
+
 def should_keep_sentinel_1_object(key: str) -> bool:
-    """
-    Keep Sentinel-1 GRD/SLC scientific measurement and metadata files.
-    """
     lowered = normalize_key_for_filtering(key)
 
     if is_preview_or_browser_file(key):
@@ -243,37 +248,54 @@ def should_keep_sentinel_1_object(key: str) -> bool:
     return False
 
 
-def should_keep_sentinel_2_object(key: str) -> bool:
+def should_keep_sentinel_2_object(
+    key: str,
+    requested_assets: set[str] | None = None,
+) -> bool:
     """
     Keep Sentinel-2 L1C/L2A useful raster, mask, and metadata files.
+
+    requested_assets: normalized uppercase set of band names to include,
+                      or None meaning "all native-resolution bands".
     """
     lowered = normalize_key_for_filtering(key)
 
     if is_preview_or_browser_file(key):
         return False
 
-    # Drop duplicate display-oriented true-colour images.
-    # TCI can be regenerated from B04/B03/B02.
     filename = Path(lowered).name
     if filename.startswith("tci_") or "_tci_" in filename:
         return False
     if "_pvi." in filename or filename.endswith("pvi.jp2") or filename.endswith("pvi.tif"):
         return False
 
-    # Main imagery and masks.
     if "/granule/" in lowered and "/img_data/" in lowered:
         if lowered.endswith((".jp2", ".tif", ".tiff")):
+            res = _s2_img_resolution(key)
+            band = _parse_s2_img_band(Path(key).name)
+
+            if res is not None and band is not None:
+                native = _S2_NATIVE_BY_RES.get(res)
+
+                # Skip bands that are not native to this resolution folder
+                # (they are upscaled copies available at their own native folder).
+                if native is not None and band not in native:
+                    return False
+
+                # Apply requested-asset filter (None = keep everything native).
+                if requested_assets is not None and band not in requested_assets:
+                    return False
+
             return True
 
-    # Quality masks and quality indicators.
+    # QI_DATA: always keep regardless of asset filter.
     if "/granule/" in lowered and "/qi_data/" in lowered:
         return True
 
-    # Core tile/granule metadata.
+    # Core metadata: always keep.
     if "/granule/" in lowered and lowered.endswith("mtd_tl.xml"):
         return True
 
-    # Core product metadata.
     if lowered.endswith("mtd_msil1c.xml"):
         return True
 
@@ -287,9 +309,6 @@ def should_keep_sentinel_2_object(key: str) -> bool:
 
 
 def should_keep_sentinel_3_object(key: str) -> bool:
-    """
-    Keep Sentinel-3 scientific NetCDF files and product manifest.
-    """
     lowered = normalize_key_for_filtering(key)
 
     if is_preview_or_browser_file(key):
@@ -307,11 +326,15 @@ def should_keep_sentinel_3_object(key: str) -> bool:
     return False
 
 
-def should_keep_s3_object(collection: str, key: str) -> bool:
+def should_keep_s3_object(
+    collection: str,
+    key: str,
+    requested_assets: set[str] | None = None,
+) -> bool:
     """
     Mission-specific S3 object filter.
 
-    Returns True if the object should be included in the download manifest.
+    requested_assets is only applied for Sentinel-2; S1/S3 are unaffected.
     """
     collection = collection.lower()
 
@@ -319,13 +342,13 @@ def should_keep_s3_object(collection: str, key: str) -> bool:
         return should_keep_sentinel_1_object(key)
 
     if collection.startswith("sentinel-2"):
-        return should_keep_sentinel_2_object(key)
+        return should_keep_sentinel_2_object(key, requested_assets=requested_assets)
 
     if collection.startswith("sentinel-3"):
         return should_keep_sentinel_3_object(key)
 
-    # Conservative default: skip unknown products until rules are defined.
     return False
+
 
 def build_full_product_output_path(
     output_dir: str | Path,
@@ -335,9 +358,6 @@ def build_full_product_output_path(
     product_prefix: str,
     key: str,
 ) -> Path:
-    """
-    Build a local output path while preserving internal product structure.
-    """
     relative_path = key.removeprefix(product_prefix).lstrip("/")
 
     if not relative_path:
@@ -364,11 +384,15 @@ def build_s3_download_manifest(
     output_dir: str | Path = "output/downloads",
 ) -> list[dict[str, Any]]:
     """
-    Build a full-product S3 download manifest.
-
-    requested_assets is intentionally ignored for S3 full-product download.
+    Build an S3 download manifest applying native-resolution deduplication
+    and optional asset filtering for Sentinel-2.
     """
-    del requested_assets
+    # Convert to normalized uppercase set for O(1) lookup; None = no filter.
+    requested_set: set[str] | None = (
+        {a.strip().upper() for a in requested_assets}
+        if requested_assets
+        else None
+    )
 
     manifest: list[dict[str, Any]] = []
     bucket = get_cdse_bucket_name()
@@ -396,7 +420,11 @@ def build_s3_download_manifest(
                 if key in seen_keys:
                     continue
 
-                if not should_keep_s3_object(collection=collection, key=key):
+                if not should_keep_s3_object(
+                    collection=collection,
+                    key=key,
+                    requested_assets=requested_set,
+                ):
                     continue
 
                 seen_keys.add(key)
@@ -448,10 +476,25 @@ def download_s3_object(
     overwrite: bool = False,
     total_size: int | None = None,
     verbose: bool = False,
+    journal: DownloadJournal | None = None,
 ) -> dict[str, Any]:
     """
     Download one S3 object.
+
+    Downloads to a temporary .part file first; renames to the final path on
+    success so interrupted downloads never leave corrupt files behind.
     """
+    # Journal check (fastest path — avoids filesystem stat calls).
+    if journal and not overwrite and journal.is_completed(key):
+        return {
+            "status": "skipped_existing",
+            "bucket": bucket,
+            "key": key,
+            "output_path": str(output_path),
+            "size_bytes": None,
+        }
+
+    # Filesystem checks.
     if output_path.exists() and not overwrite:
         return {
             "status": "skipped_existing",
@@ -463,7 +506,7 @@ def download_s3_object(
 
     if not overwrite:
         suffix = output_path.suffix.lower()
-        # JP2 was converted to TIF and source deleted — check both converted and clipped paths
+        # JP2 was converted to TIF and source deleted.
         if suffix in {".jp2", ".j2k", ".j2c"}:
             tif_path = output_path.with_suffix(".tif")
             if tif_path.exists():
@@ -471,7 +514,7 @@ def download_s3_object(
             clipped_tif = tif_path.with_name(f"{tif_path.stem}_clipped.tif")
             if clipped_tif.exists():
                 return {"status": "skipped_existing", "bucket": bucket, "key": key, "output_path": str(output_path), "size_bytes": None}
-        # TIF was clipped and full-size source deleted — check for _clipped version
+        # TIF was clipped and full-size source deleted.
         if suffix in {".tif", ".tiff"}:
             clipped = output_path.with_name(f"{output_path.stem}_clipped{output_path.suffix}")
             if clipped.exists():
@@ -481,39 +524,46 @@ def download_s3_object(
 
     s3 = create_cdse_s3_client()
     filename = Path(key).name
+    part_path = Path(str(output_path) + ".part")
 
-    if verbose:
-        with tqdm(
-            total=total_size,
-            unit="B",
-            unit_scale=True,
-            unit_divisor=1024,
-            desc=f"  {filename[:56]}",
-            ncols=90,
-            leave=True,
-        ) as pbar:
-            try:
+    try:
+        if verbose:
+            with tqdm(
+                total=total_size,
+                unit="B",
+                unit_scale=True,
+                unit_divisor=1024,
+                desc=f"  {filename[:56]}",
+                ncols=90,
+                leave=True,
+            ) as pbar:
                 s3.download_file(
                     Bucket=bucket,
                     Key=key,
-                    Filename=str(output_path),
+                    Filename=str(part_path),
                     Callback=pbar.update,
                 )
-            except Exception as exc:
-                raise S3DownloadError(
-                    f"Failed to download s3://{bucket}/{key} -> {output_path}: {exc}"
-                ) from exc
-    else:
-        try:
+        else:
             s3.download_file(
                 Bucket=bucket,
                 Key=key,
-                Filename=str(output_path),
+                Filename=str(part_path),
             )
-        except Exception as exc:
-            raise S3DownloadError(
-                f"Failed to download s3://{bucket}/{key} -> {output_path}: {exc}"
-            ) from exc
+
+        # Atomic rename: final file only appears once download is complete.
+        try:
+            part_path.rename(output_path)
+        except OSError:
+            shutil.move(str(part_path), str(output_path))
+
+        if journal:
+            journal.mark_completed(key, str(output_path))
+
+    except Exception as exc:
+        part_path.unlink(missing_ok=True)
+        raise S3DownloadError(
+            f"Failed to download s3://{bucket}/{key} -> {output_path}: {exc}"
+        ) from exc
 
     return {
         "status": "downloaded",
@@ -528,6 +578,7 @@ def download_manifest(
     manifest: list[dict[str, Any]],
     overwrite: bool = False,
     verbose: bool = False,
+    journal: DownloadJournal | None = None,
 ) -> list[dict[str, Any]]:
     """
     Download all records in a manifest.
@@ -544,6 +595,8 @@ def download_manifest(
             f"  Downloading {total_files} file(s)"
             f"   Total: {_format_size(total_bytes)}"
         )
+        if journal and journal.completed_count > 0:
+            print(f"  Resuming: {journal.completed_count} file(s) already completed.")
         print(sep)
 
     for i, record in enumerate(manifest, 1):
@@ -566,6 +619,7 @@ def download_manifest(
                 overwrite=overwrite,
                 total_size=size_bytes,
                 verbose=verbose,
+                journal=journal,
             )
 
             if verbose and result["status"] == "skipped_existing":
