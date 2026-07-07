@@ -27,6 +27,82 @@ COLLECTION_LABELS: dict[str, str] = {
 }
 
 
+def normalize_mission_filter(
+    mission_filter: str | list[str] | None,
+) -> set[str]:
+    """
+    Normalize mission filter input.
+
+    Accepted examples:
+        None              -> {"ALL"}
+        []                -> {"ALL"}
+        "ALL"             -> {"ALL"}
+        "S1"              -> {"S1"}
+        ["S1", "S2"]      -> {"S1", "S2"}
+        ["S1,S2"]         -> {"S1", "S2"}
+        ["S1,S2", "S3"]   -> {"S1", "S2", "S3"}
+    """
+    if mission_filter is None:
+        return {"ALL"}
+
+    if isinstance(mission_filter, str):
+        raw_values = [mission_filter]
+    else:
+        raw_values = mission_filter
+
+    normalized: set[str] = set()
+
+    for value in raw_values:
+        for part in str(value).split(","):
+            cleaned = part.strip().upper()
+            if cleaned:
+                normalized.add(cleaned)
+
+    if not normalized:
+        return {"ALL"}
+
+    if "ALL" in normalized:
+        return {"ALL"}
+
+    allowed = {"S1", "S2", "S3"}
+    invalid = normalized - allowed
+
+    if invalid:
+        raise ValueError(
+            "Invalid --stac_check value(s): "
+            + ", ".join(sorted(invalid))
+            + ". Use ALL, S1, S2, S3, or combinations like S1 S2 / S1,S2."
+        )
+
+    return normalized
+
+
+def collection_matches_mission_filter(
+    collection: str,
+    mission_filter: str | list[str] | None,
+) -> bool:
+    """
+    Return True if a collection should be included in the local STAC report.
+    """
+    filters = normalize_mission_filter(mission_filter)
+
+    if "ALL" in filters:
+        return True
+
+    collection = collection.lower()
+
+    if "S1" in filters and collection.startswith("sentinel-1"):
+        return True
+
+    if "S2" in filters and collection.startswith("sentinel-2"):
+        return True
+
+    if "S3" in filters and collection.startswith("sentinel-3"):
+        return True
+
+    return False
+
+
 def is_collection_dir(path: Path) -> bool:
     """
     Return True if a folder looks like a Sentinel collection folder.
@@ -95,7 +171,10 @@ def find_collection_dirs(root_dir: str | Path) -> list[Path]:
     return unique_dirs
 
 
-def build_local_stac_inventory(root_dir: str | Path = "output/downloads") -> dict[str, Any]:
+def build_local_stac_inventory(
+    root_dir: str | Path = "output/downloads",
+    mission_filter: str | list[str] | None = None,
+) -> dict[str, Any]:
     """
     Build a local inventory of already-downloaded Sentinel collections.
 
@@ -126,6 +205,13 @@ def build_local_stac_inventory(root_dir: str | Path = "output/downloads") -> dic
 
     for collection_dir in collection_dirs:
         collection = collection_dir.name.lower()
+
+        if not collection_matches_mission_filter(
+            collection=collection,
+            mission_filter=mission_filter,
+        ):
+            continue
+
         label = COLLECTION_LABELS.get(collection, collection)
 
         for date_dir in collection_dir.iterdir():
@@ -169,16 +255,26 @@ def format_dates(dates: list[str]) -> str:
     return ", ".join(dates)
 
 
-def print_local_stac_report(root_dir: str | Path = "output/downloads") -> None:
+def print_local_stac_report(
+    root_dir: str | Path = "output/downloads",
+    mission_filter: str | list[str] | None = None,
+) -> None:
     """
     Print local downloaded-data inventory.
     """
-    inventory = build_local_stac_inventory(root_dir=root_dir)
+    inventory = build_local_stac_inventory(
+        root_dir=root_dir,
+        mission_filter=mission_filter,
+    )
     collections = inventory["collections"]
+
+    filters = normalize_mission_filter(mission_filter)
+    display_filter = "ALL" if "ALL" in filters else ", ".join(sorted(filters))
 
     print("\nLocal STAC check")
     print("----------------")
     print(f"Root: {inventory['root_dir']}")
+    print(f"Mission filter: {display_filter}")
 
     if not collections:
         print("\nNo downloaded Sentinel collections found.")

@@ -290,6 +290,141 @@ def shorten_sentinel1_file_name(file_name: str) -> str:
 
     return file_name
 
+def parse_sentinel1_item_id(item_id: str) -> dict[str, str]:
+    """
+    Parse Sentinel-1 item id.
+
+    Example:
+        S1A_IW_GRDH_1SDV_20260302T161448_20260302T161513_063451_07F8AF_EF83_COG
+
+    Returns:
+        mission: S1
+        platform: S1A
+        mode: IW
+        product: GRD or SLC
+    """
+    parts = item_id.split("_")
+
+    platform = parts[0] if len(parts) > 0 else "S1"
+    mode = parts[1] if len(parts) > 1 else "IW"
+    product_type = parts[2] if len(parts) > 2 else "GRD"
+
+    if "GRD" in product_type:
+        product = "GRD"
+    elif "SLC" in product_type:
+        product = "SLC"
+    else:
+        product = product_type
+
+    return {
+        "mission": "S1",
+        "platform": platform,
+        "mode": mode,
+        "product": product,
+    }
+
+
+def build_short_sentinel1_product_folder_name(
+    item_id: str,
+    index: int,
+) -> str:
+    """
+    Build short Sentinel-1 product folder name.
+
+    Example:
+        S1_IW_GRD_00
+    """
+    parsed = parse_sentinel1_item_id(item_id)
+
+    return (
+        f"{parsed['mission']}_"
+        f"{parsed['mode']}_"
+        f"{parsed['product']}_"
+        f"{index:02d}"
+    )
+
+
+def parse_sentinel2_item_id(item_id: str) -> dict[str, str]:
+    """
+    Parse Sentinel-2 item id.
+
+    Example:
+        S2B_MSIL2A_20260610T085559_N0512_R007_T35SLV_20260610T111844
+
+    Returns:
+        mission: S2
+        platform: S2B
+        level: L1C or L2A
+        tile: T35SLV
+    """
+    parts = item_id.split("_")
+
+    platform = parts[0] if len(parts) > 0 else "S2"
+    product_type = parts[1] if len(parts) > 1 else "MSIL2A"
+
+    if "L2A" in product_type:
+        level = "L2A"
+    elif "L1C" in product_type:
+        level = "L1C"
+    else:
+        level = "S2"
+
+    tile = "TUNKNOWN"
+    for part in parts:
+        if re.fullmatch(r"T[0-9]{2}[A-Z]{3}", part):
+            tile = part
+            break
+
+    return {
+        "mission": "S2",
+        "platform": platform,
+        "level": level,
+        "tile": tile,
+    }
+
+
+def build_short_sentinel2_product_folder_name(
+    item_id: str,
+    index: int,
+) -> str:
+    """
+    Build short Sentinel-2 product folder name.
+
+    Examples:
+        S2_T35SLV_L1C_00
+        S2_T35SLV_L2A_00
+    """
+    parsed = parse_sentinel2_item_id(item_id)
+
+    return (
+        f"{parsed['mission']}_"
+        f"{parsed['tile']}_"
+        f"{parsed['level']}_"
+        f"{index:02d}"
+    )
+
+
+def shorten_sentinel2_granule_folder_name(
+    folder_name: str,
+    item_id: str,
+) -> str:
+    """
+    Shorten Sentinel-2 granule folder name.
+
+    Examples:
+        L1C_T35SLV_A048367_20260610T090...
+        -> L1C_T35SLV
+
+        L2A_T35SLV_A048367_20260610T090...
+        -> L2A_T35SLV
+    """
+    parsed = parse_sentinel2_item_id(item_id)
+
+    if folder_name.startswith(("L1C_", "L2A_")):
+        return f"{parsed['level']}_{parsed['tile']}"
+
+    return folder_name
+
 def should_keep_sentinel_2_object(
     key: str,
     requested_assets: set[str] | None = None,

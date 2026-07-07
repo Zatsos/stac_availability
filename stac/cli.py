@@ -105,6 +105,19 @@ OUTPUT MODES
   --append-history  Append to a timestamped JSONL/CSV history file (preserves past runs)
   --verbose         Show live progress bars and per-file details during download
 
+LOCAL STAC CHECK
+────────────────
+  Scan local output folders without calling CDSE/STAC:
+
+    python -m stac.cli --stac_check
+    python -m stac.cli --stac_check ALL
+    python -m stac.cli --stac_check S1
+    python -m stac.cli --stac_check S2
+    python -m stac.cli --stac_check S3
+    python -m stac.cli --stac_check S1 S2
+    python -m stac.cli --stac_check S1,S2
+    python -m stac.cli --stac_check S1,S2 S3 --stac-check-dir output
+
 EXAMPLES
 ────────
   # Check local downloaded inventory without calling CDSE/STAC
@@ -333,9 +346,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--stac-check",
         "--stac_check",
-        action="store_true",
+        nargs="*",
+        default=None,
         dest="stac_check",
-        help="Scan local output folders and report already-downloaded Sentinel collections/dates.",
+        help=(
+            "Scan local output folders and report already-downloaded Sentinel collections/dates. "
+            "Use ALL, S1, S2, S3, or combinations like S1 S2 or S1,S2. "
+            "If no value is provided, ALL is used."
+        ),
     )
 
     parser.add_argument(
@@ -348,7 +366,7 @@ def parse_args() -> argparse.Namespace:
 
     args = parser.parse_args()
 
-    if args.stac_check:
+    if args.stac_check is not None:
         return args
 
     missing_args = []
@@ -611,8 +629,11 @@ def _handle_availability_query(args: argparse.Namespace) -> None:
 def main() -> None:
     args = parse_args()
 
-    if args.stac_check:
-        print_local_stac_report(root_dir=args.stac_check_dir)
+    if args.stac_check is not None:
+        print_local_stac_report(
+            root_dir=args.stac_check_dir,
+            mission_filter=args.stac_check,
+        )
         return
 
     if args.s3_download:
