@@ -504,6 +504,19 @@ def download_available_assets_from_s3(
                 1 for row in conversion_results if row["status"] == "failed"
             ),
         }
+        result["failed_conversion_results"] = [
+            {
+                "input_path": row.get("input_path"),
+                "output_path": row.get("output_path"),
+                "asset_name": row.get("asset_name"),
+                "collection": row.get("collection"),
+                "date": row.get("date"),
+                "item_id": row.get("item_id"),
+                "error": row.get("error"),
+            }
+            for row in conversion_results
+            if row.get("status") == "failed"
+        ]
     else:
         conversion_results = []
         result["conversion_results"] = []
@@ -543,40 +556,61 @@ def download_available_assets_from_s3(
                 "failed": 1,
             }
                 # Sentinel-3 NetCDF clipping.
-        netcdf_clip_results = clip_download_results_to_netcdf_bbox(
-            download_results=download_results,
-            bbox=bbox,
-            overwrite=overwrite,
-            delete_source=True,
-            pad_pixels=10,
+        has_sentinel3_collection = any(
+            collection.lower().startswith("sentinel-3")
+            for collection in collections
         )
 
-        netcdf_clip_metadata_path = write_netcdf_clip_metadata(
-            output_dir=output_dir,
-            bbox=bbox,
-            collections=collections,
-            start_date=start_date,
-            end_date=end_date,
-            clip_results=netcdf_clip_results,
+        if has_sentinel3_collection:
+            # Sentinel-3 NetCDF clipping.
+            has_sentinel3_collection = any(
+            collection.lower().startswith("sentinel-3")
+            for collection in collections
         )
 
-        result["netcdf_clip_results"] = netcdf_clip_results
-        result["netcdf_clip_metadata_path"] = str(netcdf_clip_metadata_path)
-        result["netcdf_clip_counts"] = summarize_netcdf_clip_results(
-            netcdf_clip_results
-        )
+        if has_sentinel3_collection:
+            # Sentinel-3 NetCDF clipping.
+            netcdf_clip_results = clip_download_results_to_netcdf_bbox(
+                download_results=download_results,
+                bbox=bbox,
+                overwrite=overwrite,
+                delete_source=True,
+                pad_pixels=10,
+            )
 
-        # Sentinel-3 clipped NetCDF -> GeoTIFF conversion.
-        netcdf_geotiff_results = convert_netcdf_clip_results_to_geotiffs(
-            netcdf_clip_results=netcdf_clip_results,
-            overwrite=overwrite,
-            delete_source_nc=True,
-        )
+            netcdf_clip_metadata_path = write_netcdf_clip_metadata(
+                output_dir=output_dir,
+                bbox=bbox,
+                collections=collections,
+                start_date=start_date,
+                end_date=end_date,
+                clip_results=netcdf_clip_results,
+            )
 
-        result["netcdf_geotiff_results"] = netcdf_geotiff_results
-        result["netcdf_geotiff_counts"] = summarize_netcdf_geotiff_results(
-            netcdf_geotiff_results
-        )
+            result["netcdf_clip_results"] = netcdf_clip_results
+            result["netcdf_clip_metadata_path"] = str(netcdf_clip_metadata_path)
+            result["netcdf_clip_counts"] = summarize_netcdf_clip_results(
+                netcdf_clip_results
+            )
+
+            # Sentinel-3 clipped NetCDF -> GeoTIFF conversion.
+            netcdf_geotiff_results = convert_netcdf_clip_results_to_geotiffs(
+                netcdf_clip_results=netcdf_clip_results,
+                overwrite=overwrite,
+                delete_source_nc=True,
+            )
+
+            result["netcdf_geotiff_results"] = netcdf_geotiff_results
+            result["netcdf_geotiff_counts"] = summarize_netcdf_geotiff_results(
+                netcdf_geotiff_results
+            )
+
+        else:
+            result["netcdf_clip_results"] = []
+            result["netcdf_clip_metadata_path"] = None
+            result["netcdf_clip_counts"] = {}
+            result["netcdf_geotiff_results"] = []
+            result["netcdf_geotiff_counts"] = {}
 
     else:
         result["clip_results"] = []

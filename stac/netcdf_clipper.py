@@ -7,7 +7,7 @@ from typing import Any
 
 import netCDF4
 import numpy as np
-
+import re
 
 class NetCDFClipError(RuntimeError):
     """Raised when NetCDF clipping fails."""
@@ -26,15 +26,35 @@ def is_netcdf_file(path: str | Path) -> bool:
     return Path(path).suffix.lower() == ".nc"
 
 
-def build_clipped_output_path(path: str | Path) -> Path:
+def build_clipped_output_path(raster_path: str | Path) -> Path:
     """
-    Build output path for a clipped NetCDF file.
+    Build the final clipped raster path.
 
-    Example:
-        Oa01_radiance.nc -> Oa01_radiance_clipped.nc
+    Sentinel-2 L2A band names are shortened:
+
+        T35SLU_20260610T085559_B02_10m.tif
+        -> B02_10m_clipped.tif
+
+        T35SLU_20260610T085559_AOT_10m.tif
+        -> AOT_10m_clipped.tif
+
+    Quality mask names are already readable and are kept as-is:
+
+        MSK_DETFOO_B01.tif
+        -> MSK_DETFOO_B01_clipped.tif
     """
-    path = Path(path)
-    return path.with_name(f"{path.stem}_clipped{path.suffix}")
+    raster_path = Path(raster_path)
+    stem = raster_path.stem
+
+    sentinel2_match = re.match(
+        r"^T[0-9]{2}[A-Z]{3}_\d{8}T\d{6}_(.+)$",
+        stem,
+    )
+
+    if sentinel2_match:
+        stem = sentinel2_match.group(1)
+
+    return raster_path.with_name(f"{stem}_clipped{raster_path.suffix}")
 
 
 def normalize_collection(collection: str | None) -> str:

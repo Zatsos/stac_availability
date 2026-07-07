@@ -247,6 +247,48 @@ def should_keep_sentinel_1_object(key: str) -> bool:
 
     return False
 
+def shorten_sentinel1_file_name(file_name: str) -> str:
+    """
+    Shorten Sentinel-1 measurement and annotation file names.
+
+    Examples:
+        s1a-iw-grd-vh-20260302t161448-20260302t161513-063451-07f8af-002-cog.tiff
+        -> s1a-iw-grd-vh.tiff
+
+        calibration-s1a-iw-grd-vh-20260302t161448-20260302t161513-063451-07f8af-002-cog.xml
+        -> calibration-s1a-iw-grd-vh.xml
+
+        noise-s1a-iw-grd-vh-20260302t161448-20260302t161513-063451-07f8af-002-cog.xml
+        -> noise-s1a-iw-grd-vh.xml
+
+        rfi-s1a-iw-grd-vh-20260302t161448-20260302t161513-063451-07f8af-002-cog.xml
+        -> rfi-s1a-iw-grd-vh.xml
+    """
+    path = Path(file_name)
+    stem = path.stem
+    suffix = path.suffix
+
+    measurement_match = re.match(
+        r"^(s1[a-c]-iw-grd-(vv|vh|hh|hv))-.*-cog$",
+        stem,
+        flags=re.IGNORECASE,
+    )
+
+    if measurement_match:
+        return f"{measurement_match.group(1).lower()}{suffix}"
+
+    annotation_match = re.match(
+        r"^(calibration|noise|rfi)-(s1[a-c]-iw-grd-(vv|vh|hh|hv))-.*-cog$",
+        stem,
+        flags=re.IGNORECASE,
+    )
+
+    if annotation_match:
+        prefix = annotation_match.group(1).lower()
+        base_name = annotation_match.group(2).lower()
+        return f"{prefix}-{base_name}{suffix}"
+
+    return file_name
 
 def should_keep_sentinel_2_object(
     key: str,
@@ -264,8 +306,9 @@ def should_keep_sentinel_2_object(
         return False
 
     filename = Path(lowered).name
-    if filename.startswith("tci_") or "_tci_" in filename:
+    if filename.startswith("tci_") or "_tci_" in filename or "_tci." in filename:
         return False
+
     if "_pvi." in filename or filename.endswith("pvi.jp2") or filename.endswith("pvi.tif"):
         return False
 
@@ -357,23 +400,50 @@ def build_full_product_output_path(
     item_id: str,
     product_prefix: str,
     key: str,
+    product_folder_name: str | None = None,
 ) -> Path:
     relative_path = key.removeprefix(product_prefix).lstrip("/")
 
     if not relative_path:
         relative_path = Path(key).name
 
-    safe_parts = [
-        sanitize_filename(part)
+    relative_parts = [
+        part
         for part in relative_path.split("/")
         if part
     ]
+
+    collection_lower = collection.lower()
+
+    if product_folder_name is None:
+        product_folder_name = sanitize_filename(item_id)
+
+    safe_parts: list[str] = []
+
+    for index, part in enumerate(relative_parts):
+        cleaned_part = sanitize_filename(part)
+        if collection_lower.startswith("sentinel-1"):
+            cleaned_part = sanitize_filename(
+                shorten_sentinel1_file_name(part)
+            )
+        if collection_lower in {"sentinel-2-l1c", "sentinel-2-l2a"}:
+            previous_part = relative_parts[index - 1] if index > 0 else ""
+
+            if previous_part.upper() == "GRANULE":
+                cleaned_part = sanitize_filename(
+                    shorten_sentinel2_granule_folder_name(
+                        folder_name=part,
+                        item_id=item_id,
+                    )
+                )
+
+        safe_parts.append(cleaned_part)
 
     return (
         Path(output_dir)
         / sanitize_filename(collection)
         / sanitize_filename(date)
-        / sanitize_filename(item_id)
+        / sanitize_filename(product_folder_name)
         / Path(*safe_parts)
     )
 
@@ -398,6 +468,9 @@ def build_s3_download_manifest(
     bucket = get_cdse_bucket_name()
     seen_keys: set[str] = set()
 
+    sentinel1_items_by_date: dict[str, list[str]] = {}
+    sentinel2_items_by_date: dict[str, list[str]] = {}
+
     for item in raw_items:
         collection = item.get("collection", "unknown")
         item_id = item.get("id", "unknown")
@@ -406,6 +479,48 @@ def build_s3_download_manifest(
         datetime_value = properties.get("datetime", "")
         date = datetime_value[:10] if datetime_value else "unknown-date"
 
+        collection_lower = collection.lower()
+
+        if collection_lower.startswith("sentinel-1"):
+            sentinel1_items_by_date.setdefault(date, [])
+            if item_id not in sentinel1_items_by_date[date]:
+                sentinel1_items_by_date[date].append(item_id)
+
+        if collection_lower in {"sentinel-2-l1c", "sentinel-2-l2a"}:
+            sentinel2_items_by_date.setdefault(date, [])
+            if item_id not in sentinel2_items_by_date[date]:
+                sentinel2_items_by_date[date].append(item_id)
+
+    sentinel1_folder_names: dict[tuple[str, str], str] = {}
+    sentinel2_folder_names: dict[tuple[str, str], str] = {}
+
+    for date, item_ids in sentinel1_items_by_date.items():
+        for index, item_id in enumerate(sorted(item_ids)):
+            sentinel1_folder_names[(date, item_id)] = (
+                build_short_sentinel1_product_folder_name(
+                    item_id=item_id,
+                    index=index,
+                )
+            )
+
+    for date, item_ids in sentinel2_items_by_date.items():
+        for index, item_id in enumerate(sorted(item_ids)):
+            sentinel2_folder_names[(date, item_id)] = (
+                build_short_sentinel2_product_folder_name(
+                    item_id=item_id,
+                    index=index,
+                )
+            )
+
+    for item in raw_items:
+        collection = item.get("collection", "unknown")
+        item_id = item.get("id", "unknown")
+
+        properties = item.get("properties", {}) or {}
+        datetime_value = properties.get("datetime", "")
+        date = datetime_value[:10] if datetime_value else "unknown-date"
+
+        collection_lower = collection.lower()
         product_prefixes = find_product_prefixes_for_item(item)
 
         for product_prefix in product_prefixes:
@@ -429,7 +544,22 @@ def build_s3_download_manifest(
 
                 seen_keys.add(key)
 
+                product_folder_name = None
+
+                if collection_lower.startswith("sentinel-1"):
+                    product_folder_name = sentinel1_folder_names.get(
+                        (date, item_id),
+                        sanitize_filename(item_id),
+                    )
+
+                if collection_lower in {"sentinel-2-l1c", "sentinel-2-l2a"}:
+                    product_folder_name = sentinel2_folder_names.get(
+                        (date, item_id),
+                        sanitize_filename(item_id),
+                    )
+
                 output_path = build_full_product_output_path(
+                    product_folder_name=product_folder_name,
                     output_dir=output_dir,
                     collection=collection,
                     date=date,
@@ -509,16 +639,33 @@ def download_s3_object(
         # JP2 was converted to TIF and source deleted.
         if suffix in {".jp2", ".j2k", ".j2c"}:
             tif_path = output_path.with_suffix(".tif")
+
             if tif_path.exists():
-                return {"status": "skipped_existing", "bucket": bucket, "key": key, "output_path": str(output_path), "size_bytes": None}
+                return {
+                    "status": "skipped_existing",
+                    "bucket": bucket,
+                    "key": key,
+                    "output_path": str(output_path),
+                    "size_bytes": None,
+                }
+
             clipped_tif = tif_path.with_name(f"{tif_path.stem}_clipped.tif")
             if clipped_tif.exists():
                 return {"status": "skipped_existing", "bucket": bucket, "key": key, "output_path": str(output_path), "size_bytes": None}
         # TIF was clipped and full-size source deleted.
         if suffix in {".tif", ".tiff"}:
-            clipped = output_path.with_name(f"{output_path.stem}_clipped{output_path.suffix}")
+            clipped = output_path.with_name(
+                f"{output_path.stem}_clipped{output_path.suffix}"
+            )
+
             if clipped.exists():
-                return {"status": "skipped_existing", "bucket": bucket, "key": key, "output_path": str(output_path), "size_bytes": None}
+                return {
+                    "status": "skipped_existing",
+                    "bucket": bucket,
+                    "key": key,
+                    "output_path": str(output_path),
+                    "size_bytes": None,
+                }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -639,6 +786,7 @@ def download_manifest(
         except Exception as exc:
             if verbose:
                 print(f"         → FAILED: {exc}")
+
             results.append(
                 {
                     "status": "failed",

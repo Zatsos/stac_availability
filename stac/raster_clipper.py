@@ -9,6 +9,7 @@ from rasterio.mask import mask
 from rasterio.warp import calculate_default_transform, reproject, Resampling, transform_bounds
 from rasterio.io import MemoryFile
 from tqdm import tqdm
+import re
 
 
 class RasterClipError(RuntimeError):
@@ -26,11 +27,40 @@ def build_clipped_output_path(raster_path: str | Path) -> Path:
     """
     Build the final clipped raster path.
 
-    Example:
-        B04_10m.tif -> B04_10m_clipped.tif
+    Sentinel-2 band names are shortened:
+
+        T35SLV_20260610T085559_B02_10m.tif
+        -> B02_10m_clipped.tif
+
+        T35SLV_20260610T085559_B02.tif
+        -> B02_clipped.tif
+
+    Sentinel-1 measurement names are shortened:
+
+        s1a-iw-grd-vh-20260302t161448-20260302t161513-063451-07f8af-002-cog.tiff
+        -> s1a-iw-grd-vh_clipped.tiff
     """
     raster_path = Path(raster_path)
-    return raster_path.with_name(f"{raster_path.stem}_clipped{raster_path.suffix}")
+    stem = raster_path.stem
+
+    sentinel2_match = re.match(
+        r"^T[0-9]{2}[A-Z]{3}_\d{8}T\d{6}_(.+)$",
+        stem,
+    )
+
+    if sentinel2_match:
+        stem = sentinel2_match.group(1)
+
+    sentinel1_match = re.match(
+        r"^(s1[a-c]-iw-grd-(vv|vh|hh|hv))-.*-cog$",
+        stem,
+        flags=re.IGNORECASE,
+    )
+
+    if sentinel1_match:
+        stem = sentinel1_match.group(1).lower()
+
+    return raster_path.with_name(f"{stem}_clipped{raster_path.suffix}")
 
 
 def bbox_to_geojson_polygon(bbox: list[float]) -> dict[str, Any]:
