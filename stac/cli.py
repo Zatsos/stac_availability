@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import json
+from pathlib import Path
 
 from stac.export import (
     append_jsonl,
@@ -17,6 +17,8 @@ from stac.service import (
     get_available_assets_by_date,
     get_available_dates,
 )
+
+from stac.local_inventory import print_local_stac_report
 
 
 _CLI_EPILOG = r"""
@@ -105,6 +107,12 @@ OUTPUT MODES
 
 EXAMPLES
 ────────
+  # Check local downloaded inventory without calling CDSE/STAC
+  python -m stac.cli --stac_check
+
+  # Check local downloaded inventory under all output folders
+  python -m stac.cli --stac_check --stac-check-dir output
+
   # Check Sentinel-1 availability for a single day, print as table
   python -m stac.cli --bbox 24.90 35.15 25.40 35.50 \
     --start-date 2026-03-02 --end-date 2026-03-02 \
@@ -173,28 +181,28 @@ def parse_args() -> argparse.Namespace:
         "--bbox",
         nargs=4,
         type=float,
-        required=True,
+        required=False,
         metavar=("MIN_LON", "MIN_LAT", "MAX_LON", "MAX_LAT"),
         help="Bounding box in EPSG:4326 format.",
     )
 
     parser.add_argument(
         "--start-date",
-        required=True,
+        required=False,
         help="Start date in YYYY-MM-DD format.",
     )
 
     parser.add_argument(
         "--end-date",
-        required=True,
+        required=False,
         help="End date in YYYY-MM-DD format.",
     )
 
     parser.add_argument(
         "--collections",
         nargs="+",
-        required=True,
-        help="STAC collections, for example: sentinel-1-grd sentinel-2-l1c",
+        required=False,
+        help="STAC collections, for example: sentinel-1-grd sentinel-2-l1c.",
     )
 
     parser.add_argument(
@@ -202,7 +210,7 @@ def parse_args() -> argparse.Namespace:
         nargs="*",
         default=None,
         help=(
-            "Assets/bands to download. Examples: VV VH  or  B02 B03 B04 B08  or  ALL. "
+            "Assets/bands to download. Examples: VV VH or B02 B03 B04 B08 or ALL. "
             "If omitted or ALL, every band at its native resolution is downloaded."
         ),
     )
@@ -239,15 +247,18 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
-    "--simple-by-date",
-    action="store_true",
-    help="Return simplified dictionary: {date: available_assets}. Requires exactly one collection.",
+        "--simple-by-date",
+        action="store_true",
+        help=(
+            "Return simplified dictionary: {date: available_assets}. "
+            "Requires exactly one collection."
+        ),
     )
 
     parser.add_argument(
-    "--use-datetime",
-    action="store_true",
-    help="Use acquisition datetime as dictionary keys instead of date-only keys.",
+        "--use-datetime",
+        action="store_true",
+        help="Use acquisition datetime as dictionary keys instead of date-only keys.",
     )
 
     parser.add_argument(
@@ -255,6 +266,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Append results to history files instead of overwriting output files.",
     )
+
     parser.add_argument(
         "--s3-download",
         action="store_true",
@@ -266,10 +278,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Build S3 download manifest without downloading files.",
     )
+
     parser.add_argument(
-    "--dry-run-output",
-    default="output/dry_test_results.txt",
-    help="Path where dry-run results will be saved as a text file.",
+        "--dry-run-output",
+        default="output/dry_test_results.txt",
+        help="Path where dry-run results will be saved as a text file.",
     )
 
     parser.add_argument(
@@ -283,40 +296,95 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Overwrite already downloaded files.",
     )
+
     parser.add_argument(
         "--no-geotiff-conversion",
         action="store_true",
         help="Disable automatic JP2 to GeoTIFF conversion after S3 download.",
     )
+
     parser.add_argument(
-    "--keep-jp2",
-    action="store_true",
-    help="Keep original JP2 files after successful GeoTIFF conversion.",
+        "--keep-jp2",
+        action="store_true",
+        help="Keep original JP2 files after successful GeoTIFF conversion.",
     )
+
     parser.add_argument(
-    "--clip-to-bbox",
-    action="store_true",
-    help="Clip converted GeoTIFF rasters to the requested bbox and delete full-size raster intermediates.",
+        "--clip-to-bbox",
+        action="store_true",
+        help=(
+            "Clip converted GeoTIFF rasters to the requested bbox and delete "
+            "full-size raster intermediates."
+        ),
     )
+
     parser.add_argument(
-    "--table",
-    action="store_true",
-    help="Print the availability summary as a human-readable table instead of JSON.",
+        "--table",
+        action="store_true",
+        help="Print the availability summary as a human-readable table instead of JSON.",
     )
+
     parser.add_argument(
-    "--verbose",
-    action="store_true",
-    help="Show live progress bars and per-file details during download.",
+        "--verbose",
+        action="store_true",
+        help="Show live progress bars and per-file details during download.",
     )
-    return parser.parse_args()
+
+    parser.add_argument(
+        "--stac-check",
+        "--stac_check",
+        action="store_true",
+        dest="stac_check",
+        help="Scan local output folders and report already-downloaded Sentinel collections/dates.",
+    )
+
+    parser.add_argument(
+        "--stac-check-dir",
+        "--stac_check_dir",
+        default="output/downloads",
+        dest="stac_check_dir",
+        help="Root folder to scan for local downloaded Sentinel products.",
+    )
+
+    args = parser.parse_args()
+
+    if args.stac_check:
+        return args
+
+    missing_args = []
+
+    if args.bbox is None:
+        missing_args.append("--bbox")
+
+    if args.start_date is None:
+        missing_args.append("--start-date")
+
+    if args.end_date is None:
+        missing_args.append("--end-date")
+
+    if args.collections is None:
+        missing_args.append("--collections")
+
+    if missing_args:
+        parser.error(
+            "the following arguments are required unless --stac_check is used: "
+            + ", ".join(missing_args)
+        )
+
+    return args
 
 
-def _print_summary_table(summary: list) -> None:
+def _print_summary_table(summary: list[dict]) -> None:
     if not summary:
         print("\nNo results found.")
         return
 
-    col_widths = {"date": 10, "mission": 10, "product": 7, "items": 5}
+    col_widths = {
+        "date": 10,
+        "mission": 10,
+        "product": 7,
+        "items": 5,
+    }
     asset_col_width = 50
 
     header = (
@@ -348,113 +416,145 @@ def _print_summary_table(summary: list) -> None:
         )
 
 
-def main() -> None:
-    args = parse_args()
+def _print_s3_download_result(result: dict, args: argparse.Namespace) -> None:
+    print(json.dumps(result["counts"], indent=2, ensure_ascii=False))
 
-    if args.s3_download:
-        result = download_available_assets_from_s3(
-            bbox=args.bbox,
-            start_date=args.start_date,
-            end_date=args.end_date,
-            collections=args.collections,
-            requested_assets=args.assets,
-            output_dir=args.download_dir,
-            dry_run=args.dry_run,
-            overwrite=args.overwrite,
-            limit=args.limit,
-            convert_to_geotiff=not args.no_geotiff_conversion,
-            delete_source_jp2=not args.keep_jp2,
-            clip_to_bbox=args.clip_to_bbox,
-            delete_full_raster_after_clip=True,
-            verbose=args.verbose,
-        )
+    if args.dry_run:
+        dry_run_output_path = Path(args.dry_run_output)
+        dry_run_output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        print(json.dumps(result["counts"], indent=2, ensure_ascii=False))
-
-        if args.dry_run:
-            dry_run_output_path = Path(args.dry_run_output)
-            dry_run_output_path.parent.mkdir(parents=True, exist_ok=True)
-
-            dry_run_text = json.dumps(
-                {
-                    "counts": result["counts"],
-                    "request": result["request"],
-                    "manifest": result["manifest"],
-                },
+        dry_run_text = json.dumps(
+            {
+                "counts": result["counts"],
+                "request": result["request"],
+                "manifest": result["manifest"],
+            },
             indent=2,
             ensure_ascii=False,
-            )
-
-            dry_run_output_path.write_text(
-            dry_run_text,
-            encoding="utf-8",
-            )
-
-            print("\nDry-run results saved to:")
-            print(f"- {dry_run_output_path}")
-        else:
-            print("\nS3 download counts:")
-            print(json.dumps(result.get("download_counts", {}), indent=2, ensure_ascii=False))
-
-            if not args.dry_run and not args.no_geotiff_conversion:
-                print("\nGeoTIFF conversion counts:")
-                print(
-                    json.dumps(
-                        result.get("conversion_counts", {}),
-                        indent=2,
-                        ensure_ascii=False,
-                    )
-                )
-            if args.clip_to_bbox:
-                print("\nBBox clipping counts:")
-                print(
-                    json.dumps(
-                        result.get("clip_counts", {}),
-                        indent=2,
-                        ensure_ascii=False,
-                    )
-                )
-                print("\nClip metadata:")
-                print(f"- {result.get('clip_metadata_path')}") 
-                print("\nSentinel-3 NetCDF clipping counts:")
-                print(
-                    json.dumps(
-                        result.get("netcdf_clip_counts", {}),
-                        indent=2,
-                        ensure_ascii=False,
-                    )
-                )
-                print("\nSentinel-3 NetCDF to GeoTIFF counts:")
-                print(
-                    json.dumps(
-                        result.get("netcdf_geotiff_counts", {}),
-                        indent=2,
-                        ensure_ascii=False,
-                    )
-                )               
-        return
-    
-    if args.simple_by_date:
-        if len(args.collections) != 1:
-            raise ValueError(
-                "--simple-by-date requires exactly one collection. "
-                "Use the existing rich output for multiple collections."
-            )
-
-        simple_result = get_available_assets_by_date(
-            bbox=args.bbox,
-            start_date=args.start_date,
-            end_date=args.end_date,
-            collection=args.collections[0],
-            requested_assets=args.assets,
-            include_processing_assets=True,
-            use_datetime=args.use_datetime,
-            limit=args.limit,
         )
 
-        print(json.dumps(simple_result, indent=2, ensure_ascii=False))
+        dry_run_output_path.write_text(
+            dry_run_text,
+            encoding="utf-8",
+        )
+
+        print("\nDry-run results saved to:")
+        print(f"- {dry_run_output_path}")
         return
 
+    print("\nS3 download counts:")
+    print(
+        json.dumps(
+            result.get("download_counts", {}),
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+
+    if not args.no_geotiff_conversion:
+        print("\nGeoTIFF conversion counts:")
+        print(
+            json.dumps(
+                result.get("conversion_counts", {}),
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+
+        failed_conversion_results = result.get("failed_conversion_results", [])
+
+        if failed_conversion_results:
+            print("\nFailed GeoTIFF conversion files:")
+            print(
+                json.dumps(
+                    failed_conversion_results,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+
+    if args.clip_to_bbox:
+        print("\nBBox clipping counts:")
+        print(
+            json.dumps(
+                result.get("clip_counts", {}),
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+
+        clip_metadata_paths = result.get("clip_metadata_path")
+
+        print("\nClip metadata:")
+        if isinstance(clip_metadata_paths, list):
+            print(f"- {len(clip_metadata_paths)} metadata file(s) written")
+        else:
+            print(f"- {clip_metadata_paths}")
+
+        if result.get("netcdf_clip_counts"):
+            print("\nSentinel-3 NetCDF clipping counts:")
+            print(
+                json.dumps(
+                    result.get("netcdf_clip_counts", {}),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+
+        if result.get("netcdf_geotiff_counts"):
+            print("\nSentinel-3 NetCDF to GeoTIFF counts:")
+            print(
+                json.dumps(
+                    result.get("netcdf_geotiff_counts", {}),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+
+
+def _handle_s3_download(args: argparse.Namespace) -> None:
+    result = download_available_assets_from_s3(
+        bbox=args.bbox,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        collections=args.collections,
+        requested_assets=args.assets,
+        output_dir=args.download_dir,
+        dry_run=args.dry_run,
+        overwrite=args.overwrite,
+        limit=args.limit,
+        convert_to_geotiff=not args.no_geotiff_conversion,
+        delete_source_jp2=not args.keep_jp2,
+        clip_to_bbox=args.clip_to_bbox,
+        delete_full_raster_after_clip=True,
+        verbose=args.verbose,
+    )
+
+    _print_s3_download_result(result=result, args=args)
+
+
+def _handle_simple_by_date(args: argparse.Namespace) -> None:
+    if len(args.collections) != 1:
+        raise ValueError(
+            "--simple-by-date requires exactly one collection. "
+            "Use the existing rich output for multiple collections."
+        )
+
+    simple_result = get_available_assets_by_date(
+        bbox=args.bbox,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        collection=args.collections[0],
+        requested_assets=args.assets,
+        include_processing_assets=True,
+        use_datetime=args.use_datetime,
+        limit=args.limit,
+    )
+
+    print(json.dumps(simple_result, indent=2, ensure_ascii=False))
+
+
+def _handle_availability_query(args: argparse.Namespace) -> None:
     result = get_available_dates(
         bbox=args.bbox,
         start_date=args.start_date,
@@ -475,35 +575,56 @@ def main() -> None:
     if args.show_grouped:
         print("\nGrouped:")
         print(json.dumps(result["grouped"], indent=2, ensure_ascii=False))
-    
-    if not args.no_save:
-        if args.append_history:
-            run_id = create_run_id()
 
-            jsonl_path = args.output_json
-            if jsonl_path.endswith(".json"):
-                jsonl_path = jsonl_path.replace(".json", ".jsonl")
+    if args.no_save:
+        return
 
-            append_jsonl(result, jsonl_path, run_id)
-            append_summary_csv(
-                summary=result["summary"],
-                output_path=args.output_csv,
-                run_id=run_id,
-                request=result["request"],
-            )
+    if args.append_history:
+        run_id = create_run_id()
 
-            print("\nAppended history:")
-            print(f"- JSONL: {jsonl_path}")
-            print(f"- CSV: {args.output_csv}")
-            print(f"- Run ID: {run_id}")
+        jsonl_path = args.output_json
+        if jsonl_path.endswith(".json"):
+            jsonl_path = jsonl_path.replace(".json", ".jsonl")
 
-        else:
-            save_json(result, args.output_json)
-            save_summary_csv(result["summary"], args.output_csv)
+        append_jsonl(result, jsonl_path, run_id)
+        append_summary_csv(
+            summary=result["summary"],
+            output_path=args.output_csv,
+            run_id=run_id,
+            request=result["request"],
+        )
 
-            print("\nSaved files:")
-            print(f"- JSON: {args.output_json}")
-            print(f"- CSV: {args.output_csv}")
+        print("\nAppended history:")
+        print(f"- JSONL: {jsonl_path}")
+        print(f"- CSV: {args.output_csv}")
+        print(f"- Run ID: {run_id}")
+        return
+
+    save_json(result, args.output_json)
+    save_summary_csv(result["summary"], args.output_csv)
+
+    print("\nSaved files:")
+    print(f"- JSON: {args.output_json}")
+    print(f"- CSV: {args.output_csv}")
+
+
+def main() -> None:
+    args = parse_args()
+
+    if args.stac_check:
+        print_local_stac_report(root_dir=args.stac_check_dir)
+        return
+
+    if args.s3_download:
+        _handle_s3_download(args)
+        return
+
+    if args.simple_by_date:
+        _handle_simple_by_date(args)
+        return
+
+    _handle_availability_query(args)
+
 
 if __name__ == "__main__":
     main()
