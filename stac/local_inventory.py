@@ -4,8 +4,26 @@ import re
 from pathlib import Path
 from typing import Any
 
+try:
+    import mgrs
+except ImportError:
+    mgrs = None
+
+try:
+    import reverse_geocode
+except ImportError:
+    reverse_geocode = None
+
+try:
+    import rasterio
+    from rasterio.warp import transform_bounds
+except ImportError:
+    rasterio = None
+    transform_bounds = None
+
 
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+SENTINEL2_TILE_PATTERN = re.compile(r"T[0-9]{2}[A-Z]{3}", re.IGNORECASE)
 
 
 COLLECTION_LABELS: dict[str, str] = {
@@ -142,6 +160,275 @@ def count_product_folders(date_dir: Path) -> int:
         return 0
 
 
+def extract_sentinel2_tiles_from_name(name: str) -> set[str]:
+    """
+    Extract Sentinel-2 MGRS tile codes from a folder/file name.
+
+    Examples:
+        S2_T35SLU_L1C_00      -> {"T35SLU"}
+        L1C_T35SLV            -> {"T35SLV"}
+        T35SLV_20260610_B02   -> {"T35SLV"}
+    """
+    return {
+        match.group(0).upper()
+        for match in SENTINEL2_TILE_PATTERN.finditer(name)
+    }
+
+
+def extract_sentinel2_tiles_from_date_dir(date_dir: Path) -> set[str]:
+    """
+    Extract Sentinel-2 tile codes by scanning folder names below a date folder.
+    """
+    tiles: set[str] = set()
+
+    try:
+        for path in date_dir.rglob("*"):
+            tiles.update(extract_sentinel2_tiles_from_name(path.name))
+    except PermissionError:
+        return tiles
+
+    return tiles
+
+
+def sentinel2_tile_to_center_mgrs(tile: str) -> str:
+    """
+    Convert Sentinel-2 tile code to a center-point MGRS reference.
+
+    Example:
+        T35SLU -> 35SLU5000050000
+    """
+    tile = tile.upper().strip()
+
+    if tile.startswith("T"):
+        tile = tile[1:]
+
+    return f"{tile}5000050000"
+
+
+def sentinel2_tile_to_center_latlon(tile: str) -> tuple[float, float] | None:
+    """
+    Convert Sentinel-2 MGRS tile code to approximate center lat/lon.
+
+    Returns:
+        (lat, lon)
+    """
+    if mgrs is None:
+        return None
+
+    try:
+        converter = mgrs.MGRS()
+        mgrs_ref = sentinel2_tile_to_center_mgrs(tile)
+        lat, lon = converter.toLatLon(mgrs_ref)
+    except Exception:
+        return None
+
+    return float(lat), float(lon)
+
+
+def raster_center_latlon(raster_path: Path) -> tuple[float, float] | None:
+    """
+    Read raster bounds and return approximate center point as (lat, lon).
+
+    Works for Sentinel-1, Sentinel-2, and Sentinel-3 GeoTIFF/TIFF files
+    as long as they have CRS information.
+    """
+    if rasterio is None:
+        return None
+
+    try:
+        with rasterio.open(raster_path) as src:
+            if src.crs is None:
+                return None
+
+            bounds = src.bounds
+
+            if src.crs.to_epsg() == 4326:
+                left, bottom, right, top = bounds
+            else:
+                if transform_bounds is None:
+                    return None
+
+                left, bottom, right, top = transform_bounds(
+                    src.crs,
+                    "EPSG:4326",
+                    bounds.left,
+                    bounds.bottom,
+                    bounds.right,
+                    bounds.top,
+                    densify_pts=21,
+                )
+
+            lat = (bottom + top) / 2.0
+            lon = (left + right) / 2.0
+
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                return None
+
+            return float(lat), float(lon)
+
+    except Exception:
+        return None
+
+
+def collect_raster_center_points(date_dir: Path, max_points: int = 10) -> list[tuple[float, float]]:
+    """
+    Collect approximate center points from local raster files.
+
+    Limits the number of rasters inspected so the STAC check stays fast.
+    """
+    points: list[tuple[float, float]] = []
+
+    try:
+        raster_paths = sorted(
+            path
+            for path in date_dir.rglob("*")
+            if path.is_file() and path.suffix.lower() in {".tif", ".tiff"}
+        )
+    except PermissionError:
+        return points
+
+    # Prefer clipped rasters because they are closer to the user's requested bbox.
+    clipped_paths = [
+        path
+        for path in raster_paths
+        if "clipped" in path.stem.lower()
+    ]
+    candidate_paths = clipped_paths or raster_paths
+
+    for path in candidate_paths:
+        point = raster_center_latlon(path)
+
+        if point is None:
+            continue
+
+        if point not in points:
+            points.append(point)
+
+        if len(points) >= max_points:
+            break
+
+    return points
+
+
+def reverse_geocode_latlon(lat: float, lon: float) -> str | None:
+    """
+    Convert lat/lon to a readable approximate regional label.
+
+    We intentionally omit the nearest city because reverse geocoding can return
+    a small village/town near the raster center. For the local STAC report,
+    region + country is cleaner:
+
+        Mokhós, Crete, Greece -> Crete, Greece
+    """
+    if reverse_geocode is None:
+        return None
+
+    try:
+        result = reverse_geocode.search([(lat, lon)])[0]
+    except Exception:
+        return None
+
+    region = (
+        result.get("admin1")
+        or result.get("admin2")
+        or result.get("state")
+        or result.get("region")
+    )
+
+    country = result.get("country")
+
+    parts = []
+    for part in [region, country]:
+        if part and part not in parts:
+            parts.append(part)
+
+    if not parts:
+        return None
+
+    return ", ".join(parts)
+
+
+def labels_from_points(points: list[tuple[float, float]]) -> list[str]:
+    """
+    Convert center points to readable place labels.
+    """
+    labels: set[str] = set()
+
+    for lat, lon in points:
+        label = reverse_geocode_latlon(lat, lon)
+
+        if label:
+            labels.add(label)
+
+    return sorted(labels)
+
+
+def labels_from_sentinel2_tiles(tiles: set[str]) -> list[str]:
+    """
+    Convert Sentinel-2 MGRS tiles to readable approximate place labels.
+
+    This is used as a fallback when local raster bounds are unavailable.
+    """
+    labels: set[str] = set()
+
+    for tile in sorted(tiles):
+        center = sentinel2_tile_to_center_latlon(tile)
+
+        if center is None:
+            continue
+
+        lat, lon = center
+        label = reverse_geocode_latlon(lat, lon)
+
+        if label:
+            labels.add(label)
+
+    return sorted(labels)
+
+
+def location_labels_for_date_dir(
+    collection: str,
+    date_dir: Path,
+) -> tuple[list[str], list[str]]:
+    """
+    Infer approximate location labels for one downloaded date folder.
+
+    Primary method:
+        Raster bounds -> center lat/lon -> reverse geocode
+
+    Sentinel-2 fallback:
+        MGRS tile code -> tile center lat/lon -> reverse geocode
+
+    Returns:
+        (location_labels, sentinel2_tiles)
+    """
+    points = collect_raster_center_points(date_dir)
+    labels = labels_from_points(points)
+
+    tiles: set[str] = set()
+
+    if collection.startswith("sentinel-2"):
+        tiles = extract_sentinel2_tiles_from_date_dir(date_dir)
+
+        if not labels:
+            labels = labels_from_sentinel2_tiles(tiles)
+
+    return labels, sorted(tiles)
+
+
+def format_location_phrase(locations: list[str]) -> str:
+    """
+    Format location labels for the terminal report.
+    """
+    if not locations:
+        return ""
+
+    if len(locations) == 1:
+        return f" {locations[0]}"
+
+    return " " + ", ".join(locations)
+
+
 def find_collection_dirs(root_dir: str | Path) -> list[Path]:
     """
     Find collection folders under a local output directory.
@@ -165,10 +452,28 @@ def find_collection_dirs(root_dir: str | Path) -> list[Path]:
     if root.is_dir() and is_collection_dir(root):
         collection_dirs.append(root)
 
-    # Remove duplicates and sort.
     unique_dirs = sorted(set(collection_dirs), key=lambda p: str(p).lower())
 
     return unique_dirs
+
+
+def build_date_details(
+    collection: str,
+    date_dir: Path,
+) -> dict[str, Any]:
+    """
+    Build details for one downloaded date folder.
+    """
+    locations, tiles = location_labels_for_date_dir(
+        collection=collection,
+        date_dir=date_dir,
+    )
+
+    return {
+        "product_folders": count_product_folders(date_dir),
+        "locations": locations,
+        "tiles": tiles,
+    }
 
 
 def build_local_stac_inventory(
@@ -177,22 +482,6 @@ def build_local_stac_inventory(
 ) -> dict[str, Any]:
     """
     Build a local inventory of already-downloaded Sentinel collections.
-
-    Returns:
-        {
-            "root_dir": "...",
-            "collections": {
-                "sentinel-2-l2a": {
-                    "label": "Sentinel-2 L2A",
-                    "dates": ["2026-06-10"],
-                    "date_details": {
-                        "2026-06-10": {
-                            "product_folders": 2
-                        }
-                    }
-                }
-            }
-        }
     """
     root = Path(root_dir)
 
@@ -233,26 +522,16 @@ def build_local_stac_inventory(
 
             collection_entry["dates"].add(date_dir.name)
             collection_entry["paths"].add(str(collection_dir))
-            collection_entry["date_details"][date_dir.name] = {
-                "product_folders": count_product_folders(date_dir),
-            }
+            collection_entry["date_details"][date_dir.name] = build_date_details(
+                collection=collection,
+                date_dir=date_dir,
+            )
 
-    # Convert sets to sorted lists for stable output.
     for collection_entry in inventory["collections"].values():
         collection_entry["dates"] = sorted(collection_entry["dates"])
         collection_entry["paths"] = sorted(collection_entry["paths"])
 
     return inventory
-
-
-def format_dates(dates: list[str]) -> str:
-    """
-    Format date list for terminal output.
-    """
-    if not dates:
-        return "none"
-
-    return ", ".join(dates)
 
 
 def print_local_stac_report(
@@ -276,6 +555,15 @@ def print_local_stac_report(
     print(f"Root: {inventory['root_dir']}")
     print(f"Mission filter: {display_filter}")
 
+    if reverse_geocode is None:
+        print("Location lookup: unavailable. Install reverse-geocode.")
+
+    if rasterio is None:
+        print("Raster bounds lookup: unavailable. Install rasterio.")
+
+    if mgrs is None:
+        print("Sentinel-2 MGRS fallback: unavailable. Install mgrs.")
+
     if not collections:
         print("\nNo downloaded Sentinel collections found.")
         return
@@ -287,10 +575,17 @@ def print_local_stac_report(
         label = entry["label"]
         dates = entry["dates"]
 
-        print(f"{label}: {format_dates(dates)}")
+        print(f"{label}")
 
         for date in dates:
-            product_folders = entry["date_details"][date]["product_folders"]
-            print(f"  - {date}: {product_folders} product folder(s)")
+            date_details = entry["date_details"][date]
+            product_folders = date_details["product_folders"]
+            locations = date_details.get("locations", [])
+            location_phrase = format_location_phrase(locations)
+
+            print(
+                f"  - {date}: "
+                f"{product_folders} product folder(s){location_phrase}"
+            )
 
         print()
