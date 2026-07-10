@@ -1,7 +1,8 @@
 from __future__ import annotations
+from pathlib import Path
 
 from typing import Any
-
+from stac.sentinel2_packager import package_sentinel2_combined_date
 from stac.client import search_stac_items
 from stac.geotiff_converter import convert_download_results_to_geotiffs
 from stac.parser import normalize_stac_items
@@ -365,6 +366,236 @@ def get_available_assets_by_date(
         for key, values in sorted(output.items())
     }
 
+def _is_virtual_sentinel2_request(collections: list[str]) -> bool:
+    """
+    Return True when the user requested the virtual Sentinel-2 package.
+
+    The virtual Sentinel-2 package means:
+        L2A useful data + B10 from L1C
+    """
+    normalized = [
+        collection.strip().lower()
+        for collection in collections
+    ]
+
+    return normalized == ["sentinel-2"]
+
+
+def _sum_count_dicts(*count_dicts: dict[str, int]) -> dict[str, int]:
+    """
+    Sum status/count dictionaries.
+    """
+    output: dict[str, int] = {}
+
+    for count_dict in count_dicts:
+        for key, value in count_dict.items():
+            output[key] = output.get(key, 0) + int(value)
+
+    return output
+
+
+def _dates_from_manifest(result: dict[str, Any]) -> list[str]:
+    """
+    Extract dates from a service result manifest.
+    """
+    dates = {
+        row.get("date")
+        for row in result.get("manifest", [])
+        if row.get("date")
+    }
+
+    return sorted(dates)
+
+
+def _download_virtual_sentinel2_package_from_s3(
+    bbox: list[float],
+    start_date: str,
+    end_date: str,
+    output_dir: str,
+    dry_run: bool,
+    overwrite: bool,
+    limit: int,
+    convert_to_geotiff: bool,
+    delete_source_jp2: bool,
+    clip_to_bbox: bool,
+    delete_full_raster_after_clip: bool,
+    verbose: bool,
+    package_bands: bool,
+) -> dict[str, Any]:
+    """
+    Download the virtual Sentinel-2 product:
+
+        Sentinel-2 = L2A useful data + B10 from L1C
+
+    Then optionally package one combined product per L2A product folder.
+    """
+    if package_bands and not clip_to_bbox:
+        raise ValueError("--package requires --clip-to-bbox for Sentinel-2 packaging.")
+
+    # 1. Download L2A normally.
+    l2a_result = download_available_assets_from_s3(
+        bbox=bbox,
+        start_date=start_date,
+        end_date=end_date,
+        collections=["sentinel-2-l2a"],
+        requested_assets=None,
+        output_dir=output_dir,
+        dry_run=dry_run,
+        overwrite=overwrite,
+        limit=limit,
+        convert_to_geotiff=convert_to_geotiff,
+        delete_source_jp2=delete_source_jp2,
+        clip_to_bbox=clip_to_bbox,
+        delete_full_raster_after_clip=delete_full_raster_after_clip,
+        verbose=verbose,
+        package_bands=False,
+    )
+
+    # 2. Download only B10 from L1C.
+    l1c_result = download_available_assets_from_s3(
+        bbox=bbox,
+        start_date=start_date,
+        end_date=end_date,
+        collections=["sentinel-2-l1c"],
+        requested_assets=["B10"],
+        output_dir=output_dir,
+        dry_run=dry_run,
+        overwrite=overwrite,
+        limit=limit,
+        convert_to_geotiff=convert_to_geotiff,
+        delete_source_jp2=delete_source_jp2,
+        clip_to_bbox=clip_to_bbox,
+        delete_full_raster_after_clip=delete_full_raster_after_clip,
+        verbose=verbose,
+        package_bands=False,
+    )
+
+    result: dict[str, Any] = {
+        "request": {
+            "bbox": bbox,
+            "start_date": start_date,
+            "end_date": end_date,
+            "collections": ["sentinel-2"],
+            "virtual_collections": ["sentinel-2-l2a", "sentinel-2-l1c"],
+            "l2a_requested_assets": [],
+            "l1c_requested_assets": ["B10"],
+            "output_dir": output_dir,
+            "dry_run": dry_run,
+            "overwrite": overwrite,
+            "convert_to_geotiff": convert_to_geotiff,
+            "delete_source_jp2": delete_source_jp2,
+            "clip_to_bbox": clip_to_bbox,
+            "delete_full_raster_after_clip": delete_full_raster_after_clip,
+            "package": package_bands,
+        },
+        "counts": {
+            "raw_items": (
+                l2a_result.get("counts", {}).get("raw_items", 0)
+                + l1c_result.get("counts", {}).get("raw_items", 0)
+            ),
+            "manifest_records": (
+                l2a_result.get("counts", {}).get("manifest_records", 0)
+                + l1c_result.get("counts", {}).get("manifest_records", 0)
+            ),
+        },
+        "component_counts": {
+            "sentinel-2-l2a": l2a_result.get("counts", {}),
+            "sentinel-2-l1c-b10": l1c_result.get("counts", {}),
+        },
+        "manifest": (
+            l2a_result.get("manifest", [])
+            + l1c_result.get("manifest", [])
+        ),
+        "download_results": (
+            l2a_result.get("download_results", [])
+            + l1c_result.get("download_results", [])
+        ),
+        "download_counts": _sum_count_dicts(
+            l2a_result.get("download_counts", {}),
+            l1c_result.get("download_counts", {}),
+        ),
+        "conversion_results": (
+            l2a_result.get("conversion_results", [])
+            + l1c_result.get("conversion_results", [])
+        ),
+        "conversion_counts": _sum_count_dicts(
+            l2a_result.get("conversion_counts", {}),
+            l1c_result.get("conversion_counts", {}),
+        ),
+        "failed_conversion_results": (
+            l2a_result.get("failed_conversion_results", [])
+            + l1c_result.get("failed_conversion_results", [])
+        ),
+        "clip_results": (
+            l2a_result.get("clip_results", [])
+            + l1c_result.get("clip_results", [])
+        ),
+        "clip_counts": _sum_count_dicts(
+            l2a_result.get("clip_counts", {}),
+            l1c_result.get("clip_counts", {}),
+        ),
+        "clip_metadata_path": [
+            l2a_result.get("clip_metadata_path"),
+            l1c_result.get("clip_metadata_path"),
+        ],
+        "netcdf_clip_results": [],
+        "netcdf_clip_metadata_path": None,
+        "netcdf_clip_counts": {},
+        "netcdf_geotiff_results": [],
+        "netcdf_geotiff_counts": {},
+        "package_results": [],
+        "package_counts": {},
+    }
+
+    if dry_run or not package_bands:
+        return result
+
+    package_output_dir = Path(output_dir).parent / "packages"
+    package_results: list[dict[str, Any]] = []
+
+    # Package every date where L2A products were found.
+    for package_date in _dates_from_manifest(l2a_result):
+        try:
+            package_result = package_sentinel2_combined_date(
+                input_dir=output_dir,
+                date=package_date,
+                bbox=bbox,
+                output_dir=package_output_dir,
+                target_resolution_m=10.0,
+                target_epsg=None,
+                add_valid_data_mask=True,
+                overwrite=overwrite,
+            )
+            package_results.append(package_result)
+
+        except Exception as exc:
+            package_results.append(
+                {
+                    "status": "failed",
+                    "date": package_date,
+                    "error": str(exc),
+                }
+            )
+
+    result["package_results"] = package_results
+    result["package_counts"] = {
+        "dates": len(package_results),
+        "packages": sum(
+            row.get("package_count", 0)
+            for row in package_results
+        ),
+        "failed_dates": sum(
+            1
+            for row in package_results
+            if row.get("status") == "failed"
+        ),
+        "failed_packages": sum(
+            row.get("failed", 0)
+            for row in package_results
+        ),
+    }
+
+    return result
 
 def download_available_assets_from_s3(
     bbox: list[float],
@@ -381,12 +612,29 @@ def download_available_assets_from_s3(
     clip_to_bbox: bool = False,
     delete_full_raster_after_clip: bool = True,
     verbose: bool = False,
+    package_bands: bool = False,
 ) -> dict[str, Any]:
     """
     Search STAC, build an S3 download manifest, optionally download files,
     convert JP2 rasters to GeoTIFF, and optionally clip GeoTIFFs to bbox.
     """
     requested_assets = _normalize_requested_assets(requested_assets)
+    if _is_virtual_sentinel2_request(collections):
+        return _download_virtual_sentinel2_package_from_s3(
+            bbox=bbox,
+            start_date=start_date,
+            end_date=end_date,
+            output_dir=output_dir,
+            dry_run=dry_run,
+            overwrite=overwrite,
+            limit=limit,
+            convert_to_geotiff=convert_to_geotiff,
+            delete_source_jp2=delete_source_jp2,
+            clip_to_bbox=clip_to_bbox,
+            delete_full_raster_after_clip=delete_full_raster_after_clip,
+            verbose=verbose,
+            package_bands=package_bands,
+        )
 
     validate_availability_request(
         bbox=bbox,

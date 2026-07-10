@@ -363,6 +363,15 @@ def parse_args() -> argparse.Namespace:
         dest="stac_check_dir",
         help="Root folder to scan for local downloaded Sentinel products.",
     )
+    parser.add_argument(
+        "--package",
+        action="store_true",
+        help=(
+            "Package downloaded/clipped rasters into a dataset-ready stack. "
+            "Currently supports virtual --collections sentinel-2, which means "
+            "Sentinel-2 L2A plus B10 from Sentinel-2 L1C."
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -529,6 +538,29 @@ def _print_s3_download_result(result: dict, args: argparse.Namespace) -> None:
                 )
             )
 
+    if result.get("package_counts"):
+        print("\nPackage counts:")
+        print(
+            json.dumps(
+                result.get("package_counts", {}),
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+
+    if result.get("package_results"):
+        print("\nPackage outputs:")
+
+        for date_result in result.get("package_results", []):
+            print(
+                f"- {date_result.get('date')}: "
+                f"{date_result.get('package_count', 0)} package(s), "
+                f"{date_result.get('failed', 0)} failed"
+            )
+
+            for package in date_result.get("packages", []):
+                print(f"  - {package.get('output_tif')}")
+
 
 def _handle_s3_download(args: argparse.Namespace) -> None:
     result = download_available_assets_from_s3(
@@ -546,6 +578,7 @@ def _handle_s3_download(args: argparse.Namespace) -> None:
         clip_to_bbox=args.clip_to_bbox,
         delete_full_raster_after_clip=True,
         verbose=args.verbose,
+        package_bands=args.package,
     )
 
     _print_s3_download_result(result=result, args=args)
