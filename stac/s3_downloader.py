@@ -199,15 +199,23 @@ def _parse_s2_img_band(filename: str) -> str | None:
     """
     Extract band/asset name from a Sentinel-2 IMG_DATA filename.
 
+    Supports both L1C and L2A naming styles.
+
     Examples:
-        T34SGD_20250602T085721_B02_10m.jp2  ->  B02
-        T34SGD_20250602T085721_SCL_20m.jp2  ->  SCL
-        T34SGD_20250602T085721_B8A_20m.jp2  ->  B8A
+        T35SLV_20260610T085559_B10.jp2       -> B10
+        T35SLV_20260610T085559_B02_10m.jp2   -> B02
+        T35SLV_20260610T085559_SCL_20m.jp2   -> SCL
+        T35SLV_20260610T085559_B8A_20m.jp2   -> B8A
     """
-    stem = Path(filename).stem
+    stem = Path(filename).stem.upper()
     parts = stem.split("_")
-    if len(parts) >= 2:
-        return parts[-2].upper()
+
+    valid_pattern = re.compile(r"^(B[0-9]{2}|B8A|SCL|AOT|WVP)$")
+
+    for candidate in reversed(parts):
+        if valid_pattern.fullmatch(candidate):
+            return candidate
+
     return None
 
 
@@ -452,16 +460,23 @@ def should_keep_sentinel_2_object(
             res = _s2_img_resolution(key)
             band = _parse_s2_img_band(Path(key).name)
 
+            # Apply requested-asset filter.
+            # This must work for both:
+            #   L1C: T35SLV_20260610T085559_B10.jp2
+            #   L2A: T35SLV_20260610T085559_B02_10m.jp2
+            if requested_assets is not None:
+                if band is None:
+                    return False
+
+                if band not in requested_assets:
+                    return False
+
             if res is not None and band is not None:
                 native = _S2_NATIVE_BY_RES.get(res)
 
                 # Skip bands that are not native to this resolution folder
-                # (they are upscaled copies available at their own native folder).
+                # because those are ESA-resampled duplicates.
                 if native is not None and band not in native:
-                    return False
-
-                # Apply requested-asset filter (None = keep everything native).
-                if requested_assets is not None and band not in requested_assets:
                     return False
 
             return True
