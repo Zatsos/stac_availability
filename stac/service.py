@@ -3,6 +3,7 @@ from pathlib import Path
 
 from typing import Any
 from stac.sentinel2_packager import package_sentinel2_combined_date
+from stac.sentinel1_packager import package_sentinel1_grd_date
 from stac.client import search_stac_items
 from stac.geotiff_converter import convert_download_results_to_geotiffs
 from stac.parser import normalize_stac_items
@@ -366,6 +367,16 @@ def get_available_assets_by_date(
         for key, values in sorted(output.items())
     }
 
+def _is_sentinel1_grd_package_request(collections: list[str]) -> bool:
+    """Return True for a single Sentinel-1 GRD packaging request."""
+    normalized = [
+        collection.strip().lower()
+        for collection in collections
+    ]
+
+    return normalized == ["sentinel-1-grd"]
+
+
 def _is_virtual_sentinel2_request(collections: list[str]) -> bool:
     """
     Return True when the user requested the virtual Sentinel-2 package.
@@ -636,6 +647,17 @@ def download_available_assets_from_s3(
             package_bands=package_bands,
         )
 
+    if package_bands:
+        if not _is_sentinel1_grd_package_request(collections):
+            raise ValueError(
+                "--package currently supports sentinel-1-grd or the virtual sentinel-2 collection."
+            )
+
+        if not clip_to_bbox:
+            raise ValueError(
+                "--package requires --clip-to-bbox for Sentinel-1 GRD packaging."
+            )
+
     validate_availability_request(
         bbox=bbox,
         start_date=start_date,
@@ -678,6 +700,8 @@ def download_available_assets_from_s3(
             "manifest_records": len(manifest),
         },
         "manifest": manifest,
+        "package_results": [],
+        "package_counts": {},
     }
 
     if dry_run:
@@ -689,6 +713,8 @@ def download_available_assets_from_s3(
         result["clip_counts"] = {}
         result["netcdf_geotiff_results"] = []
         result["netcdf_geotiff_counts"] = {}
+        result["package_results"] = []
+        result["package_counts"] = {}
         return result
 
     run_params = {
@@ -876,4 +902,54 @@ def download_available_assets_from_s3(
         result["netcdf_geotiff_results"] = []
         result["netcdf_geotiff_counts"] = {}
 
-    return result    
+    if package_bands and _is_sentinel1_grd_package_request(collections):
+        package_output_dir = Path(output_dir).parent / "packages"
+        package_results: list[dict[str, Any]] = []
+
+        for package_date in _dates_from_manifest(result):
+            try:
+                package_result = package_sentinel1_grd_date(
+                    input_dir=output_dir,
+                    date=package_date,
+                    output_dir=package_output_dir,
+                    add_valid_data_mask=True,
+                    overwrite=overwrite,
+                )
+                package_results.append(package_result)
+
+            except Exception as exc:
+                package_results.append(
+                    {
+                        "status": "failed",
+                        "date": package_date,
+                        "package_count": 0,
+                        "failed": 1,
+                        "packages": [],
+                        "failures": [
+                            {
+                                "status": "failed",
+                                "error": str(exc),
+                            }
+                        ],
+                    }
+                )
+
+        result["package_results"] = package_results
+        result["package_counts"] = {
+            "dates": len(package_results),
+            "packages": sum(
+                row.get("package_count", 0)
+                for row in package_results
+            ),
+            "failed_dates": sum(
+                1
+                for row in package_results
+                if row.get("status") == "failed"
+            ),
+            "failed_packages": sum(
+                row.get("failed", 0)
+                for row in package_results
+            ),
+        }
+
+    return result
