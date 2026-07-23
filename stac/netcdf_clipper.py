@@ -542,6 +542,23 @@ def clip_olci_product_folder(
     product_dir = Path(product_dir)
     results: list[dict[str, Any]] = []
 
+    original_netcdfs = get_all_netcdf_files(product_dir)
+    existing_clipped = sorted(product_dir.glob("*_clipped.nc"))
+
+    # Resume safely when originals were already replaced by clipped NetCDFs.
+    if not original_netcdfs and existing_clipped:
+        return [
+            {
+                "status": "skipped_existing",
+                "input_path": str(path),
+                "output_path": str(path),
+                "product_dir": str(product_dir),
+                "strategy": "reuse_existing_clipped_olci",
+                "source_deleted": False,
+            }
+            for path in existing_clipped
+        ]
+
     geo_file = find_olci_geo_coordinates_file(product_dir)
 
     if geo_file is None:
@@ -605,7 +622,7 @@ def clip_olci_product_folder(
         except Exception:
             tie_dim_slices = {}
 
-    for nc_file in get_all_netcdf_files(product_dir):
+    for nc_file in original_netcdfs:
         dim_slices = dict(base_dim_slices)
         dim_slices.update(tie_dim_slices)
 
@@ -735,6 +752,22 @@ def clip_slstr_product_folder(
     product_dir = Path(product_dir)
     results: list[dict[str, Any]] = []
 
+    original_netcdfs = get_all_netcdf_files(product_dir)
+    existing_clipped = sorted(product_dir.glob("*_clipped.nc"))
+
+    if not original_netcdfs and existing_clipped:
+        return [
+            {
+                "status": "skipped_existing",
+                "input_path": str(path),
+                "output_path": str(path),
+                "product_dir": str(product_dir),
+                "strategy": "reuse_existing_clipped_slstr",
+                "source_deleted": False,
+            }
+            for path in existing_clipped
+        ]
+
     suffixes = discover_slstr_suffixes(product_dir)
 
     if not suffixes:
@@ -761,7 +794,7 @@ def clip_slstr_product_folder(
             }
         ]
 
-    for nc_file in get_all_netcdf_files(product_dir):
+    for nc_file in original_netcdfs:
         suffix = detect_slstr_suffix_for_file(nc_file, suffixes)
 
         if suffix is None:

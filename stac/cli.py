@@ -381,8 +381,9 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Package downloaded/clipped rasters into a dataset-ready stack. "
-            "Currently supports virtual --collections sentinel-2, which means "
-            "Sentinel-2 L2A plus B10 from Sentinel-2 L1C."
+            "Supports sentinel-1-grd (all polarizations available in each product "
+            "plus VALID_DATA_MASK) and virtual sentinel-2 "
+            "(L2A plus B10 from matching L1C)."
         ),
     )
 
