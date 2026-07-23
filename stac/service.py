@@ -1,9 +1,11 @@
 from __future__ import annotations
-from pathlib import Path
 
+from pathlib import Path
 from typing import Any
-from stac.sentinel2_packager import package_sentinel2_combined_date
+
+from stac.sentinel3_packager import package_sentinel3_date
 from stac.sentinel1_packager import package_sentinel1_grd_date
+from stac.sentinel2_packager import package_sentinel2_combined_date
 from stac.client import search_stac_items
 from stac.geotiff_converter import convert_download_results_to_geotiffs
 from stac.parser import normalize_stac_items
@@ -391,6 +393,32 @@ def _is_virtual_sentinel2_request(collections: list[str]) -> bool:
 
     return normalized == ["sentinel-2"]
 
+_SENTINEL3_PACKAGE_COLLECTIONS = {
+    "sentinel-3-olci-1-efr-nrt",
+    "sentinel-3-olci-1-efr-ntc",
+    "sentinel-3-olci-2-lfr-nrt",
+    "sentinel-3-olci-2-lfr-ntc",
+    "sentinel-3-olci-2-wfr-nrt",
+    "sentinel-3-olci-2-wfr-ntc",
+    "sentinel-3-sl-1-rbt-nrt",
+    "sentinel-3-sl-1-rbt-ntc",
+}
+
+
+def _is_sentinel3_package_request(collections: list[str]) -> bool:
+    """
+    Return True for one supported Sentinel-3 packaging collection.
+    """
+    normalized = [
+        collection.strip().lower()
+        for collection in collections
+    ]
+
+    return (
+        len(normalized) == 1
+        and normalized[0] in _SENTINEL3_PACKAGE_COLLECTIONS
+    )
+
 
 def _sum_count_dicts(*count_dicts: dict[str, int]) -> dict[str, int]:
     """
@@ -627,9 +655,12 @@ def download_available_assets_from_s3(
 ) -> dict[str, Any]:
     """
     Search STAC, build an S3 download manifest, optionally download files,
-    convert JP2 rasters to GeoTIFF, and optionally clip GeoTIFFs to bbox.
+    convert raster products, clip them to the requested bbox, and optionally
+    package supported missions into dataset-ready outputs.
     """
     requested_assets = _normalize_requested_assets(requested_assets)
+
+    # Virtual Sentinel-2 is handled by its dedicated L2A + L1C B10 flow.
     if _is_virtual_sentinel2_request(collections):
         return _download_virtual_sentinel2_package_from_s3(
             bbox=bbox,
@@ -648,15 +679,20 @@ def download_available_assets_from_s3(
         )
 
     if package_bands:
-        if not _is_sentinel1_grd_package_request(collections):
+        supported_package_request = (
+            _is_sentinel1_grd_package_request(collections)
+            or _is_sentinel3_package_request(collections)
+        )
+
+        if not supported_package_request:
             raise ValueError(
-                "--package currently supports sentinel-1-grd or the virtual sentinel-2 collection."
+                "--package currently supports sentinel-1-grd, "
+                "the virtual sentinel-2 collection, and supported "
+                "Sentinel-3 OLCI/SLSTR collections."
             )
 
         if not clip_to_bbox:
-            raise ValueError(
-                "--package requires --clip-to-bbox for Sentinel-1 GRD packaging."
-            )
+            raise ValueError("--package requires --clip-to-bbox.")
 
     validate_availability_request(
         bbox=bbox,
@@ -694,6 +730,7 @@ def download_available_assets_from_s3(
             "delete_source_jp2": delete_source_jp2,
             "clip_to_bbox": clip_to_bbox,
             "delete_full_raster_after_clip": delete_full_raster_after_clip,
+            "package": package_bands,
         },
         "counts": {
             "raw_items": len(raw_items),
@@ -709,12 +746,15 @@ def download_available_assets_from_s3(
         result["download_counts"] = {}
         result["conversion_results"] = []
         result["conversion_counts"] = {}
+        result["failed_conversion_results"] = []
         result["clip_results"] = []
+        result["clip_metadata_path"] = None
         result["clip_counts"] = {}
+        result["netcdf_clip_results"] = []
+        result["netcdf_clip_metadata_path"] = None
+        result["netcdf_clip_counts"] = {}
         result["netcdf_geotiff_results"] = []
         result["netcdf_geotiff_counts"] = {}
-        result["package_results"] = []
-        result["package_counts"] = {}
         return result
 
     run_params = {
@@ -728,7 +768,10 @@ def download_available_assets_from_s3(
 
     deleted_parts = DownloadJournal.cleanup_partial_files(output_dir)
     if deleted_parts and verbose:
-        print(f"\n  Cleaned up {deleted_parts} partial download(s) from a previous interrupted run.")
+        print(
+            f"\n  Cleaned up {deleted_parts} partial download(s) "
+            "from a previous interrupted run."
+        )
 
     download_results = download_manifest(
         manifest=manifest,
@@ -743,14 +786,23 @@ def download_available_assets_from_s3(
             1 for row in download_results if row["status"] == "downloaded"
         ),
         "skipped_existing": sum(
-            1 for row in download_results if row["status"] == "skipped_existing"
+            1
+            for row in download_results
+            if row["status"] == "skipped_existing"
         ),
         "failed": sum(
             1 for row in download_results if row["status"] == "failed"
         ),
     }
 
-    if convert_to_geotiff:
+    has_sentinel3_collection = any(
+        collection.lower().startswith("sentinel-3")
+        for collection in collections
+    )
+
+    # JP2 conversion is only relevant to Sentinel-2. Running it for Sentinel-3
+    # creates misleading empty progress bars and hundreds of skipped records.
+    if convert_to_geotiff and not has_sentinel3_collection:
         conversion_results = convert_download_results_to_geotiffs(
             download_results=download_results,
             overwrite=overwrite,
@@ -764,10 +816,14 @@ def download_available_assets_from_s3(
                 1 for row in conversion_results if row["status"] == "converted"
             ),
             "skipped_existing": sum(
-                1 for row in conversion_results if row["status"] == "skipped_existing"
+                1
+                for row in conversion_results
+                if row["status"] == "skipped_existing"
             ),
             "skipped_not_jp2": sum(
-                1 for row in conversion_results if row["status"] == "skipped_not_jp2"
+                1
+                for row in conversion_results
+                if row["status"] == "skipped_not_jp2"
             ),
             "skipped_download_failed": sum(
                 1
@@ -791,14 +847,27 @@ def download_available_assets_from_s3(
             for row in conversion_results
             if row.get("status") == "failed"
         ]
+    elif convert_to_geotiff and has_sentinel3_collection:
+        conversion_results = []
+        result["conversion_results"] = []
+        result["conversion_counts"] = {
+            "converted": 0,
+            "skipped_existing": 0,
+            "skipped_not_jp2": 0,
+            "skipped_download_failed": 0,
+            "failed": 0,
+        }
+        result["failed_conversion_results"] = []
     else:
         conversion_results = []
         result["conversion_results"] = []
         result["conversion_counts"] = {}
+        result["failed_conversion_results"] = []
 
     if clip_to_bbox:
-        # Sentinel-2 / JP2-derived GeoTIFF clipping.
-        if convert_to_geotiff:
+        # Sentinel-1 and Sentinel-2 GeoTIFF clipping. Sentinel-3 uses
+        # its NetCDF-specific clipping path below.
+        if convert_to_geotiff and not has_sentinel3_collection:
             clip_results = clip_conversion_results_to_bbox(
                 conversion_results=conversion_results,
                 bbox=bbox,
@@ -807,7 +876,7 @@ def download_available_assets_from_s3(
                 verbose=verbose,
             )
 
-            clip_metadata_path = write_clip_metadata(
+            clip_metadata_paths = write_clip_metadata(
                 output_dir=output_dir,
                 bbox=bbox,
                 collections=collections,
@@ -817,33 +886,22 @@ def download_available_assets_from_s3(
             )
 
             result["clip_results"] = clip_results
-            result["clip_metadata_path"] = str(clip_metadata_path)
+            result["clip_metadata_path"] = [
+                str(path) for path in clip_metadata_paths
+            ]
             result["clip_counts"] = summarize_clip_results(clip_results)
         else:
             result["clip_results"] = []
-            result["clip_metadata_path"] = None
+            result["clip_metadata_path"] = []
             result["clip_counts"] = {
                 "clipped": 0,
                 "skipped_existing": 0,
                 "skipped_not_converted": 0,
                 "skipped_not_geotiff": 0,
-                "failed": 1,
+                "failed": 0,
             }
-                # Sentinel-3 NetCDF clipping.
-        has_sentinel3_collection = any(
-            collection.lower().startswith("sentinel-3")
-            for collection in collections
-        )
 
         if has_sentinel3_collection:
-            # Sentinel-3 NetCDF clipping.
-            has_sentinel3_collection = any(
-            collection.lower().startswith("sentinel-3")
-            for collection in collections
-        )
-
-        if has_sentinel3_collection:
-            # Sentinel-3 NetCDF clipping.
             netcdf_clip_results = clip_download_results_to_netcdf_bbox(
                 download_results=download_results,
                 bbox=bbox,
@@ -862,30 +920,35 @@ def download_available_assets_from_s3(
             )
 
             result["netcdf_clip_results"] = netcdf_clip_results
-            result["netcdf_clip_metadata_path"] = str(netcdf_clip_metadata_path)
+            result["netcdf_clip_metadata_path"] = str(
+                netcdf_clip_metadata_path
+            )
             result["netcdf_clip_counts"] = summarize_netcdf_clip_results(
                 netcdf_clip_results
             )
 
-            # Sentinel-3 clipped NetCDF -> GeoTIFF conversion.
+            # Sentinel-3 package mode needs clipped NetCDFs temporarily so the
+            # packager can preserve integer quality flags and create ancillary
+            # GeoTIFF stacks. The packager deletes them only after success.
             netcdf_geotiff_results = convert_netcdf_clip_results_to_geotiffs(
                 netcdf_clip_results=netcdf_clip_results,
                 overwrite=overwrite,
-                delete_source_nc=True,
+                delete_source_nc=not (
+                    package_bands
+                    and _is_sentinel3_package_request(collections)
+                ),
             )
 
             result["netcdf_geotiff_results"] = netcdf_geotiff_results
-            result["netcdf_geotiff_counts"] = summarize_netcdf_geotiff_results(
-                netcdf_geotiff_results
+            result["netcdf_geotiff_counts"] = (
+                summarize_netcdf_geotiff_results(netcdf_geotiff_results)
             )
-
         else:
             result["netcdf_clip_results"] = []
             result["netcdf_clip_metadata_path"] = None
             result["netcdf_clip_counts"] = {}
             result["netcdf_geotiff_results"] = []
             result["netcdf_geotiff_counts"] = {}
-
     else:
         result["clip_results"] = []
         result["clip_metadata_path"] = None
@@ -916,7 +979,6 @@ def download_available_assets_from_s3(
                     overwrite=overwrite,
                 )
                 package_results.append(package_result)
-
             except Exception as exc:
                 package_results.append(
                     {
@@ -950,6 +1012,78 @@ def download_available_assets_from_s3(
                 row.get("failed", 0)
                 for row in package_results
             ),
+        }
+
+    if package_bands and _is_sentinel3_package_request(collections):
+        package_output_dir = Path(output_dir).parent / "packages"
+        package_results: list[dict[str, Any]] = []
+        collection = collections[0].strip().lower()
+
+        for package_date in _dates_from_manifest(result):
+            try:
+                package_result = package_sentinel3_date(
+                    input_dir=output_dir,
+                    collection=collection,
+                    date=package_date,
+                    bbox=bbox,
+                    output_dir=package_output_dir,
+                    target_resolution_m=None,
+                    target_epsg=None,
+                    overwrite=overwrite,
+                    cleanup_source_netcdfs=True,
+                )
+                package_results.append(package_result)
+
+            except Exception as exc:
+                package_results.append(
+                    {
+                        "status": "failed",
+                        "date": package_date,
+                        "collection": collection,
+                        "package_count": 0,
+                        "failed": 1,
+                        "packages": [],
+                        "failures": [
+                            {
+                                "status": "failed",
+                                "error": str(exc),
+                            }
+                        ],
+                    }
+                )
+
+        result["package_results"] = package_results
+        result["package_counts"] = {
+            "dates": len(package_results),
+            "packages": sum(
+                row.get("package_count", 0)
+                for row in package_results
+            ),
+            "failed_dates": sum(
+                1
+                for row in package_results
+                if row.get("status") == "failed"
+            ),
+            "partial_dates": sum(
+                1
+                for row in package_results
+                if row.get("status") == "partial"
+            ),
+            "failed_packages": sum(
+                row.get("failed", 0)
+                for row in package_results
+            ),
+            "source_netcdfs_deleted": sum(
+                package.get("deleted_netcdf_count", 0)
+                for row in package_results
+                for package in row.get("packages", [])
+            ),
+            "source_netcdf_delete_failures": 0,
+            "errors": [
+                failure
+                for row in package_results
+                for failure in row.get("failures", [])
+            ],
         }
 
     return result
