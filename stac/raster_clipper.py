@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,14 @@ def is_geotiff_file(path: str | Path) -> bool:
     Return True if the path looks like a GeoTIFF file.
     """
     return Path(path).suffix.lower() in {".tif", ".tiff"}
+
+
+def is_already_clipped(path: str | Path) -> bool:
+    """
+    Return True if a raster's stem already ends in "_clipped", i.e. it was
+    already produced by clip_geotiff_to_bbox and should not be clipped again.
+    """
+    return Path(path).stem.endswith("_clipped")
 
 
 def build_clipped_output_path(raster_path: str | Path) -> Path:
@@ -272,27 +281,101 @@ def clip_geotiff_to_bbox(
         "source_deleted": source_deleted,
     }
 
+def _is_real_clip_candidate(result: dict[str, Any]) -> bool:
+    return (
+        result.get("status") in {"converted", "skipped_existing"}
+        and is_geotiff_file(result.get("output_path") or "")
+    )
+
+
+def clip_one_conversion_result(
+    result: dict[str, Any],
+    bbox: list[float],
+    overwrite: bool,
+    delete_source: bool,
+) -> dict[str, Any]:
+    """
+    Determine/perform the clip outcome for one conversion result. Pure
+    per-item logic, safe to call from multiple threads concurrently (each
+    call touches only its own input/output file paths).
+    """
+    if result.get("status") not in {"converted", "skipped_existing"}:
+        return {
+            "status": "skipped_not_converted",
+            "conversion_status": result.get("status"),
+            "input_path": result.get("output_path"),
+            "asset_name": result.get("asset_name"),
+        }
+
+    input_path = result.get("output_path")
+
+    if not input_path or not is_geotiff_file(input_path):
+        return {
+            "status": "skipped_not_geotiff",
+            "input_path": input_path,
+            "asset_name": result.get("asset_name"),
+        }
+
+    if is_already_clipped(input_path):
+        return {
+            "status": "already_clipped",
+            "input_path": input_path,
+            "output_path": input_path,
+            "collection": result.get("collection"),
+            "date": result.get("date"),
+            "item_id": result.get("item_id"),
+            "asset_name": result.get("asset_name"),
+            "source_deleted": False,
+        }
+
+    try:
+        clip_result = clip_geotiff_to_bbox(
+            input_path=input_path,
+            bbox=bbox,
+            overwrite=overwrite,
+            delete_source=delete_source,
+        )
+
+        clip_result.update(
+            {
+                "collection": result.get("collection"),
+                "date": result.get("date"),
+                "item_id": result.get("item_id"),
+                "asset_name": result.get("asset_name"),
+            }
+        )
+
+        return clip_result
+
+    except Exception as exc:
+        return {
+            "status": "failed",
+            "input_path": input_path,
+            "asset_name": result.get("asset_name"),
+            "error": str(exc),
+        }
+
+
 def clip_conversion_results_to_bbox(
     conversion_results: list[dict[str, Any]],
     bbox: list[float],
     overwrite: bool = False,
     delete_source: bool = True,
     verbose: bool = False,
+    max_workers: int = 1,
 ) -> list[dict[str, Any]]:
     """
     Clip converted GeoTIFF files from conversion_results.
 
     Only conversion rows with status 'converted' or 'skipped_existing' are considered.
     Non-GeoTIFF rows are skipped.
-    """
-    clip_results: list[dict[str, Any]] = []
 
+    max_workers > 1 clips files concurrently via a thread pool (each file is
+    independent; rasterio/GDAL release the GIL during the actual mask/warp
+    work, so real speedup is possible here, not just for I/O).
+    """
     if verbose:
-        clip_count = sum(
-            1 for r in conversion_results
-            if r.get("status") in {"converted", "skipped_existing"}
-            and is_geotiff_file(r.get("output_path") or "")
-        )
+        clip_count = sum(1 for r in conversion_results if _is_real_clip_candidate(r))
         pbar = tqdm(
             total=clip_count,
             desc="  Clipping GeoTIFFs to bbox",
@@ -302,61 +385,40 @@ def clip_conversion_results_to_bbox(
     else:
         pbar = None
 
-    for result in conversion_results:
-        if result.get("status") not in {"converted", "skipped_existing"}:
-            clip_results.append(
-                {
-                    "status": "skipped_not_converted",
-                    "conversion_status": result.get("status"),
-                    "input_path": result.get("output_path"),
-                    "asset_name": result.get("asset_name"),
-                }
-            )
-            continue
+    clip_results: list[dict[str, Any]] = []
 
-        input_path = result.get("output_path")
-
-        if not input_path or not is_geotiff_file(input_path):
-            clip_results.append(
-                {
-                    "status": "skipped_not_geotiff",
-                    "input_path": input_path,
-                    "asset_name": result.get("asset_name"),
-                }
-            )
-            continue
-
-        try:
-            clip_result = clip_geotiff_to_bbox(
-                input_path=input_path,
+    if max_workers <= 1:
+        for result in conversion_results:
+            clip_result = clip_one_conversion_result(
+                result=result,
                 bbox=bbox,
                 overwrite=overwrite,
                 delete_source=delete_source,
             )
-
-            clip_result.update(
-                {
-                    "collection": result.get("collection"),
-                    "date": result.get("date"),
-                    "item_id": result.get("item_id"),
-                    "asset_name": result.get("asset_name"),
-                }
-            )
-
             clip_results.append(clip_result)
 
-        except Exception as exc:
-            clip_results.append(
-                {
-                    "status": "failed",
-                    "input_path": input_path,
-                    "asset_name": result.get("asset_name"),
-                    "error": str(exc),
-                }
-            )
-
-        if pbar is not None:
-            pbar.update(1)
+            if pbar is not None and _is_real_clip_candidate(result):
+                pbar.update(1)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(
+                    clip_one_conversion_result,
+                    result,
+                    bbox,
+                    overwrite,
+                    delete_source,
+                )
+                for result in conversion_results
+            ]
+            future_is_real = {
+                futures[i]: _is_real_clip_candidate(conversion_results[i])
+                for i in range(len(futures))
+            }
+            for future in as_completed(futures):
+                clip_results.append(future.result())
+                if pbar is not None and future_is_real[future]:
+                    pbar.update(1)
 
     if pbar is not None:
         pbar.close()
@@ -444,6 +506,11 @@ def write_clip_metadata(
             "counts": {
                 "clipped": sum(
                     1 for row in product_clip_results if row["status"] == "clipped"
+                ),
+                "already_clipped": sum(
+                    1
+                    for row in product_clip_results
+                    if row["status"] == "already_clipped"
                 ),
                 "skipped_existing": sum(
                     1

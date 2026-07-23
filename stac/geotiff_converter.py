@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -111,24 +112,111 @@ def convert_jp2_to_geotiff(
     }
 
 
+def convert_one_download_result(
+    result: dict[str, Any],
+    overwrite: bool,
+    delete_source: bool,
+) -> dict[str, Any]:
+    """
+    Determine/perform the conversion outcome for one download result.
+    Pure per-item logic, safe to call from multiple threads concurrently
+    (each call touches only its own input/output file paths).
+    """
+    if result.get("status") not in {"downloaded", "skipped_existing"}:
+        return {
+            "status": "skipped_download_failed",
+            "download_status": result.get("status"),
+            "input_path": result.get("output_path"),
+            "asset_name": result.get("asset_name"),
+            "error": result.get("error"),
+        }
+
+    input_path = result.get("output_path")
+
+    if not input_path:
+        return {
+            "status": "skipped_not_jp2",
+            "input_path": input_path,
+            "asset_name": result.get("asset_name"),
+        }
+
+    if is_geotiff_file(input_path):
+        return {
+            "status": "converted",
+            "input_path": input_path,
+            "output_path": input_path,
+            "collection": result.get("collection"),
+            "date": result.get("date"),
+            "item_id": result.get("item_id"),
+            "asset_name": result.get("asset_name"),
+            "source_format": "existing_geotiff",
+            "source_deleted": False,
+        }
+
+    if not is_jp2_file(input_path):
+        return {
+            "status": "skipped_not_jp2",
+            "input_path": input_path,
+            "asset_name": result.get("asset_name"),
+        }
+
+    output_path = build_geotiff_output_path(input_path)
+
+    try:
+        conversion_result = convert_jp2_to_geotiff(
+            input_path=input_path,
+            output_path=output_path,
+            overwrite=overwrite,
+            delete_source=delete_source,
+        )
+
+        conversion_result.update(
+            {
+                "collection": result.get("collection"),
+                "date": result.get("date"),
+                "item_id": result.get("item_id"),
+                "asset_name": result.get("asset_name"),
+            }
+        )
+
+        return conversion_result
+
+    except Exception as exc:
+        return {
+            "status": "failed",
+            "input_path": input_path,
+            "output_path": str(output_path),
+            "asset_name": result.get("asset_name"),
+            "error": str(exc),
+        }
+
+
+def _is_real_jp2_conversion_candidate(result: dict[str, Any]) -> bool:
+    return (
+        result.get("status") in {"downloaded", "skipped_existing"}
+        and is_jp2_file(result.get("output_path") or "")
+    )
+
+
 def convert_download_results_to_geotiffs(
     download_results: list[dict[str, Any]],
     overwrite: bool = False,
     delete_source: bool = True,
     verbose: bool = False,
+    max_workers: int = 1,
 ) -> list[dict[str, Any]]:
     """
     Convert downloaded JP2 files in-place to GeoTIFF.
 
     Non-JP2 files are skipped.
-    """
-    conversion_results: list[dict[str, Any]] = []
 
+    max_workers > 1 converts files concurrently via a thread pool (each file
+    is independent; rasterio/GDAL release the GIL during the actual decode/
+    encode work, so real speedup is possible here, not just for I/O).
+    """
     if verbose:
         jp2_count = sum(
-            1 for r in download_results
-            if r.get("status") in {"downloaded", "skipped_existing"}
-            and is_jp2_file(r.get("output_path") or "")
+            1 for r in download_results if _is_real_jp2_conversion_candidate(r)
         )
         pbar = tqdm(
             total=jp2_count,
@@ -139,91 +227,38 @@ def convert_download_results_to_geotiffs(
     else:
         pbar = None
 
-    for result in download_results:
-        if result.get("status") not in {"downloaded", "skipped_existing"}:
-            conversion_results.append(
-                {
-                    "status": "skipped_download_failed",
-                    "download_status": result.get("status"),
-                    "input_path": result.get("output_path"),
-                    "asset_name": result.get("asset_name"),
-                    "error": result.get("error"),
-                }
-            )
-            continue
+    conversion_results: list[dict[str, Any]] = []
 
-        input_path = result.get("output_path")
-
-        if not input_path:
-            conversion_results.append(
-                {
-                    "status": "skipped_not_jp2",
-                    "input_path": input_path,
-                    "asset_name": result.get("asset_name"),
-                }
-            )
-            continue
-
-        if is_geotiff_file(input_path):
-            conversion_results.append(
-                {
-                    "status": "converted",
-                    "input_path": input_path,
-                    "output_path": input_path,
-                    "collection": result.get("collection"),
-                    "date": result.get("date"),
-                    "item_id": result.get("item_id"),
-                    "asset_name": result.get("asset_name"),
-                    "source_format": "existing_geotiff",
-                    "source_deleted": False,
-                }
-            )
-            continue
-
-        if not is_jp2_file(input_path):
-            conversion_results.append(
-                {
-                    "status": "skipped_not_jp2",
-                    "input_path": input_path,
-                    "asset_name": result.get("asset_name"),
-                }
-            )
-            continue
-
-        output_path = build_geotiff_output_path(input_path)
-
-        try:
-            conversion_result = convert_jp2_to_geotiff(
-                input_path=input_path,
-                output_path=output_path,
+    if max_workers <= 1:
+        for result in download_results:
+            conversion_result = convert_one_download_result(
+                result=result,
                 overwrite=overwrite,
                 delete_source=delete_source,
             )
-
-            conversion_result.update(
-                {
-                    "collection": result.get("collection"),
-                    "date": result.get("date"),
-                    "item_id": result.get("item_id"),
-                    "asset_name": result.get("asset_name"),
-                }
-            )
-
             conversion_results.append(conversion_result)
 
-        except Exception as exc:
-            conversion_results.append(
-                {
-                    "status": "failed",
-                    "input_path": input_path,
-                    "output_path": str(output_path),
-                    "asset_name": result.get("asset_name"),
-                    "error": str(exc),
-                }
-            )
-
-        if pbar is not None:
-            pbar.update(1)
+            if pbar is not None and _is_real_jp2_conversion_candidate(result):
+                pbar.update(1)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(
+                    convert_one_download_result,
+                    result,
+                    overwrite,
+                    delete_source,
+                )
+                for result in download_results
+            ]
+            future_is_real = {
+                futures[i]: _is_real_jp2_conversion_candidate(download_results[i])
+                for i in range(len(futures))
+            }
+            for future in as_completed(futures):
+                conversion_results.append(future.result())
+                if pbar is not None and future_is_real[future]:
+                    pbar.update(1)
 
     if pbar is not None:
         pbar.close()

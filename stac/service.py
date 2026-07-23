@@ -1,10 +1,13 @@
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from typing import Any
+from tqdm import tqdm
+
 from stac.sentinel2_packager import package_sentinel2_combined_date
 from stac.client import search_stac_items
-from stac.geotiff_converter import convert_download_results_to_geotiffs
+from stac.geotiff_converter import convert_one_download_result
 from stac.parser import normalize_stac_items
 from stac.netcdf_to_geotiff import (
     convert_netcdf_clip_results_to_geotiffs,
@@ -16,10 +19,11 @@ from stac.config import (
     SENTINEL_2_NATIVE_60M_BANDS,
 )
 from stac.download_journal import DownloadJournal
-from stac.s3_downloader import build_s3_download_manifest, download_manifest
+from stac.s3_client import create_cdse_s3_client
+from stac.s3_downloader import build_s3_download_manifest, download_s3_object
 from stac.validation import validate_availability_request
 from stac.raster_clipper import (
-    clip_conversion_results_to_bbox,
+    clip_one_conversion_result,
     write_clip_metadata,
 )
 from stac.netcdf_clipper import (
@@ -235,6 +239,7 @@ def summarize_clip_results(
     """
     statuses = [
         "clipped",
+        "already_clipped",
         "skipped_existing",
         "skipped_not_converted",
         "skipped_not_geotiff",
@@ -421,6 +426,7 @@ def _download_virtual_sentinel2_package_from_s3(
     delete_full_raster_after_clip: bool,
     verbose: bool,
     package_bands: bool,
+    max_workers: int = 1,
 ) -> dict[str, Any]:
     """
     Download the virtual Sentinel-2 product:
@@ -449,6 +455,7 @@ def _download_virtual_sentinel2_package_from_s3(
         delete_full_raster_after_clip=delete_full_raster_after_clip,
         verbose=verbose,
         package_bands=False,
+        max_workers=max_workers,
     )
 
     # 2. Download only B10 from L1C.
@@ -468,6 +475,7 @@ def _download_virtual_sentinel2_package_from_s3(
         delete_full_raster_after_clip=delete_full_raster_after_clip,
         verbose=verbose,
         package_bands=False,
+        max_workers=max_workers,
     )
 
     result: dict[str, Any] = {
@@ -565,6 +573,7 @@ def _download_virtual_sentinel2_package_from_s3(
                 target_epsg=None,
                 add_valid_data_mask=True,
                 overwrite=overwrite,
+                verbose=verbose,
             )
             package_results.append(package_result)
 
@@ -597,6 +606,138 @@ def _download_virtual_sentinel2_package_from_s3(
 
     return result
 
+
+def download_convert_clip_manifest(
+    manifest: list[dict[str, Any]],
+    bbox: list[float],
+    overwrite: bool,
+    convert_to_geotiff: bool,
+    delete_source_jp2: bool,
+    clip_to_bbox: bool,
+    delete_full_raster_after_clip: bool,
+    verbose: bool,
+    journal: DownloadJournal | None,
+    max_workers: int = 1,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Download, convert, and clip each manifest record as one per-file
+    pipeline, instead of three separate full batch passes over the whole
+    manifest.
+
+    Storage motivation: batch passes mean the *entire* manifest's raw JP2s
+    (or entire manifest's full-size unclipped GeoTIFFs) sit on disk at once
+    before the next stage even starts. Fusing per-file means at most
+    max_workers files' worth of large intermediates exist at any moment,
+    regardless of manifest size.
+
+    Trade-off: unlike separate per-stage thread pools (download is I/O-bound,
+    convert/clip are CPU-bound), one thread here does all three steps for a
+    file in sequence -- so a thread blocked on a slow download isn't also
+    converting/clipping a different file in parallel the way two decoupled
+    pools could. Favors bounded disk usage over maximum raw throughput.
+
+    Only called with clip_to_bbox=True when convert_to_geotiff is also True
+    (the caller handles the "clip requested without convert" edge case
+    itself, same as before).
+    """
+    total_files = len(manifest)
+    s3_client = create_cdse_s3_client()
+
+    def process_one(record: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+        try:
+            download_result = download_s3_object(
+                bucket=record["bucket"],
+                key=record["key"],
+                output_path=Path(record["output_path"]),
+                overwrite=overwrite,
+                total_size=record.get("size_bytes"),
+                verbose=False,
+                journal=journal,
+                s3_client=s3_client,
+            )
+            download_result.update(
+                {
+                    "collection": record["collection"],
+                    "date": record["date"],
+                    "item_id": record["item_id"],
+                    "asset_name": record["asset_name"],
+                    "product_prefix": record.get("product_prefix"),
+                }
+            )
+        except Exception as exc:
+            download_result = {
+                "status": "failed",
+                "collection": record.get("collection"),
+                "date": record.get("date"),
+                "item_id": record.get("item_id"),
+                "asset_name": record.get("asset_name"),
+                "bucket": record.get("bucket"),
+                "key": record.get("key"),
+                "product_prefix": record.get("product_prefix"),
+                "output_path": record.get("output_path"),
+                "error": str(exc),
+            }
+
+        if not convert_to_geotiff:
+            return download_result, None, None
+
+        conversion_result = convert_one_download_result(
+            result=download_result,
+            overwrite=overwrite,
+            delete_source=delete_source_jp2,
+        )
+
+        if not clip_to_bbox:
+            return download_result, conversion_result, None
+
+        clip_result = clip_one_conversion_result(
+            result=conversion_result,
+            bbox=bbox,
+            overwrite=overwrite,
+            delete_source=delete_full_raster_after_clip,
+        )
+
+        return download_result, conversion_result, clip_result
+
+    download_results: list[dict[str, Any]] = []
+    conversion_results: list[dict[str, Any]] = []
+    clip_results: list[dict[str, Any]] = []
+
+    pbar = (
+        tqdm(total=total_files, desc="  Download+convert+clip", unit="file", leave=True)
+        if verbose
+        else None
+    )
+
+    if max_workers <= 1:
+        for record in manifest:
+            d, c, cl = process_one(record)
+            download_results.append(d)
+            if c is not None:
+                conversion_results.append(c)
+            if cl is not None:
+                clip_results.append(cl)
+            if pbar is not None:
+                pbar.update(1)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(process_one, record) for record in manifest]
+            for future in as_completed(futures):
+                d, c, cl = future.result()
+                download_results.append(d)
+                if c is not None:
+                    conversion_results.append(c)
+                if cl is not None:
+                    clip_results.append(cl)
+                if pbar is not None:
+                    pbar.update(1)
+
+    if pbar is not None:
+        pbar.close()
+
+    return download_results, conversion_results, clip_results
+
+
 def download_available_assets_from_s3(
     bbox: list[float],
     start_date: str,
@@ -613,10 +754,14 @@ def download_available_assets_from_s3(
     delete_full_raster_after_clip: bool = True,
     verbose: bool = False,
     package_bands: bool = False,
+    max_workers: int = 1,
 ) -> dict[str, Any]:
     """
     Search STAC, build an S3 download manifest, optionally download files,
     convert JP2 rasters to GeoTIFF, and optionally clip GeoTIFFs to bbox.
+
+    max_workers > 1 parallelizes the download/conversion/clip stages via
+    thread pools (each file in each stage is independent work).
     """
     requested_assets = _normalize_requested_assets(requested_assets)
     if _is_virtual_sentinel2_request(collections):
@@ -634,6 +779,7 @@ def download_available_assets_from_s3(
             delete_full_raster_after_clip=delete_full_raster_after_clip,
             verbose=verbose,
             package_bands=package_bands,
+            max_workers=max_workers,
         )
 
     validate_availability_request(
@@ -704,11 +850,17 @@ def download_available_assets_from_s3(
     if deleted_parts and verbose:
         print(f"\n  Cleaned up {deleted_parts} partial download(s) from a previous interrupted run.")
 
-    download_results = download_manifest(
+    download_results, conversion_results, fused_clip_results = download_convert_clip_manifest(
         manifest=manifest,
+        bbox=bbox,
         overwrite=overwrite,
+        convert_to_geotiff=convert_to_geotiff,
+        delete_source_jp2=delete_source_jp2,
+        clip_to_bbox=clip_to_bbox and convert_to_geotiff,
+        delete_full_raster_after_clip=delete_full_raster_after_clip,
         verbose=verbose,
         journal=journal,
+        max_workers=max_workers,
     )
 
     result["download_results"] = download_results
@@ -725,13 +877,6 @@ def download_available_assets_from_s3(
     }
 
     if convert_to_geotiff:
-        conversion_results = convert_download_results_to_geotiffs(
-            download_results=download_results,
-            overwrite=overwrite,
-            delete_source=delete_source_jp2,
-            verbose=verbose,
-        )
-
         result["conversion_results"] = conversion_results
         result["conversion_counts"] = {
             "converted": sum(
@@ -773,13 +918,7 @@ def download_available_assets_from_s3(
     if clip_to_bbox:
         # Sentinel-2 / JP2-derived GeoTIFF clipping.
         if convert_to_geotiff:
-            clip_results = clip_conversion_results_to_bbox(
-                conversion_results=conversion_results,
-                bbox=bbox,
-                overwrite=overwrite,
-                delete_source=delete_full_raster_after_clip,
-                verbose=verbose,
-            )
+            clip_results = fused_clip_results
 
             clip_metadata_path = write_clip_metadata(
                 output_dir=output_dir,

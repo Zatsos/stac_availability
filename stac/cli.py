@@ -344,6 +344,19 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--threads",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            "Number of concurrent worker threads for download/JP2-conversion/"
+            "clip stages. 1 (default) = sequential, current behaviour. "
+            "N > 1 enables threading for those stages; --verbose then shows "
+            "one aggregate progress bar per stage instead of per-file detail."
+        ),
+    )
+
+    parser.add_argument(
         "--stac-check",
         "--stac_check",
         nargs="*",
@@ -579,6 +592,7 @@ def _handle_s3_download(args: argparse.Namespace) -> None:
         delete_full_raster_after_clip=True,
         verbose=args.verbose,
         package_bands=args.package,
+        max_workers=args.threads,
     )
 
     _print_s3_download_result(result=result, args=args)

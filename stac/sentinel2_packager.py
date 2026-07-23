@@ -13,6 +13,7 @@ import rasterio
 from rasterio.crs import CRS
 from rasterio.transform import Affine, from_origin
 from rasterio.warp import Resampling, reproject, transform_bounds
+from tqdm import tqdm
 
 
 NODATA_FLOAT32 = -9999.0
@@ -995,6 +996,7 @@ def package_sentinel2_combined_date(
     target_epsg: int | None = None,
     add_valid_data_mask: bool = True,
     overwrite: bool = False,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """
     Package local Sentinel-2 L2A product folders plus matching L1C B10 folders.
@@ -1020,7 +1022,19 @@ def package_sentinel2_combined_date(
     packages: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
 
-    for l2a_product_dir in sentinel2_product_dirs(l2a_date_dir):
+    product_dirs = sentinel2_product_dirs(l2a_date_dir)
+
+    if verbose:
+        pbar = tqdm(
+            total=len(product_dirs),
+            desc=f"  Packaging Sentinel-2 tiles ({date})",
+            unit="tile",
+            leave=True,
+        )
+    else:
+        pbar = None
+
+    for l2a_product_dir in product_dirs:
         tile = extract_sentinel2_tile_from_name(l2a_product_dir.name)
 
         matching_l1c_product_dir = find_matching_product_dir_by_tile(
@@ -1056,6 +1070,12 @@ def package_sentinel2_combined_date(
                     "error": str(exc),
                 }
             )
+
+        if pbar is not None:
+            pbar.update(1)
+
+    if pbar is not None:
+        pbar.close()
 
     return {
         "status": "packaged" if packages and not failures else "partial" if packages else "failed",

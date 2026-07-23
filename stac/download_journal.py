@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ class DownloadJournal:
         run_hash = _make_run_hash(run_params)
         self.path = journal_dir / f"{run_hash}.jsonl"
         self._completed: set[str] = set()
+        self._lock = threading.Lock()
         self._load()
 
     def _load(self) -> None:
@@ -48,12 +50,13 @@ class DownloadJournal:
         return key in self._completed
 
     def mark_completed(self, key: str, output_path: str) -> None:
-        self._completed.add(key)
-        with open(self.path, "a", encoding="utf-8") as f:
-            f.write(
-                json.dumps({"status": "completed", "key": key, "output_path": output_path})
-                + "\n"
-            )
+        with self._lock:
+            self._completed.add(key)
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(
+                    json.dumps({"status": "completed", "key": key, "output_path": output_path})
+                    + "\n"
+                )
 
     @property
     def completed_count(self) -> int:

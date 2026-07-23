@@ -4,3 +4,4 @@ output/
 __pycache__/
 *.pyc
 *.md
+!PROJECT_LOG.md
