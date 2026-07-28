@@ -23,7 +23,10 @@ from stac.config import (
 from stac.download_journal import DownloadJournal
 from stac.s3_client import create_cdse_s3_client
 from stac.s3_downloader import build_s3_download_manifest, download_s3_object
-from stac.validation import validate_availability_request
+from stac.validation import (
+    normalize_collection_names,
+    validate_availability_request,
+)
 from stac.raster_clipper import (
     clip_one_conversion_result,
     write_clip_metadata,
@@ -76,6 +79,7 @@ def _normalize_requested_assets(
                 seen.add(key)
 
     return expanded if expanded else None
+
 
 
 def group_availability(
@@ -268,6 +272,8 @@ def get_available_dates(
     """
     Main service function for checking STAC availability.
     """
+    collections = normalize_collection_names(collections)
+
     validate_availability_request(
         bbox=bbox,
         start_date=start_date,
@@ -802,6 +808,7 @@ def download_available_assets_from_s3(
     max_workers > 1 parallelizes the download/conversion/clip stages via
     thread pools (each file in each stage is independent work).
     """
+    collections = normalize_collection_names(collections)
     requested_assets = _normalize_requested_assets(requested_assets)
 
     # Virtual Sentinel-2 is handled by its dedicated L2A + L1C B10 flow.
@@ -847,13 +854,15 @@ def download_available_assets_from_s3(
         requested_assets=requested_assets,
     )
 
-    raw_items = search_stac_items(
+    stac_items = search_stac_items(
         bbox=bbox,
         start_date=start_date,
         end_date=end_date,
         collections=collections,
         limit=limit,
     )
+
+    raw_items = stac_items
 
     manifest = build_s3_download_manifest(
         raw_items=raw_items,

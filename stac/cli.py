@@ -491,7 +491,27 @@ def _print_s3_download_result(result: dict, args: argparse.Namespace) -> None:
             ensure_ascii=False,
         )
     )
+    failed_downloads = [
+        {
+            "asset_name": row.get("asset_name"),
+            "item_id": row.get("item_id"),
+            "bucket": row.get("bucket"),
+            "key": row.get("key"),
+            "error": row.get("error"),
+        }
+        for row in result.get("download_results", [])
+        if row.get("status") == "failed"
+    ]
 
+    if failed_downloads:
+        print("\nFailed S3 download details:")
+        print(
+            json.dumps(
+                failed_downloads[:5],
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
     if not args.no_geotiff_conversion:
         print("\nGeoTIFF conversion counts:")
         print(

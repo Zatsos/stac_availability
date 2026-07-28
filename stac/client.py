@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import requests
@@ -9,6 +10,15 @@ from stac.config import DEFAULT_LIMIT, STAC_API_URL
 
 class StacClientError(Exception):
     """Raised when the STAC client fails to retrieve data."""
+
+
+RETRYABLE_STATUS_CODES = {
+    429,  # Too Many Requests
+    500,  # Internal Server Error
+    502,  # Bad Gateway
+    503,  # Service Unavailable
+    504,  # Gateway Timeout
+}
 
 
 def build_datetime_range(start_date: str, end_date: str) -> str:
@@ -45,13 +55,125 @@ def build_search_payload(
     }
 
 
+def _calculate_retry_delay(
+    attempt: int,
+    response: requests.Response | None = None,
+) -> int:
+    """
+    Calculate the delay before the next retry.
+
+    Uses the Retry-After response header when CDSE provides one.
+    Otherwise uses exponential backoff:
+
+        attempt 1 -> 2 seconds
+        attempt 2 -> 4 seconds
+        attempt 3 -> 8 seconds
+    """
+    if response is not None:
+        retry_after = response.headers.get("Retry-After")
+
+        if retry_after:
+            try:
+                return max(1, int(retry_after))
+            except ValueError:
+                pass
+
+    return min(2**attempt, 30)
+
+
+def _request_stac_page(
+    url: str,
+    payload: dict[str, Any] | None,
+    timeout_seconds: int,
+    max_retries: int,
+) -> requests.Response:
+    """
+    Request one STAC result page with retry handling.
+
+    max_retries is the number of retries after the first request.
+
+    Example:
+        max_retries=3
+        -> 1 initial request + up to 3 retries
+        -> 4 total attempts
+    """
+    total_attempts = max_retries + 1
+    last_error: Exception | None = None
+
+    for attempt in range(1, total_attempts + 1):
+        try:
+            if payload is not None:
+                response = requests.post(
+                    url,
+                    json=payload,
+                    timeout=timeout_seconds,
+                )
+            else:
+                response = requests.get(
+                    url,
+                    timeout=timeout_seconds,
+                )
+
+            if response.status_code in RETRYABLE_STATUS_CODES:
+                if attempt >= total_attempts:
+                    response.raise_for_status()
+
+                wait_seconds = _calculate_retry_delay(
+                    attempt=attempt,
+                    response=response,
+                )
+
+                print(
+                    f"STAC request returned HTTP {response.status_code}. "
+                    f"Retrying in {wait_seconds} second(s) "
+                    f"({attempt}/{total_attempts})..."
+                )
+
+                time.sleep(wait_seconds)
+                continue
+
+            response.raise_for_status()
+            return response
+
+        except (
+            requests.exceptions.ReadTimeout,
+            requests.exceptions.ConnectTimeout,
+            requests.exceptions.ConnectionError,
+        ) as exc:
+            last_error = exc
+
+            if attempt >= total_attempts:
+                break
+
+            wait_seconds = _calculate_retry_delay(attempt=attempt)
+
+            print(
+                f"STAC request failed: {exc}. "
+                f"Retrying in {wait_seconds} second(s) "
+                f"({attempt}/{total_attempts})..."
+            )
+
+            time.sleep(wait_seconds)
+
+        except requests.RequestException as exc:
+            raise StacClientError(
+                f"Failed to query STAC API: {exc}"
+            ) from exc
+
+    raise StacClientError(
+        f"Failed to query STAC API after {total_attempts} attempts. "
+        f"Last error: {last_error}"
+    )
+
+
 def search_stac_items(
     bbox: list[float],
     start_date: str,
     end_date: str,
     collections: list[str],
     limit: int = DEFAULT_LIMIT,
-    timeout_seconds: int = 30,
+    timeout_seconds: int = 60,
+    max_retries: int = 3,
 ) -> list[dict[str, Any]]:
     """
     Search Copernicus Data Space STAC items.
@@ -72,13 +194,25 @@ def search_stac_items(
             ["sentinel-1-grd", "sentinel-2-l1c"]
 
         limit:
-            Number of items per request page.
+            Number of items requested per STAC result page.
 
         timeout_seconds:
-            HTTP timeout.
+            Maximum time to wait for each individual HTTP request.
+
+        max_retries:
+            Number of retry attempts after the first failed request.
+
+            The default value of 3 means:
+                1 initial attempt
+                + 3 retries
+                = 4 total attempts
 
     Returns:
         A list of raw STAC item dictionaries.
+
+    Raises:
+        StacClientError:
+            If the STAC request fails after all retry attempts.
     """
     payload = build_search_payload(
         bbox=bbox,
@@ -89,45 +223,61 @@ def search_stac_items(
     )
 
     items: list[dict[str, Any]] = []
+
     next_url: str | None = STAC_API_URL
     next_payload: dict[str, Any] | None = payload
 
     while next_url is not None:
+        response = _request_stac_page(
+            url=next_url,
+            payload=next_payload,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+        )
+
         try:
-            if next_payload is not None:
-                response = requests.post(
-                    next_url,
-                    json=next_payload,
-                    timeout=timeout_seconds,
-                )
-            else:
-                response = requests.get(
-                    next_url,
-                    timeout=timeout_seconds,
-                )
-
-            response.raise_for_status()
-
-        except requests.RequestException as exc:
-            raise StacClientError(f"Failed to query STAC API: {exc}") from exc
-
-        data = response.json()
+            data = response.json()
+        except ValueError as exc:
+            raise StacClientError(
+                "The STAC API returned a response that was not valid JSON."
+            ) from exc
 
         features = data.get("features", [])
+
+        if not isinstance(features, list):
+            raise StacClientError(
+                "The STAC API response contains an invalid 'features' field."
+            )
+
         items.extend(features)
 
         next_url = None
         next_payload = None
 
         for link in data.get("links", []):
-            if link.get("rel") == "next":
-                next_url = link.get("href")
+            if not isinstance(link, dict):
+                continue
 
-                # Some STAC APIs provide pagination using POST metadata.
-                # Others provide a direct GET href.
-                if link.get("method", "").upper() == "POST":
-                    next_payload = link.get("body", payload)
+            if link.get("rel") != "next":
+                continue
 
-                break
+            href = link.get("href")
+
+            if not href:
+                continue
+
+            next_url = str(href)
+
+            # Some STAC services paginate through POST requests and provide
+            # the next request body in the link. Others provide a GET URL.
+            if str(link.get("method", "")).upper() == "POST":
+                body = link.get("body")
+
+                if isinstance(body, dict):
+                    next_payload = body
+                else:
+                    next_payload = payload
+
+            break
 
     return items

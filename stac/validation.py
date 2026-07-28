@@ -9,7 +9,7 @@ from stac.config import (
     SENTINEL_3_OLCI_L1_BANDS,
     SENTINEL_3_OLCI_L2_ASSETS,
     SENTINEL_3_SLSTR_L1B_ASSETS,
-    COLLECTION_ALIASES
+    COLLECTION_ALIASES,
 )
 
 
@@ -121,6 +121,7 @@ def get_valid_assets_for_collections(collections: list[str]) -> set[str]:
 
         elif collection.startswith("sentinel-3-sl-1-rbt"):
             valid_assets.update(SENTINEL_3_SLSTR_L1B_ASSETS)
+
 
     return valid_assets
 

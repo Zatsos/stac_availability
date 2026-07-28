@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 import shutil
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -520,6 +519,7 @@ def should_keep_sentinel_3_object(key: str) -> bool:
     return False
 
 
+
 def should_keep_s3_object(
     collection: str,
     key: str,
@@ -540,6 +540,7 @@ def should_keep_s3_object(
 
     if collection.startswith("sentinel-3"):
         return should_keep_sentinel_3_object(key)
+
 
     return False
 
@@ -614,6 +615,7 @@ def build_s3_download_manifest(
         if requested_assets
         else None
     )
+
 
     manifest: list[dict[str, Any]] = []
     bucket = get_cdse_bucket_name()
@@ -750,32 +752,6 @@ def _format_size(size_bytes: int | None) -> str:
     return f"{size_bytes / 1_024 ** 3:.2f} GB"
 
 
-def _resolve_actual_output_path(output_path: Path) -> Path:
-    """
-    Resolve the real current on-disk location of a previously-downloaded
-    asset, accounting for later in-place transforms:
-        JP2 -> GeoTIFF (source deleted)      via convert_jp2_to_geotiff
-        TIF -> TIF_clipped (source deleted)  via clip_geotiff_to_bbox
-    Falls back to output_path itself if nothing else exists.
-    """
-    suffix = output_path.suffix.lower()
-
-    if suffix in {".jp2", ".j2k", ".j2c"}:
-        tif_path = output_path.with_suffix(".tif")
-        clipped_tif = tif_path.with_name(f"{tif_path.stem}_clipped.tif")
-        if clipped_tif.exists():
-            return clipped_tif
-        if tif_path.exists():
-            return tif_path
-
-    if suffix in {".tif", ".tiff"}:
-        clipped = output_path.with_name(f"{output_path.stem}_clipped{output_path.suffix}")
-        if clipped.exists():
-            return clipped
-
-    return output_path
-
-
 def download_s3_object(
     bucket: str,
     key: str,
@@ -784,43 +760,70 @@ def download_s3_object(
     total_size: int | None = None,
     verbose: bool = False,
     journal: DownloadJournal | None = None,
-    s3_client: Any = None,
+    s3_client: Any | None = None,
 ) -> dict[str, Any]:
     """
     Download one S3 object.
 
     Downloads to a temporary .part file first; renames to the final path on
     success so interrupted downloads never leave corrupt files behind.
-
-    s3_client: reuse an existing boto3 client (e.g. one shared across a
-    threaded batch) instead of creating a new one per file.
     """
     # Journal check (fastest path — avoids filesystem stat calls).
     if journal and not overwrite and journal.is_completed(key):
-        resolved = _resolve_actual_output_path(output_path)
         return {
             "status": "skipped_existing",
             "bucket": bucket,
             "key": key,
-            "output_path": str(resolved),
-            "size_bytes": resolved.stat().st_size if resolved.exists() else None,
+            "output_path": str(output_path),
+            "size_bytes": None,
         }
 
-    # Filesystem checks (journal absent/stale, or this key wasn't in it).
+    # Filesystem checks.
+    if output_path.exists() and not overwrite:
+        return {
+            "status": "skipped_existing",
+            "bucket": bucket,
+            "key": key,
+            "output_path": str(output_path),
+            "size_bytes": output_path.stat().st_size,
+        }
+
     if not overwrite:
-        resolved = _resolve_actual_output_path(output_path)
-        if resolved.exists():
-            return {
-                "status": "skipped_existing",
-                "bucket": bucket,
-                "key": key,
-                "output_path": str(resolved),
-                "size_bytes": resolved.stat().st_size,
-            }
+        suffix = output_path.suffix.lower()
+        # JP2 was converted to TIF and source deleted.
+        if suffix in {".jp2", ".j2k", ".j2c"}:
+            tif_path = output_path.with_suffix(".tif")
+
+            if tif_path.exists():
+                return {
+                    "status": "skipped_existing",
+                    "bucket": bucket,
+                    "key": key,
+                    "output_path": str(output_path),
+                    "size_bytes": None,
+                }
+
+            clipped_tif = tif_path.with_name(f"{tif_path.stem}_clipped.tif")
+            if clipped_tif.exists():
+                return {"status": "skipped_existing", "bucket": bucket, "key": key, "output_path": str(output_path), "size_bytes": None}
+        # TIF was clipped and full-size source deleted.
+        if suffix in {".tif", ".tiff"}:
+            clipped = output_path.with_name(
+                f"{output_path.stem}_clipped{output_path.suffix}"
+            )
+
+            if clipped.exists():
+                return {
+                    "status": "skipped_existing",
+                    "bucket": bucket,
+                    "key": key,
+                    "output_path": str(output_path),
+                    "size_bytes": None,
+                }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    s3 = s3_client if s3_client is not None else create_cdse_s3_client()
+    s3 = s3_client or create_cdse_s3_client()
     filename = Path(key).name
     part_path = Path(str(output_path) + ".part")
 
@@ -877,17 +880,9 @@ def download_manifest(
     overwrite: bool = False,
     verbose: bool = False,
     journal: DownloadJournal | None = None,
-    max_workers: int = 1,
 ) -> list[dict[str, Any]]:
     """
     Download all records in a manifest.
-
-    max_workers > 1 downloads files concurrently via a thread pool (safe:
-    each record is an independent S3 GET + local file write, and the shared
-    S3 client / journal are used the same way threaded or not). Above
-    max_workers=1, per-file detail lines are replaced by a single aggregate
-    progress bar, since interleaved per-file prints from concurrent workers
-    would be unreadable.
     """
     results: list[dict[str, Any]] = []
 
@@ -900,27 +895,37 @@ def download_manifest(
         print(
             f"  Downloading {total_files} file(s)"
             f"   Total: {_format_size(total_bytes)}"
-            + (f"   Threads: {max_workers}" if max_workers > 1 else "")
         )
         if journal and journal.completed_count > 0:
             print(f"  Resuming: {journal.completed_count} file(s) already completed.")
         print(sep)
 
-    # One shared client for the whole run instead of one per file.
-    s3_client = create_cdse_s3_client()
+    for i, record in enumerate(manifest, 1):
+        size_bytes = record.get("size_bytes")
 
-    def _download_one(record: dict[str, Any], per_file_verbose: bool) -> dict[str, Any]:
+        if verbose:
+            print(f"\n[{i}/{total_files}]  {record.get('item_id', '')}")
+            print(
+                f"         Collection : {record.get('collection', '')}"
+                f"  |  Date : {record.get('date', '')}"
+                f"  |  Size : {_format_size(size_bytes)}"
+            )
+            print(f"         Asset      : {record.get('asset_name', '')}")
+
         try:
             result = download_s3_object(
                 bucket=record["bucket"],
                 key=record["key"],
                 output_path=Path(record["output_path"]),
                 overwrite=overwrite,
-                total_size=record.get("size_bytes"),
-                verbose=per_file_verbose,
+                total_size=size_bytes,
+                verbose=verbose,
                 journal=journal,
-                s3_client=s3_client,
             )
+
+            if verbose and result["status"] == "skipped_existing":
+                print("         → Already exists, skipping.")
+
             result.update(
                 {
                     "collection": record["collection"],
@@ -930,60 +935,26 @@ def download_manifest(
                     "product_prefix": record.get("product_prefix"),
                 }
             )
-            return result
+            results.append(result)
 
         except Exception as exc:
-            return {
-                "status": "failed",
-                "collection": record.get("collection"),
-                "date": record.get("date"),
-                "item_id": record.get("item_id"),
-                "asset_name": record.get("asset_name"),
-                "bucket": record.get("bucket"),
-                "key": record.get("key"),
-                "product_prefix": record.get("product_prefix"),
-                "output_path": record.get("output_path"),
-                "error": str(exc),
-            }
-
-    if max_workers <= 1:
-        for i, record in enumerate(manifest, 1):
             if verbose:
-                print(f"\n[{i}/{total_files}]  {record.get('item_id', '')}")
-                print(
-                    f"         Collection : {record.get('collection', '')}"
-                    f"  |  Date : {record.get('date', '')}"
-                    f"  |  Size : {_format_size(record.get('size_bytes'))}"
-                )
-                print(f"         Asset      : {record.get('asset_name', '')}")
+                print(f"         → FAILED: {exc}")
 
-            result = _download_one(record, per_file_verbose=verbose)
-
-            if verbose and result["status"] == "skipped_existing":
-                print("         → Already exists, skipping.")
-            elif verbose and result["status"] == "failed":
-                print(f"         → FAILED: {result.get('error')}")
-
-            results.append(result)
-    else:
-        pbar = (
-            tqdm(total=total_files, desc="  Downloading", unit="file", ncols=90, leave=True)
-            if verbose
-            else None
-        )
-
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(_download_one, record, False)
-                for record in manifest
-            ]
-            for future in as_completed(futures):
-                results.append(future.result())
-                if pbar is not None:
-                    pbar.update(1)
-
-        if pbar is not None:
-            pbar.close()
+            results.append(
+                {
+                    "status": "failed",
+                    "collection": record.get("collection"),
+                    "date": record.get("date"),
+                    "item_id": record.get("item_id"),
+                    "asset_name": record.get("asset_name"),
+                    "bucket": record.get("bucket"),
+                    "key": record.get("key"),
+                    "product_prefix": record.get("product_prefix"),
+                    "output_path": record.get("output_path"),
+                    "error": str(exc),
+                }
+            )
 
     if verbose:
         print(f"\n{'─' * 72}")

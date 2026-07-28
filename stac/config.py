@@ -84,6 +84,7 @@ COLLECTION_ALIASES = {
     "slstr-l1b": "sentinel-3-sl-1-rbt-ntc",
     "slstr-l1b-nrt": "sentinel-3-sl-1-rbt-nrt",
     "slstr-l1b-ntc": "sentinel-3-sl-1-rbt-ntc",
+
 }
 
 SENTINEL_2_BANDS = [
