@@ -1,4 +1,5 @@
 from __future__ import annotations
+import queue
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -687,68 +688,123 @@ def download_convert_clip_manifest(
     total_files = len(manifest)
     s3_client = create_cdse_s3_client()
 
+    # Per-thread status grid: one pinned line per worker showing what it's
+    # doing right now (file + stage), overwritten in place rather than
+    # scrolling -- like `nvidia-smi`, not a per-file log. Only used when
+    # verbose and actually multi-threaded; single-threaded and non-verbose
+    # behavior is unchanged from before (still one aggregate bar / none).
+    use_thread_grid = verbose and max_workers > 1
+    slot_queue: queue.Queue[int] | None = None
+    slot_bars: list[Any] | None = None
+
+    if use_thread_grid:
+        slot_queue = queue.Queue()
+        for slot_index in range(max_workers):
+            slot_queue.put(slot_index)
+        slot_bars = [
+            tqdm(
+                total=1,
+                bar_format="{desc}",
+                position=slot_index + 1,
+                leave=True,
+            )
+            for slot_index in range(max_workers)
+        ]
+        for slot_index, bar in enumerate(slot_bars):
+            bar.set_description_str(f"  [worker {slot_index}] idle")
+
+    def set_slot_status(slot: int | None, stage: str, record: dict[str, Any]) -> None:
+        if slot is None or slot_bars is None:
+            return
+        label = f"{record.get('date', '?')} {record.get('asset_name', '?')}"
+        slot_bars[slot].set_description_str(f"  [worker {slot}] {stage}: {label}")
+
     def process_one(record: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+        slot = slot_queue.get() if slot_queue is not None else None
         try:
-            download_result = download_s3_object(
-                bucket=record["bucket"],
-                key=record["key"],
-                output_path=Path(record["output_path"]),
-                overwrite=overwrite,
-                total_size=record.get("size_bytes"),
-                verbose=False,
-                journal=journal,
-                s3_client=s3_client,
-            )
-            download_result.update(
-                {
-                    "collection": record["collection"],
-                    "date": record["date"],
-                    "item_id": record["item_id"],
-                    "asset_name": record["asset_name"],
+            try:
+                set_slot_status(slot, "downloading", record)
+                download_result = download_s3_object(
+                    bucket=record["bucket"],
+                    key=record["key"],
+                    output_path=Path(record["output_path"]),
+                    overwrite=overwrite,
+                    total_size=record.get("size_bytes"),
+                    verbose=False,
+                    journal=journal,
+                    s3_client=s3_client,
+                )
+                download_result.update(
+                    {
+                        "collection": record["collection"],
+                        "date": record["date"],
+                        "item_id": record["item_id"],
+                        "asset_name": record["asset_name"],
+                        "product_prefix": record.get("product_prefix"),
+                    }
+                )
+            except Exception as exc:
+                download_result = {
+                    "status": "failed",
+                    "collection": record.get("collection"),
+                    "date": record.get("date"),
+                    "item_id": record.get("item_id"),
+                    "asset_name": record.get("asset_name"),
+                    "bucket": record.get("bucket"),
+                    "key": record.get("key"),
                     "product_prefix": record.get("product_prefix"),
+                    "output_path": record.get("output_path"),
+                    "error": str(exc),
                 }
+
+            if download_result.get("status") == "skipped_existing":
+                set_slot_status(slot, "skipped (exists)", record)
+
+            if not convert_to_geotiff:
+                return download_result, None, None
+
+            set_slot_status(slot, "converting", record)
+            conversion_result = convert_one_download_result(
+                result=download_result,
+                overwrite=overwrite,
+                delete_source=delete_source_jp2,
             )
-        except Exception as exc:
-            download_result = {
-                "status": "failed",
-                "collection": record.get("collection"),
-                "date": record.get("date"),
-                "item_id": record.get("item_id"),
-                "asset_name": record.get("asset_name"),
-                "bucket": record.get("bucket"),
-                "key": record.get("key"),
-                "product_prefix": record.get("product_prefix"),
-                "output_path": record.get("output_path"),
-                "error": str(exc),
-            }
 
-        if not convert_to_geotiff:
-            return download_result, None, None
+            if conversion_result.get("status") == "skipped_existing":
+                set_slot_status(slot, "skipped (exists)", record)
 
-        conversion_result = convert_one_download_result(
-            result=download_result,
-            overwrite=overwrite,
-            delete_source=delete_source_jp2,
-        )
+            if not clip_to_bbox:
+                return download_result, conversion_result, None
 
-        if not clip_to_bbox:
-            return download_result, conversion_result, None
+            set_slot_status(slot, "clipping", record)
+            clip_result = clip_one_conversion_result(
+                result=conversion_result,
+                bbox=bbox,
+                overwrite=overwrite,
+                delete_source=delete_full_raster_after_clip,
+            )
 
-        clip_result = clip_one_conversion_result(
-            result=conversion_result,
-            bbox=bbox,
-            overwrite=overwrite,
-            delete_source=delete_full_raster_after_clip,
-        )
+            if clip_result.get("status") in ("skipped_existing", "already_clipped"):
+                set_slot_status(slot, "skipped (exists)", record)
 
-        return download_result, conversion_result, clip_result
+            return download_result, conversion_result, clip_result
+        finally:
+            if slot is not None:
+                slot_bars[slot].set_description_str(f"  [worker {slot}] idle")
+                slot_queue.put(slot)
 
     download_results: list[dict[str, Any]] = []
     conversion_results: list[dict[str, Any]] = []
     clip_results: list[dict[str, Any]] = []
 
     pbar = (
-        tqdm(total=total_files, desc="  Download+convert+clip", unit="file", leave=True)
+        tqdm(
+            total=total_files,
+            desc="  Download+convert+clip",
+            unit="file",
+            leave=True,
+            position=0,
+        )
         if verbose
         else None
     )
@@ -778,6 +834,10 @@ def download_convert_clip_manifest(
 
     if pbar is not None:
         pbar.close()
+
+    if slot_bars is not None:
+        for bar in slot_bars:
+            bar.close()
 
     return download_results, conversion_results, clip_results
 
@@ -860,6 +920,7 @@ def download_available_assets_from_s3(
         end_date=end_date,
         collections=collections,
         limit=limit,
+        verbose=verbose,
     )
 
     raw_items = stac_items
@@ -869,6 +930,12 @@ def download_available_assets_from_s3(
         requested_assets=requested_assets,
         output_dir=output_dir,
     )
+
+    if verbose:
+        print(
+            f"  STAC search done: {len(raw_items)} item(s), "
+            f"{len(manifest)} file(s) to process"
+        )
 
     result: dict[str, Any] = {
         "request": {

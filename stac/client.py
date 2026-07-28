@@ -174,6 +174,7 @@ def search_stac_items(
     limit: int = DEFAULT_LIMIT,
     timeout_seconds: int = 60,
     max_retries: int = 3,
+    verbose: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Search Copernicus Data Space STAC items.
@@ -200,12 +201,21 @@ def search_stac_items(
             Maximum time to wait for each individual HTTP request.
 
         max_retries:
-            Number of retry attempts after the first failed request.
+            Number of retry attempts after the first failed request,
+            handled by _request_stac_page (respects Retry-After headers,
+            retries only genuinely transient failures -- see
+            RETRYABLE_STATUS_CODES -- with exponential backoff otherwise).
 
             The default value of 3 means:
                 1 initial attempt
                 + 3 retries
                 = 4 total attempts
+
+        verbose:
+            Print per-page fetch progress (page number, items found so
+            far). Retry/failure messages from _request_stac_page print
+            regardless of this flag, since a silent retry loop is
+            indistinguishable from a hung process.
 
     Returns:
         A list of raw STAC item dictionaries.
@@ -226,8 +236,14 @@ def search_stac_items(
 
     next_url: str | None = STAC_API_URL
     next_payload: dict[str, Any] | None = payload
+    page_number = 0
+
+    if verbose:
+        print(f"  Searching STAC catalog: {collections} {start_date} -> {end_date}")
 
     while next_url is not None:
+        page_number += 1
+
         response = _request_stac_page(
             url=next_url,
             payload=next_payload,
@@ -250,6 +266,9 @@ def search_stac_items(
             )
 
         items.extend(features)
+
+        if verbose:
+            print(f"  STAC search page {page_number}: {len(items)} item(s) found so far")
 
         next_url = None
         next_payload = None

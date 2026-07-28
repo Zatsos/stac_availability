@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 *.md
 !PROJECT_LOG.md
+!CLAUDE.md
