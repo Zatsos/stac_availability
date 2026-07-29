@@ -79,6 +79,88 @@ BAND_NAMES = [spec["output_name"] for spec in SENTINEL2_COMBINED_BAND_SOURCES] +
 # ------------------------------------------------------------------------
 
 
+def parse_args() -> "argparse.Namespace":
+    """
+    CLI overrides for the CONFIG block above. Every flag is optional --
+    running with no arguments at all uses the CONFIG defaults exactly as
+    before (notebook-paste-friendly). This exists purely so `--help` can
+    document what's tunable without needing to open the file.
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build a small run of fresh Sentinel-2 composites and render a "
+            "grid comparing the true-color result against the raw masks "
+            "that feed the cloud-validity decision (MSK_CLDPRB, "
+            "MSK_CLASSI), the SCL band, VALID_DATA_MASK, and AGE_DAYS/"
+            "GAP_DAYS. Reads already-downloaded local data only -- makes "
+            "no network calls."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+
+    parser.add_argument(
+        "--input-dir", default=INPUT_DIR,
+        help="Root folder holding sentinel-2-l2a/ and sentinel-2-l1c/ date subfolders.",
+    )
+    parser.add_argument(
+        "--bbox", nargs=4, type=float, default=BBOX,
+        metavar=("MIN_LON", "MIN_LAT", "MAX_LON", "MAX_LAT"),
+        help="Bounding box in EPSG:4326, same order as stac.cli's --bbox.",
+    )
+    parser.add_argument(
+        "--output-dir", default=OUTPUT_DIR,
+        help="Where to write the freshly-built composite GeoTIFFs (throwaway, safe to delete).",
+    )
+    parser.add_argument(
+        "--packages-dir", default=PACKAGES_DIR,
+        help="Root folder holding sentinel-2/<date>/<product>/*_stack.tif packages (for VALID_DATA_MASK).",
+    )
+    parser.add_argument(
+        "--start-date", default=START_DATE,
+        help="YYYY-MM-DD. The compositor marches forward from the first locally-available L2A date on/after this.",
+    )
+    parser.add_argument(
+        "--num-composites", type=int, default=NUM_COMPOSITES,
+        help="How many composites to build (= number of grid columns).",
+    )
+    parser.add_argument(
+        "--max-search-days", type=int, default=MAX_SEARCH_DAYS,
+        help="Each composite accumulates candidate dates up to this many days after its reference date.",
+    )
+    parser.add_argument(
+        "--coverage-threshold", type=float, default=COVERAGE_THRESHOLD,
+        help="Fraction (0-1) of cloud-free coverage a composite stops accumulating dates at.",
+    )
+    parser.add_argument(
+        "--cloud-prob-threshold", type=float, default=CLOUD_PROB_THRESHOLD,
+        help="MSK_CLDPRB percentage (0-100) above which a pixel is treated as cloud-covered.",
+    )
+    parser.add_argument(
+        "--output-png", default=OUTPUT_PNG,
+        help="Path to save the resulting grid image to.",
+    )
+
+    return parser.parse_args()
+
+
+def apply_cli_overrides(args: "argparse.Namespace") -> None:
+    global INPUT_DIR, BBOX, OUTPUT_DIR, PACKAGES_DIR, START_DATE
+    global NUM_COMPOSITES, MAX_SEARCH_DAYS, COVERAGE_THRESHOLD, CLOUD_PROB_THRESHOLD, OUTPUT_PNG
+
+    INPUT_DIR = args.input_dir
+    BBOX = args.bbox
+    OUTPUT_DIR = args.output_dir
+    PACKAGES_DIR = args.packages_dir
+    START_DATE = args.start_date
+    NUM_COMPOSITES = args.num_composites
+    MAX_SEARCH_DAYS = args.max_search_days
+    COVERAGE_THRESHOLD = args.coverage_threshold
+    CLOUD_PROB_THRESHOLD = args.cloud_prob_threshold
+    OUTPUT_PNG = args.output_png
+
+
 def parse_date(s: str) -> date_cls:
     return date_cls.fromisoformat(s)
 
@@ -284,7 +366,7 @@ def main() -> None:
         axes[row, 0].set_ylabel(row_labels[row], fontsize=11)
 
     fig.suptitle(
-        f"Compositor internals, December 2025 (max_search_days={MAX_SEARCH_DAYS}, "
+        f"Compositor internals, starting {START_DATE} (max_search_days={MAX_SEARCH_DAYS}, "
         f"coverage_threshold={COVERAGE_THRESHOLD:.0%})",
         fontsize=13,
     )
@@ -296,4 +378,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    apply_cli_overrides(parse_args())
     main()
