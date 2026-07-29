@@ -6,3 +6,4 @@ __pycache__/
 *.md
 !PROJECT_LOG.md
 !CLAUDE.md
+scripts/
