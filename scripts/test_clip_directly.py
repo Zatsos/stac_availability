@@ -22,8 +22,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from stac.raster_clipper import clip_geotiff_to_bbox  # noqa: E402
 
+# Anchored to this file's location, not the current working directory --
+# "python x.py" from inside scripts/ silently resolves "../sentinel2_data"
+# one directory too shallow (found 2026-07-29, package_verifier.py).
+WORK_ROOT = Path(__file__).resolve().parent.parent.parent
+
 # --- config ---------------------------------------------------------------
-INPUT_PATH = "../sentinel2_data/sentinel-2-l2a/2025-06-05/S2_T35SLV_L2A_00/GRANULE/L2A_T35SLV/IMG_DATA/R10m/B02_10m_clipped.tif"
+INPUT_PATH = str(WORK_ROOT / "sentinel2_data" / "sentinel-2-l2a" / "2025-06-05" / "S2_T35SLV_L2A_00" / "GRANULE" / "L2A_T35SLV" / "IMG_DATA" / "R10m" / "B02_10m_clipped.tif")
 BBOX = [25.029173, 35.320763, 25.086894, 35.346320]  # min_lon, min_lat, max_lon, max_lat
 OVERWRITE = True
 DELETE_SOURCE = False  # keep the original file intact for a test run

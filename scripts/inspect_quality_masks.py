@@ -15,8 +15,13 @@ from pathlib import Path
 import numpy as np
 import rasterio
 
+# Anchored to this file's location, not the current working directory --
+# "python x.py" from inside scripts/ silently resolves "../sentinel2_data"
+# one directory too shallow (found 2026-07-29, package_verifier.py).
+WORK_ROOT = Path(__file__).resolve().parent.parent.parent
+
 # --- config ---------------------------------------------------------------
-PRODUCT_DIR = "../sentinel2_data/sentinel-2-l2a/2025-06-05/S2_T35SLV_L2A_00/GRANULE/L2A_T35SLV/QI_DATA"
+PRODUCT_DIR = str(WORK_ROOT / "sentinel2_data" / "sentinel-2-l2a" / "2025-06-05" / "S2_T35SLV_L2A_00" / "GRANULE" / "L2A_T35SLV" / "QI_DATA")
 FILES_TO_CHECK = [
     "MSK_QUALIT_B04_clipped.tif",
     "MSK_CLASSI_B00_clipped.tif",

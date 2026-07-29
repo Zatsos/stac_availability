@@ -62,17 +62,23 @@ from stac.sentinel2_compositor import (
 )
 from stac.sentinel2_packager import SENTINEL2_COMBINED_BAND_SOURCES, first_band_file
 
+# Anchored to this file's location, not the current working directory --
+# "python x.py" from inside scripts/ silently resolves "../sentinel2_data"
+# one directory too shallow (found 2026-07-29, package_verifier.py).
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WORK_ROOT = REPO_ROOT.parent
+
 # --- config -------------------------------------------------------------
-INPUT_DIR = "../sentinel2_data"
+INPUT_DIR = str(WORK_ROOT / "sentinel2_data")
 BBOX = [25.029173, 35.320763, 25.086894, 35.34632]
-OUTPUT_DIR = "output/composite_experiment"
-PACKAGES_DIR = "../packages/sentinel-2"
+OUTPUT_DIR = str(REPO_ROOT / "output" / "composite_experiment")
+PACKAGES_DIR = str(WORK_ROOT / "packages" / "sentinel-2")
 START_DATE = "2025-12-01"
 NUM_COMPOSITES = 3
 MAX_SEARCH_DAYS = 7
 COVERAGE_THRESHOLD = 0.90
 CLOUD_PROB_THRESHOLD = 20.0
-OUTPUT_PNG = "output/composite_experiment/december_masks_grid.png"
+OUTPUT_PNG = str(REPO_ROOT / "output" / "composite_experiment" / "december_masks_grid.png")
 
 NODATA = -9999.0
 BAND_NAMES = [spec["output_name"] for spec in SENTINEL2_COMBINED_BAND_SOURCES] + ["AGE_DAYS", "GAP_DAYS"]

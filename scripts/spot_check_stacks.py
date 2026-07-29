@@ -8,12 +8,18 @@ Notebook use: edit GLOB_PATTERN below and run the cell.
 """
 
 import glob
+from pathlib import Path
 
 import numpy as np
 import rasterio
 
+# Anchored to this file's location, not the current working directory --
+# "python x.py" from inside scripts/ silently resolves "../composites" one
+# directory too shallow (found 2026-07-29, package_verifier.py).
+WORK_ROOT = Path(__file__).resolve().parent.parent.parent
+
 # --- config ---------------------------------------------------------------
-GLOB_PATTERN = "../composites/sentinel-2-composite/**/*.tif"
+GLOB_PATTERN = str(WORK_ROOT / "composites" / "sentinel-2-composite" / "**" / "*.tif")
 MAX_FILES = 20  # None = check everything matched
 # ---------------------------------------------------------------------------
 

@@ -17,8 +17,13 @@ from pathlib import Path
 import rasterio
 from rasterio.transform import Affine
 
+# Anchored to this file's location, not the current working directory --
+# "python x.py" from inside scripts/ silently resolves "../sentinel2_data"
+# one directory too shallow (found 2026-07-29, package_verifier.py).
+WORK_ROOT = Path(__file__).resolve().parent.parent.parent
+
 # --- config -------------------------------------------------------------
-ROOT = Path("../sentinel2_data")
+ROOT = WORK_ROOT / "sentinel2_data"
 # ------------------------------------------------------------------------
 
 

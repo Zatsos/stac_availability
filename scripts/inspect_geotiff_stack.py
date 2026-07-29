@@ -13,8 +13,13 @@ from pathlib import Path
 import numpy as np
 import rasterio
 
+# Anchored to this file's location, not the current working directory --
+# "python x.py" from inside scripts/ silently resolves "../composites" one
+# directory too shallow (found 2026-07-29, package_verifier.py).
+WORK_ROOT = Path(__file__).resolve().parent.parent.parent
+
 # --- config ---------------------------------------------------------------
-STACK_PATH = "../composites/sentinel-2-composite/2025-06-05/S2_COMPOSITE_20250605_10m_fd8dd4e2bc.tif"
+STACK_PATH = str(WORK_ROOT / "composites" / "sentinel-2-composite" / "2025-06-05" / "S2_COMPOSITE_20250605_10m_fd8dd4e2bc.tif")
 # ---------------------------------------------------------------------------
 
 

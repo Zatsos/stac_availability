@@ -32,13 +32,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from stac.service import download_available_assets_from_s3
 
+# Anchored to this file's location, not the current working directory --
+# "python x.py" from inside scripts/ silently resolves "../sentinel2_data"
+# one directory too shallow (found 2026-07-29, package_verifier.py).
+WORK_ROOT = Path(__file__).resolve().parent.parent.parent
+
 # --- config -------------------------------------------------------------
 BBOX = [25.029173, 35.320763, 25.086894, 35.346320]
 OVERALL_START = date(2025, 6, 1)
 OVERALL_END = date(2026, 6, 1)
 COLLECTIONS = ["sentinel-2"]
 REQUESTED_ASSETS = None  # None == "ALL" native-resolution bands
-DOWNLOAD_DIR = "../sentinel2_data"
+DOWNLOAD_DIR = str(WORK_ROOT / "sentinel2_data")
 THREADS = 4
 SEARCH_LIMIT = 30  # smaller pages than the default 100 -- cheaper per
 # request for CDSE's backend to compute, aimed at reducing how often a
