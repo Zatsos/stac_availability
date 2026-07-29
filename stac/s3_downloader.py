@@ -12,6 +12,7 @@ from stac.config import (
     SENTINEL_2_NATIVE_60M_BANDS,
 )
 from stac.download_journal import DownloadJournal
+from stac.raster_clipper import build_clipped_output_path
 from stac.s3_client import create_cdse_s3_client, get_cdse_bucket_name
 from tqdm import tqdm
 
@@ -752,6 +753,42 @@ def _format_size(size_bytes: int | None) -> str:
     return f"{size_bytes / 1_024 ** 3:.2f} GB"
 
 
+def _resolve_actual_output_path(output_path: Path) -> Path:
+    """
+    Resolve the real current on-disk location of a previously-downloaded
+    asset, accounting for later in-place transforms:
+        JP2 -> GeoTIFF (source deleted)      via convert_jp2_to_geotiff
+        TIF -> TIF_clipped (source deleted)  via clip_geotiff_to_bbox
+
+    Uses build_clipped_output_path -- the same function clipping actually
+    calls -- rather than a naive suffix-swap. Clipped filenames are
+    shortened (tile/timestamp prefix stripped, see raster_clipper.py), so
+    a naive f"{stem}_clipped.tif" construction never matches the real file
+    for a Sentinel-2/Sentinel-1 asset, since virtually all of them have
+    that prefix. This exact mismatch caused real "Input file does not
+    exist" failures on already-fully-processed November 2025 data
+    (found 2026-07-29) -- a previous version of this resolver got it
+    right; it was lost/simplified in a later rewrite of this file.
+    Falls back to output_path itself if nothing transformed exists yet.
+    """
+    suffix = output_path.suffix.lower()
+
+    if suffix in {".jp2", ".j2k", ".j2c"}:
+        tif_path = output_path.with_suffix(".tif")
+        clipped_tif = build_clipped_output_path(tif_path)
+        if clipped_tif.exists():
+            return clipped_tif
+        if tif_path.exists():
+            return tif_path
+
+    if suffix in {".tif", ".tiff"}:
+        clipped = build_clipped_output_path(output_path)
+        if clipped.exists():
+            return clipped
+
+    return output_path
+
+
 def download_s3_object(
     bucket: str,
     key: str,
@@ -768,58 +805,32 @@ def download_s3_object(
     Downloads to a temporary .part file first; renames to the final path on
     success so interrupted downloads never leave corrupt files behind.
     """
-    # Journal check (fastest path — avoids filesystem stat calls).
+    # Journal check (fastest path — avoids filesystem stat calls). Still
+    # resolves + verifies rather than blindly trusting the journal, since a
+    # stale/copied journal pointing at a since-transformed-or-deleted path
+    # is exactly the failure mode this function exists to prevent.
     if journal and not overwrite and journal.is_completed(key):
-        return {
-            "status": "skipped_existing",
-            "bucket": bucket,
-            "key": key,
-            "output_path": str(output_path),
-            "size_bytes": None,
-        }
+        resolved = _resolve_actual_output_path(output_path)
+        if resolved.exists():
+            return {
+                "status": "skipped_existing",
+                "bucket": bucket,
+                "key": key,
+                "output_path": str(resolved),
+                "size_bytes": resolved.stat().st_size,
+            }
 
-    # Filesystem checks.
-    if output_path.exists() and not overwrite:
-        return {
-            "status": "skipped_existing",
-            "bucket": bucket,
-            "key": key,
-            "output_path": str(output_path),
-            "size_bytes": output_path.stat().st_size,
-        }
-
+    # Filesystem checks (journal absent/stale, or this key wasn't in it).
     if not overwrite:
-        suffix = output_path.suffix.lower()
-        # JP2 was converted to TIF and source deleted.
-        if suffix in {".jp2", ".j2k", ".j2c"}:
-            tif_path = output_path.with_suffix(".tif")
-
-            if tif_path.exists():
-                return {
-                    "status": "skipped_existing",
-                    "bucket": bucket,
-                    "key": key,
-                    "output_path": str(output_path),
-                    "size_bytes": None,
-                }
-
-            clipped_tif = tif_path.with_name(f"{tif_path.stem}_clipped.tif")
-            if clipped_tif.exists():
-                return {"status": "skipped_existing", "bucket": bucket, "key": key, "output_path": str(output_path), "size_bytes": None}
-        # TIF was clipped and full-size source deleted.
-        if suffix in {".tif", ".tiff"}:
-            clipped = output_path.with_name(
-                f"{output_path.stem}_clipped{output_path.suffix}"
-            )
-
-            if clipped.exists():
-                return {
-                    "status": "skipped_existing",
-                    "bucket": bucket,
-                    "key": key,
-                    "output_path": str(output_path),
-                    "size_bytes": None,
-                }
+        resolved = _resolve_actual_output_path(output_path)
+        if resolved.exists():
+            return {
+                "status": "skipped_existing",
+                "bucket": bucket,
+                "key": key,
+                "output_path": str(resolved),
+                "size_bytes": resolved.stat().st_size,
+            }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
