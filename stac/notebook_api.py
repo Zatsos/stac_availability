@@ -4,7 +4,11 @@ import re
 from datetime import date as date_type
 from typing import Any, Callable, Sequence
 
-from stac.service import download_available_assets_from_s3
+from stac.service import (
+    download_available_assets_from_s3,
+    get_available_assets_by_date,
+)
+from stac.local_inventory import print_local_stac_report
 
 
 BBox = Sequence[float]
@@ -276,6 +280,250 @@ def _run_download(
     _print_result_summary(label, result)
     return result
 
+
+
+def _normalize_date_range(
+    start_date: DateValue,
+    end_date: DateValue,
+) -> tuple[str, str]:
+    normalized_start = _normalize_date(start_date)
+    normalized_end = _normalize_date(end_date)
+
+    if normalized_start > normalized_end:
+        raise ValueError(
+            "start_date must be earlier than or equal to end_date."
+        )
+
+    return normalized_start, normalized_end
+
+
+def _resolve_availability_collection(
+    mission: str,
+    product: str | None,
+) -> tuple[str, str]:
+    """
+    Resolve a friendly mission/product pair to a real STAC collection.
+
+    Exact collection IDs are also accepted through mission, for example:
+        mission="sentinel-2-l2a"
+    """
+    mission_value = str(mission).strip()
+    mission_key = mission_value.upper().replace("_", "-")
+
+    if mission_value.lower().startswith("sentinel-"):
+        return mission_value.lower(), mission_value.lower()
+
+    if mission_key in {"S1", "SENTINEL-1"}:
+        product_key, collection = _normalize_choice(
+            product or "GRD",
+            SENTINEL_1_MISSIONS,
+            "Sentinel-1 product",
+        )
+        return collection, f"Sentinel-1 {product_key}"
+
+    if mission_key in {"S2", "SENTINEL-2"}:
+        product_key, collection = _normalize_choice(
+            product or "L2A",
+            SENTINEL_2_MISSIONS,
+            "Sentinel-2 product",
+        )
+        return collection, f"Sentinel-2 {product_key}"
+
+    if mission_key in {"S3", "SENTINEL-3"}:
+        product_key, collection = _normalize_choice(
+            product or "OLCI-L1",
+            SENTINEL_3_PRODUCTS,
+            "Sentinel-3 product",
+        )
+        return collection, f"Sentinel-3 {product_key}"
+
+    raise ValueError(
+        "mission must be S1, S2, S3, or an exact supported STAC "
+        "collection ID such as 'sentinel-2-l2a'."
+    )
+
+
+def _print_availability_result(
+    label: str,
+    result: dict[str, list[str]],
+) -> None:
+    print(f"\nAvailability: {label}")
+    print("-" * (14 + len(label)))
+
+    if not result:
+        print("No matching dates were found.")
+        return
+
+    print(f"Available dates: {len(result)}")
+
+    for date_value, available_assets in result.items():
+        assets_text = " ".join(available_assets) if available_assets else "-"
+        print(f"{date_value}: {assets_text}")
+
+
+def search_available_dates(
+    bbox: BBox,
+    start_date: DateValue,
+    end_date: DateValue,
+    *,
+    mission: str = "S1",
+    product: str | None = None,
+    assets: AssetInput = None,
+    use_datetime: bool = False,
+    limit: int = 100,
+) -> dict[str, list[str]]:
+    """
+    Search STAC availability without downloading files.
+
+    Examples:
+        search_available_dates(
+            bbox,
+            "2026-06-01",
+            "2026-06-20",
+            mission="S1",
+            product="GRD",
+        )
+
+        search_available_dates(
+            bbox,
+            "2026-06-01",
+            "2026-06-20",
+            mission="S2",
+            product="L2A",
+            assets=["B02", "B03", "B04"],
+        )
+
+        search_available_dates(
+            bbox,
+            "2026-06-01",
+            "2026-06-20",
+            mission="S3",
+            product="OLCI-L1",
+        )
+
+    Sentinel-2 COMBINED is handled specially. It returns only dates for
+    which both an L2A product and the corresponding L1C B10 availability
+    are present.
+    """
+    normalized_bbox = _normalize_bbox(bbox)
+    normalized_start, normalized_end = _normalize_date_range(
+        start_date,
+        end_date,
+    )
+    collection, label = _resolve_availability_collection(
+        mission,
+        product,
+    )
+    normalized_assets = _normalize_assets(assets)
+
+    if collection == "sentinel-2":
+        if normalized_assets is not None:
+            raise ValueError(
+                "Custom assets are not supported for Sentinel-2 COMBINED "
+                "availability. Use product='L1C' or product='L2A' when "
+                "searching selected assets."
+            )
+
+        l2a_result = get_available_assets_by_date(
+            bbox=normalized_bbox,
+            start_date=normalized_start,
+            end_date=normalized_end,
+            collection="sentinel-2-l2a",
+            requested_assets=None,
+            include_processing_assets=True,
+            use_datetime=use_datetime,
+            limit=int(limit),
+        )
+        l1c_b10_result = get_available_assets_by_date(
+            bbox=normalized_bbox,
+            start_date=normalized_start,
+            end_date=normalized_end,
+            collection="sentinel-2-l1c",
+            requested_assets=["B10"],
+            include_processing_assets=True,
+            use_datetime=use_datetime,
+            limit=int(limit),
+        )
+
+        common_dates = sorted(
+            set(l2a_result).intersection(l1c_b10_result)
+        )
+        result = {
+            date_value: sorted(
+                set(l2a_result[date_value])
+                | set(l1c_b10_result[date_value])
+            )
+            for date_value in common_dates
+        }
+    else:
+        result = get_available_assets_by_date(
+            bbox=normalized_bbox,
+            start_date=normalized_start,
+            end_date=normalized_end,
+            collection=collection,
+            requested_assets=normalized_assets,
+            include_processing_assets=True,
+            use_datetime=use_datetime,
+            limit=int(limit),
+        )
+
+    _print_availability_result(label, result)
+    return result
+
+
+def _normalize_inventory_missions(
+    missions: str | Sequence[str] | None,
+) -> list[str]:
+    if missions is None:
+        return ["ALL"]
+
+    if isinstance(missions, str):
+        values = [
+            token
+            for token in re.split(r"[\s,]+", missions.strip())
+            if token
+        ]
+    else:
+        values = [
+            str(value).strip()
+            for value in missions
+            if str(value).strip()
+        ]
+
+    normalized = [value.upper() for value in values] or ["ALL"]
+    valid = {"ALL", "S1", "S2", "S3"}
+    unknown = sorted(set(normalized) - valid)
+
+    if unknown:
+        raise ValueError(
+            "Unsupported local inventory mission filter(s): "
+            + ", ".join(unknown)
+            + ". Valid values: ALL, S1, S2, S3."
+        )
+
+    return normalized
+
+
+def check_downloaded(
+    root_dir: str = "output/downloads",
+    *,
+    missions: str | Sequence[str] | None = "ALL",
+) -> Any:
+    """
+    Print the local downloaded STAC inventory.
+
+    Examples:
+        check_downloaded()
+        check_downloaded(missions="S1")
+        check_downloaded(missions=["S1", "S2"])
+        check_downloaded(root_dir="output/downloads", missions="ALL")
+    """
+    mission_filter = _normalize_inventory_missions(missions)
+
+    return print_local_stac_report(
+        root_dir=root_dir,
+        mission_filter=mission_filter,
+    )
 
 def get_s1(
     bbox: BBox,
@@ -594,6 +842,8 @@ def get_ALL(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
 
 
 __all__ = [
+    "search_available_dates",
+    "check_downloaded",
     "get_s1",
     "get_s2",
     "get_s3",
