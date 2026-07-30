@@ -2,6 +2,7 @@ venv/
 .env
 output/
 __pycache__/
+.claude/
 *.pyc
 *.md
 !PROJECT_LOG.md

@@ -6,35 +6,35 @@ final composite output.
 
 Rows:
   RGB              -- true-color composite result (B04/B03/B02).
-  MSK_CLDPRB       -- raw cloud-probability mask for the composite's
-                      reference date (0-100%). Part of the real validity
-                      decision.
-  MSK_CLASSI       -- raw classification mask for the reference date,
-                      collapsed to one categorical image (0=clear,
-                      1=opaque cloud, 2=cirrus, 3=snow/ice). The other
-                      half of the real validity decision.
-  SCL              -- Scene Classification Layer, pulled from the
-                      composite's own output bands. NOT used for the
-                      validity decision (see PROJECT_LOG) -- shown here
-                      only because it's a real output band, for contrast
-                      with MSK_CLASSI above.
-  VALID_DATA_MASK  -- from the packager's per-date package for the
-                      reference date (1 = at least one continuous band
-                      had real data at that pixel).
-  AGE_DAYS         -- per-pixel, from the composite's own output bands.
-  GAP_DAYS         -- per-composite constant, from the composite's own
+  SCL (ref date)    -- Scene Classification Layer for the composite's
+                      reference date, read straight from that date's
+                      package. This IS the compositor's validity signal
+                      now (see PROJECT_LOG 2026-07-29) -- packages don't
+                      carry MSK_CLDPRB/MSK_CLASSI, so there is nothing
+                      left to show "instead of" SCL; this replaces the
+                      old MSK_CLDPRB + MSK_CLASSI rows entirely.
+  CLEAR_MASK        -- the actual per-pixel usable/not-usable decision
+                      for the reference date, i.e.
+                      stac.sentinel2_compositor.scl_clear_mask() applied
+                      to the row above -- the real thing the compositor
+                      computes, not just the raw input to it.
+  VALID_DATA_MASK   -- from the reference date's own package (1 = at
+                      least one continuous spectral band had real data
+                      at that pixel). Combined with CLEAR_MASK inside the
+                      compositor as an extra safety net; shown separately
+                      here to make that combination visible.
+  AGE_DAYS          -- per-pixel, from the composite's own output bands.
+  GAP_DAYS          -- per-composite constant, from the composite's own
                       output bands.
 
 Builds into a throwaway output dir -- does not touch or overwrite the
-real archive. Uses max_search_days=7 (a live preview of the pending
-compositor change discussed 2026-07-28) but keeps the *current* 90%
-coverage_threshold -- that half of the change is deliberately not applied
-yet, pending separate confirmation.
+real archive. Reads exclusively from packages/sentinel-2/ (no raw
+sentinel2_data/ access at all, following the 2026-07-29 compositor
+refactor) -- makes no network calls.
 
 Notebook use: edit CONFIG below and run the cell.
 """
 
-import glob
 import sys
 from datetime import date as date_cls
 from datetime import timedelta
@@ -51,16 +51,14 @@ import rasterio
 from matplotlib.patches import Patch
 
 from stac.sentinel2_compositor import (
-    CLASSI_CIRRUS_BAND,
-    CLASSI_OPAQUE_CLOUDS_BAND,
-    CLASSI_SNOW_ICE_BAND,
+    DEFAULT_SCL_INVALID_CLASSES,
     available_l2a_dates,
     build_one_composite,
     build_target_grid,
-    index_l2a_tiles_for_date,
-    reproject_mask_band_to_grid,
+    index_package_stacks_for_date,
+    scl_clear_mask,
 )
-from stac.sentinel2_packager import SENTINEL2_COMBINED_BAND_SOURCES, first_band_file
+from stac.sentinel2_packager import SENTINEL2_COMBINED_BAND_SOURCES
 
 # Anchored to this file's location, not the current working directory --
 # "python x.py" from inside scripts/ silently resolves "../sentinel2_data"
@@ -69,7 +67,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 WORK_ROOT = REPO_ROOT.parent
 
 # --- config -------------------------------------------------------------
-INPUT_DIR = str(WORK_ROOT / "sentinel2_data")
 BBOX = [25.029173, 35.320763, 25.086894, 35.34632]
 OUTPUT_DIR = str(REPO_ROOT / "output" / "composite_experiment")
 PACKAGES_DIR = str(WORK_ROOT / "packages" / "sentinel-2")
@@ -77,7 +74,7 @@ START_DATE = "2025-12-01"
 NUM_COMPOSITES = 3
 MAX_SEARCH_DAYS = 7
 COVERAGE_THRESHOLD = 0.90
-CLOUD_PROB_THRESHOLD = 20.0
+SCL_INVALID_CLASSES = DEFAULT_SCL_INVALID_CLASSES
 OUTPUT_PNG = str(REPO_ROOT / "output" / "composite_experiment" / "december_masks_grid.png")
 
 NODATA = -9999.0
@@ -97,19 +94,15 @@ def parse_args() -> "argparse.Namespace":
     parser = argparse.ArgumentParser(
         description=(
             "Build a small run of fresh Sentinel-2 composites and render a "
-            "grid comparing the true-color result against the raw masks "
-            "that feed the cloud-validity decision (MSK_CLDPRB, "
-            "MSK_CLASSI), the SCL band, VALID_DATA_MASK, and AGE_DAYS/"
-            "GAP_DAYS. Reads already-downloaded local data only -- makes "
-            "no network calls."
+            "grid comparing the true-color result against the raw SCL band "
+            "and derived clear-mask that feed the cloud-validity decision, "
+            "the VALID_DATA_MASK safety net, and AGE_DAYS/GAP_DAYS. Reads "
+            "exclusively from packages/sentinel-2/ -- makes no network "
+            "calls and does not touch raw sentinel2_data/."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
-    parser.add_argument(
-        "--input-dir", default=INPUT_DIR,
-        help="Root folder holding sentinel-2-l2a/ and sentinel-2-l1c/ date subfolders.",
-    )
     parser.add_argument(
         "--bbox", nargs=4, type=float, default=BBOX,
         metavar=("MIN_LON", "MIN_LAT", "MAX_LON", "MAX_LAT"),
@@ -121,11 +114,11 @@ def parse_args() -> "argparse.Namespace":
     )
     parser.add_argument(
         "--packages-dir", default=PACKAGES_DIR,
-        help="Root folder holding sentinel-2/<date>/<product>/*_stack.tif packages (for VALID_DATA_MASK).",
+        help="Root folder holding sentinel-2/<date>/<product>/*_stack.tif packages.",
     )
     parser.add_argument(
         "--start-date", default=START_DATE,
-        help="YYYY-MM-DD. The compositor marches forward from the first locally-available L2A date on/after this.",
+        help="YYYY-MM-DD. The compositor marches forward from the first locally-available package date on/after this.",
     )
     parser.add_argument(
         "--num-composites", type=int, default=NUM_COMPOSITES,
@@ -140,8 +133,8 @@ def parse_args() -> "argparse.Namespace":
         help="Fraction (0-1) of cloud-free coverage a composite stops accumulating dates at.",
     )
     parser.add_argument(
-        "--cloud-prob-threshold", type=float, default=CLOUD_PROB_THRESHOLD,
-        help="MSK_CLDPRB percentage (0-100) above which a pixel is treated as cloud-covered.",
+        "--scl-invalid-classes", nargs="*", type=int, default=sorted(SCL_INVALID_CLASSES),
+        help="SCL class values excluded from 'clear' (see stac.sentinel2_compositor module docstring).",
     )
     parser.add_argument(
         "--output-png", default=OUTPUT_PNG,
@@ -152,10 +145,9 @@ def parse_args() -> "argparse.Namespace":
 
 
 def apply_cli_overrides(args: "argparse.Namespace") -> None:
-    global INPUT_DIR, BBOX, OUTPUT_DIR, PACKAGES_DIR, START_DATE
-    global NUM_COMPOSITES, MAX_SEARCH_DAYS, COVERAGE_THRESHOLD, CLOUD_PROB_THRESHOLD, OUTPUT_PNG
+    global BBOX, OUTPUT_DIR, PACKAGES_DIR, START_DATE
+    global NUM_COMPOSITES, MAX_SEARCH_DAYS, COVERAGE_THRESHOLD, SCL_INVALID_CLASSES, OUTPUT_PNG
 
-    INPUT_DIR = args.input_dir
     BBOX = args.bbox
     OUTPUT_DIR = args.output_dir
     PACKAGES_DIR = args.packages_dir
@@ -163,7 +155,7 @@ def apply_cli_overrides(args: "argparse.Namespace") -> None:
     NUM_COMPOSITES = args.num_composites
     MAX_SEARCH_DAYS = args.max_search_days
     COVERAGE_THRESHOLD = args.coverage_threshold
-    CLOUD_PROB_THRESHOLD = args.cloud_prob_threshold
+    SCL_INVALID_CLASSES = frozenset(args.scl_invalid_classes)
     OUTPUT_PNG = args.output_png
 
 
@@ -173,7 +165,7 @@ def parse_date(s: str) -> date_cls:
 
 def run_experiment_composites():
     grid = build_target_grid(bbox=BBOX, resolution_m=10.0)
-    remaining_dates = available_l2a_dates(input_dir=INPUT_DIR, start_date=START_DATE)
+    remaining_dates = available_l2a_dates(packages_dir=PACKAGES_DIR, start_date=START_DATE)
 
     results = []
     previous_reference_date = None
@@ -190,7 +182,7 @@ def run_experiment_composites():
         )
 
         result = build_one_composite(
-            input_dir=INPUT_DIR,
+            packages_dir=PACKAGES_DIR,
             bbox=BBOX,
             grid=grid,
             reference_date=reference_date,
@@ -198,7 +190,7 @@ def run_experiment_composites():
             output_dir=OUTPUT_DIR,
             coverage_threshold=COVERAGE_THRESHOLD,
             max_search_days=MAX_SEARCH_DAYS,
-            cloud_prob_threshold=CLOUD_PROB_THRESHOLD,
+            scl_invalid_classes=SCL_INVALID_CLASSES,
             overwrite=True,
             verbose=True,
             gap_days=gap_days,
@@ -230,52 +222,32 @@ def load_composite_bands(tif_path: str) -> dict[str, np.ndarray]:
         return {name: src.read(i + 1) for i, name in enumerate(BAND_NAMES)}
 
 
-def load_reference_date_masks(reference_date: str, grid: dict) -> dict[str, np.ndarray] | None:
-    tiles = index_l2a_tiles_for_date(input_dir=INPUT_DIR, date=reference_date, target_crs=grid["crs"])
-    if not tiles:
+def load_reference_date_signal(reference_date: str, grid: dict) -> dict[str, np.ndarray] | None:
+    """
+    Open the reference date's own package(s) directly and pull out exactly
+    what the compositor itself reads for its validity decision: SCL (plus
+    the derived clear mask) and VALID_DATA_MASK. Uses the first package
+    found for the date -- on a genuine multi-product date this is only one
+    of possibly several tiles, same simplification the old raw-file
+    version of this script made (it also only looked at tiles[0]).
+    """
+    entries = index_package_stacks_for_date(packages_dir=PACKAGES_DIR, date=reference_date, target_grid=grid)
+    if not entries:
         return None
 
-    tile = tiles[0]
-    mini_grid = {
-        "height": grid["height"],
-        "width": grid["width"],
-        "transform": grid["transform"],
-        "crs": grid["crs"],
-    }
+    entry = entries[0]
 
-    cldprb = reproject_mask_band_to_grid(tile["cldprb_file"], 1, mini_grid)
+    with rasterio.open(entry["stack_path"]) as src:
+        available = entry["band_names"]
+        scl = src.read(available.index("SCL") + 1)
+        valid_data_mask = (
+            src.read(available.index("VALID_DATA_MASK") + 1) if "VALID_DATA_MASK" in available else None
+        )
 
-    classi_file = first_band_file(tile["l2a_product_dir"], "MSK_CLASSI_B00")
-    if classi_file is None:
-        return {"cldprb": cldprb, "classi": None}
+    clear = scl_clear_mask(scl, invalid_classes=SCL_INVALID_CLASSES)
 
-    opaque = reproject_mask_band_to_grid(classi_file, CLASSI_OPAQUE_CLOUDS_BAND, mini_grid)
-    cirrus = reproject_mask_band_to_grid(classi_file, CLASSI_CIRRUS_BAND, mini_grid)
-    snow = reproject_mask_band_to_grid(classi_file, CLASSI_SNOW_ICE_BAND, mini_grid)
+    return {"scl": scl, "clear_mask": clear, "valid_data_mask": valid_data_mask}
 
-    classi_categorical = np.zeros_like(opaque)
-    classi_categorical[opaque == 1] = 1
-    classi_categorical[(cirrus == 1) & (classi_categorical == 0)] = 2
-    classi_categorical[(snow == 1) & (classi_categorical == 0)] = 3
-
-    return {"cldprb": cldprb, "classi": classi_categorical}
-
-
-def find_valid_data_mask(reference_date: str) -> np.ndarray | None:
-    matches = glob.glob(f"{PACKAGES_DIR}/{reference_date}/*/*_stack.tif")
-    if not matches:
-        return None
-
-    with rasterio.open(matches[0]) as src:
-        tag = src.tags().get("band_names", "")
-        band_names = tag.split(",") if tag else []
-        if "VALID_DATA_MASK" not in band_names:
-            return None
-        return src.read(band_names.index("VALID_DATA_MASK") + 1)
-
-
-CLASSI_LABELS = {0: "clear", 1: "opaque cloud", 2: "cirrus", 3: "snow/ice"}
-CLASSI_CMAP = plt.get_cmap("tab10")
 
 # Official ESA Sentinel-2 L2A Scene Classification Layer classes.
 SCL_LABELS = {
@@ -284,6 +256,9 @@ SCL_LABELS = {
     8: "cloud (medium prob.)", 9: "cloud (high prob.)", 10: "thin cirrus", 11: "snow/ice",
 }
 SCL_CMAP = plt.get_cmap("tab20")
+
+CLEAR_LABELS = {0: "not usable (cloud/shadow/defect/nodata)", 1: "usable clear observation"}
+CLEAR_CMAP = plt.get_cmap("RdYlGn")
 
 VALID_LABELS = {0: "no data at all", 1: "at least one band has data"}
 VALID_CMAP = plt.get_cmap("gray")
@@ -309,17 +284,16 @@ def main() -> None:
             f"gap_days={r.get('gap_days')}"
         )
 
-    row_labels = ["RGB", "MSK_CLDPRB", "MSK_CLASSI", "SCL", "VALID_DATA_MASK", "AGE_DAYS", "GAP_DAYS"]
+    row_labels = ["RGB", "SCL (ref date)", "CLEAR_MASK (ref date)", "VALID_DATA_MASK (ref date)", "AGE_DAYS", "GAP_DAYS"]
     n_cols = len(results)
     fig, axes = plt.subplots(len(row_labels), n_cols, figsize=(5.6 * n_cols, 3.0 * len(row_labels)))
 
-    cldprb_im = age_im = gap_im = None
+    age_im = gap_im = None
 
     for col, result in enumerate(results):
         ref_date = result["reference_date"]
         composite_bands = load_composite_bands(result["output_tif"])
-        ref_masks = load_reference_date_masks(ref_date, grid)
-        valid_mask = find_valid_data_mask(ref_date)
+        ref_signal = load_reference_date_signal(ref_date, grid)
 
         rgb = percentile_stretch_rgb([composite_bands["B04"], composite_bands["B03"], composite_bands["B02"]])
         axes[0, col].imshow(rgb)
@@ -327,43 +301,43 @@ def main() -> None:
             f"{ref_date} -> {result['last_date_used']}\ncoverage={result['coverage_achieved']:.0%}"
         )
 
-        if ref_masks is not None:
-            cldprb_im = axes[1, col].imshow(ref_masks["cldprb"], cmap="viridis", vmin=0, vmax=100)
-            if ref_masks["classi"] is not None:
-                axes[2, col].imshow(ref_masks["classi"], cmap=CLASSI_CMAP, vmin=0, vmax=9)
-        axes[1, col].set_title(f"MSK_CLDPRB ({ref_date})")
-        axes[2, col].set_title(f"MSK_CLASSI ({ref_date})")
+        if ref_signal is not None:
+            axes[1, col].imshow(ref_signal["scl"], cmap=SCL_CMAP, vmin=0, vmax=19)
+            clear_frac = float(ref_signal["clear_mask"].mean())
+            axes[2, col].imshow(ref_signal["clear_mask"].astype(np.float32), cmap=CLEAR_CMAP, vmin=0, vmax=1)
+            axes[2, col].set_title(f"CLEAR_MASK ({ref_date})\n{clear_frac:.2%} usable")
 
-        axes[3, col].imshow(composite_bands["SCL"], cmap=SCL_CMAP, vmin=0, vmax=19)
-        axes[3, col].set_title("SCL (composite output)")
-
-        if valid_mask is not None:
-            axes[4, col].imshow(valid_mask, cmap=VALID_CMAP, vmin=0, vmax=1)
-            valid_frac = float(valid_mask.mean())
-            axes[4, col].set_title(f"VALID_DATA_MASK ({ref_date})\n{valid_frac:.3%} flagged valid")
+            if ref_signal["valid_data_mask"] is not None:
+                vdm = ref_signal["valid_data_mask"]
+                axes[3, col].imshow(vdm, cmap=VALID_CMAP, vmin=0, vmax=1)
+                axes[3, col].set_title(f"VALID_DATA_MASK ({ref_date})\n{vdm.mean():.3%} flagged valid")
+            else:
+                axes[3, col].set_title(f"VALID_DATA_MASK ({ref_date})\nnot in package")
         else:
-            axes[4, col].set_title(f"VALID_DATA_MASK ({ref_date})\nno package found")
+            axes[1, col].set_title(f"SCL ({ref_date})\nno package found")
+            axes[2, col].set_title(f"CLEAR_MASK ({ref_date})\nno package found")
+            axes[3, col].set_title(f"VALID_DATA_MASK ({ref_date})\nno package found")
+
+        axes[1, col].set_title(f"SCL ({ref_date})")
 
         age = composite_bands["AGE_DAYS"]
-        age_im = axes[5, col].imshow(np.where(age == NODATA, np.nan, age), cmap="magma", vmin=0, vmax=MAX_SEARCH_DAYS)
-        axes[5, col].set_title("AGE_DAYS")
+        age_im = axes[4, col].imshow(np.where(age == NODATA, np.nan, age), cmap="magma", vmin=0, vmax=MAX_SEARCH_DAYS)
+        axes[4, col].set_title("AGE_DAYS")
 
         gap = composite_bands["GAP_DAYS"]
         gap_valid = gap[gap != NODATA]
         mean_gap = float(gap_valid.mean()) if gap_valid.size else float("nan")
-        gap_im = axes[6, col].imshow(np.where(gap == NODATA, np.nan, gap), cmap="cool", vmin=0, vmax=MAX_SEARCH_DAYS)
-        axes[6, col].set_title(f"GAP_DAYS (constant = {mean_gap:.0f})")
+        gap_im = axes[5, col].imshow(np.where(gap == NODATA, np.nan, gap), cmap="cool", vmin=0, vmax=MAX_SEARCH_DAYS)
+        axes[5, col].set_title(f"GAP_DAYS (constant = {mean_gap:.0f})")
 
     # Legends/colorbars once per row, to the right of the last column.
-    if cldprb_im is not None:
-        fig.colorbar(cldprb_im, ax=axes[1, :].tolist(), fraction=0.025, pad=0.02, label="cloud probability (%)")
-    add_categorical_legend(axes[2, -1], CLASSI_LABELS, CLASSI_CMAP, vmax=9)
-    add_categorical_legend(axes[3, -1], SCL_LABELS, SCL_CMAP, vmax=19)
-    add_categorical_legend(axes[4, -1], VALID_LABELS, VALID_CMAP, vmax=1)
+    add_categorical_legend(axes[1, -1], SCL_LABELS, SCL_CMAP, vmax=19)
+    add_categorical_legend(axes[2, -1], CLEAR_LABELS, CLEAR_CMAP, vmax=1)
+    add_categorical_legend(axes[3, -1], VALID_LABELS, VALID_CMAP, vmax=1)
     if age_im is not None:
-        fig.colorbar(age_im, ax=axes[5, :].tolist(), fraction=0.025, pad=0.02, label="days after reference date")
+        fig.colorbar(age_im, ax=axes[4, :].tolist(), fraction=0.025, pad=0.02, label="days after reference date")
     if gap_im is not None:
-        fig.colorbar(gap_im, ax=axes[6, :].tolist(), fraction=0.025, pad=0.02, label="days since previous composite")
+        fig.colorbar(gap_im, ax=axes[5, :].tolist(), fraction=0.025, pad=0.02, label="days since previous composite")
 
     for row in range(len(row_labels)):
         for col in range(n_cols):
@@ -372,8 +346,8 @@ def main() -> None:
         axes[row, 0].set_ylabel(row_labels[row], fontsize=11)
 
     fig.suptitle(
-        f"Compositor internals, starting {START_DATE} (max_search_days={MAX_SEARCH_DAYS}, "
-        f"coverage_threshold={COVERAGE_THRESHOLD:.0%})",
+        f"Compositor internals (SCL-based, packages-only), starting {START_DATE} "
+        f"(max_search_days={MAX_SEARCH_DAYS}, coverage_threshold={COVERAGE_THRESHOLD:.0%})",
         fontsize=13,
     )
     fig.tight_layout(rect=(0, 0, 0.88, 0.97))

@@ -9,40 +9,64 @@ from typing import Any
 
 import numpy as np
 import rasterio
-from rasterio.warp import Resampling, reproject, transform_bounds
-from rasterio.windows import Window, bounds as window_bounds_of, transform as window_transform_of
+from rasterio.warp import transform_bounds
+from rasterio.windows import Window, bounds as window_bounds_of
 from tqdm import tqdm
 
 from stac.sentinel2_packager import (
     NODATA_FLOAT32,
     SENTINEL2_COMBINED_BAND_SOURCES,
-    Sentinel2PackagingError,
     bbox_hash,
     build_target_grid,
     extract_sentinel2_tile_from_name,
-    find_matching_product_dir_by_tile,
-    first_band_file,
-    reproject_one_source_to_target,
-    resolve_date_dir,
-    sentinel2_product_dirs,
     valid_pixels,
     write_metadata_json,
 )
 
 
-# MSK_CLASSI band order per the Sentinel-2 Product Specification Document:
-# band 1 = opaque clouds, band 2 = cirrus clouds, band 3 = snow/ice.
-# Not present in our current (all-clear) sample data -- if a cloudy/snowy
-# scene ever produces unexpected results, verify this ordering empirically
-# against a known reference scene before trusting it further.
-CLASSI_OPAQUE_CLOUDS_BAND = 1
-CLASSI_CIRRUS_BAND = 2
-CLASSI_SNOW_ICE_BAND = 3
+# SCL (Scene Classification Layer) class codes, per the Sentinel-2 L2A
+# Product Specification. Used as the compositor's cloud-validity signal --
+# see the module docstring below and PROJECT_LOG 2026-07-29 for why this
+# replaced MSK_CLDPRB + MSK_CLASSI (packages/sentinel-2/**/*_stack.tif does
+# not carry those two bands; only SCL and the derived VALID_DATA_MASK are
+# available for validity purposes).
+SCL_NO_DATA = 0
+SCL_SATURATED_DEFECTIVE = 1
+SCL_DARK_AREA = 2
+SCL_CLOUD_SHADOW = 3
+SCL_VEGETATION = 4
+SCL_NOT_VEGETATED = 5
+SCL_WATER = 6
+SCL_UNCLASSIFIED = 7
+SCL_CLOUD_MEDIUM_PROBABILITY = 8
+SCL_CLOUD_HIGH_PROBABILITY = 9
+SCL_THIN_CIRRUS = 10
+SCL_SNOW_ICE = 11
+
+# Classes excluded from "clear" by default: true nodata/sensor-defect
+# pixels, plus everything cloud- or cloud-shadow-related. Dark-area (2),
+# vegetation/bare-soil/water/unclassified (4-7), and snow/ice (11) are all
+# real ground observations and stay valid. See PROJECT_LOG 2026-07-29 for
+# the real per-date SCL class distributions this was checked against
+# (including a December 2025 date that was ~95% cloud-classed) and for an
+# explicit note that this newly excludes cloud shadow (3) and saturated/
+# defective (1) pixels -- neither MSK_CLDPRB nor MSK_CLASSI carried a
+# shadow or defect signal, so this is a real (believed-to-be-improving,
+# not silently-regressing) behavior change worth a second pair of eyes.
+DEFAULT_SCL_INVALID_CLASSES: frozenset[int] = frozenset(
+    {
+        SCL_NO_DATA,
+        SCL_SATURATED_DEFECTIVE,
+        SCL_CLOUD_SHADOW,
+        SCL_CLOUD_MEDIUM_PROBABILITY,
+        SCL_CLOUD_HIGH_PROBABILITY,
+        SCL_THIN_CIRRUS,
+    }
+)
 
 DEFAULT_COVERAGE_THRESHOLD = 0.90
 DEFAULT_MAX_SEARCH_DAYS = 30
 DEFAULT_WINDOW_SIZE = 2048
-DEFAULT_CLOUD_PROB_THRESHOLD = 20.0
 
 
 class Sentinel2CompositorError(RuntimeError):
@@ -60,21 +84,20 @@ def parse_date(value: str) -> date_cls:
     return date_cls.fromisoformat(value)
 
 
-def available_l2a_dates(input_dir: str | Path, start_date: str) -> list[str]:
+def available_l2a_dates(packages_dir: str | Path, start_date: str) -> list[str]:
     """
-    Return locally-available Sentinel-2 L2A date folders, sorted, restricted
-    to dates on/after start_date.
+    Return locally-available Sentinel-2 package date folders under
+    packages/sentinel-2/, sorted, restricted to dates on/after start_date.
     """
-    input_path = Path(input_dir)
-    collection_dir = input_path / "sentinel-2-l2a"
+    packages_path = Path(packages_dir)
 
-    if not collection_dir.exists():
+    if not packages_path.exists():
         return []
 
     start = parse_date(start_date)
     dates: list[str] = []
 
-    for child in collection_dir.iterdir():
+    for child in packages_path.iterdir():
         if not child.is_dir():
             continue
         try:
@@ -87,123 +110,83 @@ def available_l2a_dates(input_dir: str | Path, start_date: str) -> list[str]:
     return sorted(dates)
 
 
-def reproject_mask_band_to_grid(
-    source_path: Path,
-    band_index: int,
-    target_grid: dict[str, Any],
-    resampling: Resampling = Resampling.nearest,
+def scl_clear_mask(
+    scl: np.ndarray,
+    invalid_classes: frozenset[int] = DEFAULT_SCL_INVALID_CLASSES,
 ) -> np.ndarray:
     """
-    Reproject one band of a QI_DATA quality/classification raster (MSK_CLDPRB,
-    MSK_CLASSI) into the target grid.
+    Per-pixel "is this a usable clear observation" mask, derived from a
+    package's own SCL band.
 
-    Unlike spectral bands, 0 is a legitimate data value here (e.g. 0% cloud
-    probability, or "flag not set") -- so no artificial source nodata is
-    assumed. Only pixels genuinely outside the source raster's footprint stay
-    at NODATA_FLOAT32 in the destination (reproject() leaves destination
-    pixels untouched when they have no corresponding source pixel).
+    covered excludes pixels the packager never actually wrote real data
+    to (kept at NODATA_FLOAT32 because no source tile reached that target
+    pixel) -- distinct from, but stacked with, SCL's own "no data" class
+    (0), which flags a pixel the sensor covered but couldn't classify.
     """
-    destination = np.full(
-        (target_grid["height"], target_grid["width"]),
-        NODATA_FLOAT32,
-        dtype=np.float32,
-    )
-
-    with rasterio.open(source_path) as src:
-        if src.crs is None:
-            raise Sentinel2CompositorError(f"Source raster has no CRS: {source_path}")
-
-        reproject(
-            source=rasterio.band(src, band_index),
-            destination=destination,
-            src_transform=src.transform,
-            src_crs=src.crs,
-            src_nodata=src.nodata,
-            dst_transform=target_grid["transform"],
-            dst_crs=target_grid["crs"],
-            dst_nodata=NODATA_FLOAT32,
-            resampling=resampling,
-        )
-
-    return destination
+    covered = scl != NODATA_FLOAT32
+    invalid = np.isin(scl, np.array(sorted(invalid_classes), dtype=np.float32))
+    return covered & ~invalid
 
 
-def atmospheric_clear_mask(
-    cldprb: np.ndarray,
-    classi_opaque: np.ndarray,
-    classi_cirrus: np.ndarray,
-    classi_snow: np.ndarray,
-    cloud_prob_threshold: float = DEFAULT_CLOUD_PROB_THRESHOLD,
-) -> np.ndarray:
-    """
-    Shared, band-independent "is this pixel usable" mask from MSK_CLDPRB +
-    MSK_CLASSI. Deliberately not SCL-based -- MSK_CLDPRB is a real continuous
-    cloud probability and MSK_CLASSI is the authoritative opaque-cloud/
-    cirrus/snow classification, both more precise/direct than SCL's coarse
-    discrete classes.
-    """
-    covered = cldprb != NODATA_FLOAT32
-
-    return (
-        covered
-        & (cldprb < cloud_prob_threshold)
-        & (classi_opaque != 1)
-        & (classi_cirrus != 1)
-        & (classi_snow != 1)
-    )
-
-
-def index_l2a_tiles_for_date(
-    input_dir: str | Path,
+def index_package_stacks_for_date(
+    packages_dir: str | Path,
     date: str,
-    target_crs: Any,
+    target_grid: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """
-    For one date, find every local L2A product folder plus its matching L1C
-    folder (for B10) and geographic bounds in the target CRS.
+    For one date, find every local Sentinel-2 package stack
+    (packages/sentinel-2/<date>/<product>/*_stack.tif). A date can have
+    more than one product/tile -- confirmed in the real archive (e.g.
+    2025-12-02 has both S2_T35SLV_L2A_00 and S2_T35SLV_L2A_01).
 
-    Reading bounds only opens each tile's reference band file for metadata
-    (no pixel data read) -- cheap, done once per date, reused across every
-    window.
+    Packages are already reprojected onto a target grid built by the same
+    build_target_grid() this compositor uses (see sentinel2_packager.py).
+    When a package was built with the same bbox/resolution/target_epsg as
+    this compositor run, its transform/CRS/dimensions are bit-for-bit
+    identical to the compositor's own grid -- verified directly against
+    two real December 2025 packages (2026-07-29): transform, CRS, and
+    width/height all matched build_target_grid()'s output exactly. That
+    means windows can be read straight out of the package array with no
+    reprojection step, unlike the old raw-file code path.
+
+    Each entry's "aligned" flag records whether that held for this
+    specific package. The caller must refuse to read a package flagged
+    aligned=False rather than silently reading pixels at the wrong
+    location -- this compositor no longer has a reprojection fallback.
     """
-    try:
-        l2a_date_dir = resolve_date_dir(input_dir=input_dir, collection="sentinel-2-l2a", date=date)
-    except Sentinel2PackagingError:
+    packages_path = Path(packages_dir) / date
+
+    if not packages_path.exists():
         return []
 
-    try:
-        l1c_date_dir = resolve_date_dir(input_dir=input_dir, collection="sentinel-2-l1c", date=date)
-    except Sentinel2PackagingError:
-        l1c_date_dir = None
-
+    stack_paths = sorted(packages_path.glob("*/*_stack.tif"))
     entries: list[dict[str, Any]] = []
 
-    for l2a_product_dir in sentinel2_product_dirs(l2a_date_dir):
-        reference_file = first_band_file(l2a_product_dir, "MSK_CLDPRB_20M")
-
-        if reference_file is None:
-            continue
-
-        with rasterio.open(reference_file) as src:
+    for stack_path in stack_paths:
+        with rasterio.open(stack_path) as src:
             if src.crs is None:
                 continue
 
-            if src.crs == target_crs:
+            band_names_tag = src.tags().get("band_names", "")
+            band_names = band_names_tag.split(",") if band_names_tag else []
+
+            aligned = src.crs == target_grid["crs"] and src.transform == target_grid["transform"]
+
+            if aligned:
                 bounds = tuple(src.bounds)
             else:
-                bounds = transform_bounds(src.crs, target_crs, *src.bounds, densify_pts=21)
+                bounds = transform_bounds(src.crs, target_grid["crs"], *src.bounds, densify_pts=21)
 
-        tile = extract_sentinel2_tile_from_name(l2a_product_dir.name)
-        l1c_product_dir = find_matching_product_dir_by_tile(date_dir=l1c_date_dir, tile=tile)
+        tile = extract_sentinel2_tile_from_name(stack_path.parent.name)
 
         entries.append(
             {
                 "date": date,
                 "tile": tile,
-                "l2a_product_dir": l2a_product_dir,
-                "l1c_product_dir": l1c_product_dir,
+                "stack_path": stack_path,
                 "bounds": bounds,
-                "cldprb_file": reference_file,
+                "band_names": band_names,
+                "aligned": aligned,
             }
         )
 
@@ -236,7 +219,7 @@ def build_composite_window(
     candidate_dates: list[str],
     reference_date: str,
     coverage_threshold: float,
-    cloud_prob_threshold: float,
+    scl_invalid_classes: frozenset[int],
     band_names: list[str],
 ) -> dict[str, Any]:
     """
@@ -245,13 +228,24 @@ def build_composite_window(
     candidate_dates is exhausted. Independent per window -- different parts
     of a wide bbox may need different numbers of dates, since clouds are
     spatially local.
+
+    Reads spectral band values directly out of each date's package
+    stack(s) for this window (see index_package_stacks_for_date) instead of
+    reprojecting individual raw single-band files -- packages are already
+    on the compositor's own target grid, so a plain windowed rasterio read
+    is all that's needed. Per-pixel clear-sky status comes from each
+    package's own SCL band (scl_clear_mask), ANDed with its VALID_DATA_MASK
+    band as an extra safety net that catches genuinely missing spectral
+    data VALID_DATA_MASK independently.
+
+    Unlike the old code (which filled a pixel from whichever tile in a
+    multi-tile date happened to have non-nodata data there, gated only on
+    the date-level union clear mask), this gates each tile's contribution
+    on that *specific* tile's own clear mask -- a pixel is only filled from
+    a tile that is itself clear there. Deliberate correctness refinement,
+    only observable on genuine multi-product dates (rare; see docstring of
+    index_package_stacks_for_date).
     """
-    mini_grid = {
-        "height": window.height,
-        "width": window.width,
-        "transform": window_transform_of(window, grid["transform"]),
-        "crs": grid["crs"],
-    }
     win_bounds = window_bounds_of(window, grid["transform"])
 
     arrays = {
@@ -278,58 +272,63 @@ def build_composite_window(
             continue
 
         date_clear = np.zeros((window.height, window.width), dtype=bool)
+        per_tile_clear: list[tuple[np.ndarray, dict[str, np.ndarray]]] = []
 
         for tile in tiles:
-            cldprb = reproject_mask_band_to_grid(tile["cldprb_file"], 1, mini_grid)
+            if not tile["aligned"]:
+                raise Sentinel2CompositorError(
+                    f"Package {tile['stack_path']} is not aligned to this "
+                    "compositor run's target grid (built with a different "
+                    "bbox/resolution/target_epsg than this run uses) -- "
+                    "refusing to read it directly, since packages are read "
+                    "without reprojection. Rebuild the package with matching "
+                    "parameters, or exclude this date."
+                )
 
-            classi_file = first_band_file(tile["l2a_product_dir"], "MSK_CLASSI_B00")
-            if classi_file is None:
+            available = tile["band_names"]
+            wanted = list(dict.fromkeys([*band_names, "SCL", "VALID_DATA_MASK"]))
+            read_names = [name for name in wanted if name in available]
+
+            if "SCL" not in read_names:
+                # Every package in the verified archive carries SCL, but
+                # stay defensive rather than assume: skip a tile that
+                # doesn't, instead of crashing the whole run on it.
                 continue
 
-            classi_opaque = reproject_mask_band_to_grid(classi_file, CLASSI_OPAQUE_CLOUDS_BAND, mini_grid)
-            classi_cirrus = reproject_mask_band_to_grid(classi_file, CLASSI_CIRRUS_BAND, mini_grid)
-            classi_snow = reproject_mask_band_to_grid(classi_file, CLASSI_SNOW_ICE_BAND, mini_grid)
+            indexes = [available.index(name) + 1 for name in read_names]
 
-            tile_clear = atmospheric_clear_mask(
-                cldprb=cldprb,
-                classi_opaque=classi_opaque,
-                classi_cirrus=classi_cirrus,
-                classi_snow=classi_snow,
-                cloud_prob_threshold=cloud_prob_threshold,
-            )
+            with rasterio.open(tile["stack_path"]) as src:
+                data = src.read(indexes=indexes, window=window)
+
+            band_arrays = {name: data[i] for i, name in enumerate(read_names)}
+
+            tile_clear = scl_clear_mask(band_arrays["SCL"], invalid_classes=scl_invalid_classes)
+
+            valid_data_mask = band_arrays.get("VALID_DATA_MASK")
+            if valid_data_mask is not None:
+                tile_clear = tile_clear & (valid_data_mask == 1.0)
 
             date_clear |= tile_clear
+            per_tile_clear.append((tile_clear, band_arrays))
 
         fill_mask = date_clear & ~composite_valid
 
         if not fill_mask.any():
             continue
 
-        for spec in SENTINEL2_COMBINED_BAND_SOURCES:
-            output_name = spec["output_name"]
-            source_band = spec["source_band"]
+        for output_name in band_names:
+            for tile_clear, band_arrays in per_tile_clear:
+                band_values = band_arrays.get(output_name)
 
-            for tile in tiles:
-                source_product_dir = (
-                    tile["l2a_product_dir"]
-                    if spec["source_collection"] == "sentinel-2-l2a"
-                    else tile["l1c_product_dir"]
-                )
-
-                if source_product_dir is None:
+                if band_values is None:
                     continue
 
-                source_file = first_band_file(source_product_dir, source_band)
-                if source_file is None:
-                    continue
-
-                band_values = reproject_one_source_to_target(
-                    source_path=source_file,
-                    band=source_band,
-                    target_grid=mini_grid,
+                band_fill_mask = (
+                    fill_mask
+                    & tile_clear
+                    & valid_pixels(band_values)
+                    & (arrays[output_name] == NODATA_FLOAT32)
                 )
-
-                band_fill_mask = fill_mask & valid_pixels(band_values) & (arrays[output_name] == NODATA_FLOAT32)
                 arrays[output_name][band_fill_mask] = band_values[band_fill_mask]
 
         age_days[fill_mask] = float((parse_date(date) - parse_date(reference_date)).days)
@@ -363,7 +362,7 @@ def composite_output_paths(
 
 
 def build_one_composite(
-    input_dir: str | Path,
+    packages_dir: str | Path,
     bbox: list[float],
     grid: dict[str, Any],
     reference_date: str,
@@ -372,7 +371,7 @@ def build_one_composite(
     coverage_threshold: float = DEFAULT_COVERAGE_THRESHOLD,
     max_search_days: int = DEFAULT_MAX_SEARCH_DAYS,
     window_size: int = DEFAULT_WINDOW_SIZE,
-    cloud_prob_threshold: float = DEFAULT_CLOUD_PROB_THRESHOLD,
+    scl_invalid_classes: frozenset[int] = DEFAULT_SCL_INVALID_CLASSES,
     overwrite: bool = False,
     verbose: bool = False,
     gap_days: int = 0,
@@ -382,6 +381,10 @@ def build_one_composite(
     as needed) by processing the target grid window-by-window, so peak
     memory stays bounded regardless of bbox size. Each window independently
     decides how many dates it needs to reach coverage_threshold.
+
+    Reads exclusively from packages/sentinel-2/**/*_stack.tif (see
+    index_package_stacks_for_date) -- does not touch raw single-band
+    sentinel2_data/ at all.
 
     gap_days: real elapsed days since the *previous* composite's
     reference_date (0 for the first composite in a sequence). Written as a
@@ -411,13 +414,13 @@ def build_one_composite(
         print(f"\n  Composite reference_date={reference_date}, candidate_dates={candidate_dates}", flush=True)
 
     date_tile_index = {
-        date: index_l2a_tiles_for_date(input_dir=input_dir, date=date, target_crs=grid["crs"])
+        date: index_package_stacks_for_date(packages_dir=packages_dir, date=date, target_grid=grid)
         for date in candidate_dates
     }
 
     if verbose:
         for date, entries in date_tile_index.items():
-            print(f"    {date}: {len(entries)} local tile(s) found", flush=True)
+            print(f"    {date}: {len(entries)} local package(s) found", flush=True)
 
     output_tif_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -461,7 +464,7 @@ def build_one_composite(
                 candidate_dates=candidate_dates,
                 reference_date=reference_date,
                 coverage_threshold=coverage_threshold,
-                cloud_prob_threshold=cloud_prob_threshold,
+                scl_invalid_classes=scl_invalid_classes,
                 band_names=[spec["output_name"] for spec in SENTINEL2_COMBINED_BAND_SOURCES],
             )
 
@@ -504,6 +507,7 @@ def build_one_composite(
             gap_days=str(gap_days),
             band_names=",".join(band_names),
             bbox_epsg4326=json.dumps(bbox),
+            scl_invalid_classes=",".join(str(c) for c in sorted(scl_invalid_classes)),
         )
 
     overall_coverage = (overall_valid / overall_total) if overall_total else 0.0
@@ -523,16 +527,27 @@ def build_one_composite(
         "coverage_threshold_met": overall_coverage >= coverage_threshold,
         "max_search_days": max_search_days,
         "window_size": window_size,
-        "cloud_prob_threshold": cloud_prob_threshold,
+        "scl_invalid_classes": sorted(scl_invalid_classes),
         "gap_days": gap_days,
         "band_names": band_names,
         "notes": [
-            "Validity signal: MSK_CLDPRB (continuous cloud probability) + "
-            "MSK_CLASSI (opaque cloud/cirrus/snow classification), both "
-            "from the L2A product -- not SCL.",
-            "MSK_QUALIT (per-band technical/sensor defect flags) is not yet "
-            "wired into validity here -- deferred, since every scene "
-            "checked so far reports zero defects; revisit if that changes.",
+            "Reads exclusively from packages/sentinel-2/**/*_stack.tif "
+            "(packaged, pre-aligned 16-band + VALID_DATA_MASK stacks) -- "
+            "no raw single-band sentinel2_data/ files are read.",
+            "Validity signal: SCL (Scene Classification Layer), the "
+            "package's own per-pixel classification, ANDed with the "
+            "package's VALID_DATA_MASK as an extra safety net. This "
+            "replaced MSK_CLDPRB + MSK_CLASSI (2026-07-29) because "
+            "packages don't carry those two bands, and VALID_DATA_MASK "
+            "alone was verified to stay ~100% even under near-total cloud "
+            "cover (it only flags true nodata gaps, not cloud "
+            "contamination) -- see PROJECT_LOG for the real per-date SCL "
+            "distributions and coverage-achieved numbers this was checked "
+            "against, including a December 2025 date at ~95% cloud cover.",
+            f"scl_invalid_classes (excluded from 'clear'): {sorted(scl_invalid_classes)}.",
+            "MSK_QUALIT (per-band technical/sensor defect flags) is not "
+            "available in packages at all and cannot be wired in without "
+            "re-packaging from the raw archive.",
             "AGE_DAYS = days after reference_date that a pixel's data "
             "actually came from (0 = reference date itself).",
             "GAP_DAYS = real elapsed days since the PREVIOUS composite's "
@@ -565,7 +580,7 @@ def build_one_composite(
 
 
 def build_all_sentinel2_composites(
-    input_dir: str | Path,
+    packages_dir: str | Path,
     bbox: list[float],
     output_dir: str | Path,
     coverage_threshold: float = DEFAULT_COVERAGE_THRESHOLD,
@@ -573,18 +588,19 @@ def build_all_sentinel2_composites(
     target_resolution_m: float = 10.0,
     target_epsg: int | None = None,
     window_size: int = DEFAULT_WINDOW_SIZE,
-    cloud_prob_threshold: float = DEFAULT_CLOUD_PROB_THRESHOLD,
+    scl_invalid_classes: frozenset[int] = DEFAULT_SCL_INVALID_CLASSES,
     overwrite: bool = False,
     verbose: bool = False,
 ) -> list[dict[str, Any]]:
     """
-    March through every locally-available L2A date, building back-to-back,
-    non-overlapping composites until the date range is exhausted.
+    March through every locally-available Sentinel-2 package date, building
+    back-to-back, non-overlapping composites until the date range is
+    exhausted.
     """
     grid = build_target_grid(bbox=bbox, resolution_m=target_resolution_m, target_epsg=target_epsg)
 
     results: list[dict[str, Any]] = []
-    remaining_dates = available_l2a_dates(input_dir=input_dir, start_date="1900-01-01")
+    remaining_dates = available_l2a_dates(packages_dir=packages_dir, start_date="1900-01-01")
     previous_reference_date: str | None = None
 
     while remaining_dates:
@@ -599,7 +615,7 @@ def build_all_sentinel2_composites(
         )
 
         result = build_one_composite(
-            input_dir=input_dir,
+            packages_dir=packages_dir,
             bbox=bbox,
             grid=grid,
             reference_date=reference_date,
@@ -608,7 +624,7 @@ def build_all_sentinel2_composites(
             coverage_threshold=coverage_threshold,
             max_search_days=max_search_days,
             window_size=window_size,
-            cloud_prob_threshold=cloud_prob_threshold,
+            scl_invalid_classes=scl_invalid_classes,
             overwrite=overwrite,
             verbose=verbose,
             gap_days=gap_days,
@@ -624,10 +640,14 @@ def build_all_sentinel2_composites(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build cloud-aware, memory-bounded multi-date Sentinel-2 composites."
+        description="Build cloud-aware, memory-bounded multi-date Sentinel-2 composites from packages/sentinel-2/."
     )
 
-    parser.add_argument("--input-dir", default="output/downloads")
+    parser.add_argument(
+        "--packages-dir",
+        default="output/packages/sentinel-2",
+        help="Root folder holding <date>/<product>/*_stack.tif packages (sentinel2_packager.py output).",
+    )
     parser.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("MIN_LON", "MIN_LAT", "MAX_LON", "MAX_LAT"))
     parser.add_argument("--output-dir", default="output/packages")
     parser.add_argument("--coverage-threshold", type=float, default=DEFAULT_COVERAGE_THRESHOLD)
@@ -635,7 +655,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-resolution", type=float, default=10.0)
     parser.add_argument("--target-epsg", type=int, default=None)
     parser.add_argument("--window-size", type=int, default=DEFAULT_WINDOW_SIZE)
-    parser.add_argument("--cloud-prob-threshold", type=float, default=DEFAULT_CLOUD_PROB_THRESHOLD)
+    parser.add_argument(
+        "--scl-invalid-classes",
+        nargs="*",
+        type=int,
+        default=None,
+        help=(
+            "SCL class values excluded from 'clear' (see module docstring). "
+            f"Default: {sorted(DEFAULT_SCL_INVALID_CLASSES)} (no data, "
+            "saturated/defective, cloud shadow, cloud medium/high "
+            "probability, thin cirrus)."
+        ),
+    )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--verbose", action="store_true", help="Show per-window progress bars.")
 
@@ -645,8 +676,12 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
+    scl_invalid_classes = (
+        frozenset(args.scl_invalid_classes) if args.scl_invalid_classes is not None else DEFAULT_SCL_INVALID_CLASSES
+    )
+
     results = build_all_sentinel2_composites(
-        input_dir=args.input_dir,
+        packages_dir=args.packages_dir,
         bbox=args.bbox,
         output_dir=args.output_dir,
         coverage_threshold=args.coverage_threshold,
@@ -654,7 +689,7 @@ def main() -> None:
         target_resolution_m=args.target_resolution,
         target_epsg=args.target_epsg,
         window_size=args.window_size,
-        cloud_prob_threshold=args.cloud_prob_threshold,
+        scl_invalid_classes=scl_invalid_classes,
         overwrite=args.overwrite,
         verbose=args.verbose,
     )
