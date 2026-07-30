@@ -51,10 +51,20 @@ notebook). Keep new scripts in this style.
   download→JP2-convert→clip into one per-file pipeline (bounded disk usage,
   not three full batch passes).
 - `stac/sentinel2_compositor.py` — windowed (2048×2048px chunks), adaptive,
-  cloud-aware multi-date compositor. Validity signal is `MSK_CLDPRB` +
-  `MSK_CLASSI`, deliberately not SCL (see PROJECT_LOG for why). Writes
-  `AGE_DAYS` (per-pixel) and `GAP_DAYS` (per-composite) bands to make
-  irregular composite spacing explicit to any downstream model.
+  cloud-aware multi-date compositor. Reads exclusively from
+  `packages/sentinel-2/**/*_stack.tif` (as of 2026-07-29, see PROJECT_LOG
+  "Compositor refactored to read packages" — no raw `sentinel2_data/`
+  access anymore). Packages are already reprojected onto the compositor's
+  own target grid (verified bit-for-bit identical transform/CRS/dims
+  against real data), so band reads are plain windowed `rasterio` reads,
+  no reprojection. Validity signal is **SCL** (`scl_clear_mask()`, ANDed
+  with `VALID_DATA_MASK`) — was `MSK_CLDPRB` + `MSK_CLASSI` until
+  2026-07-29, switched because packages don't carry those two bands at
+  all; `VALID_DATA_MASK` alone was verified useless for this (stays ~100%
+  even under near-total real cloud cover — see PROJECT_LOG for the actual
+  numbers). Writes `AGE_DAYS` (per-pixel) and `GAP_DAYS` (per-composite)
+  bands to make irregular composite spacing explicit to any downstream
+  model.
 - Composites are **adaptive, not fixed-cadence** — real gaps between
   consecutive composites vary (checked: repeats roughly a `1,2,3,2,2`-day
   pattern, the two-satellite Sentinel-2 revisit rhythm). Don't assume daily
@@ -65,9 +75,11 @@ notebook). Keep new scripts in this style.
   Pure local file I/O, no network calls — safe to re-run against existing
   downloads. Does **not** mosaic across tiles/granules (a date can produce
   more than one stack if the bbox spans multiple products). The compositor
-  reuses this module's low-level reprojection functions internally but
-  never persists a per-date packaged stack itself — packaging is the only
-  path that leaves one on disk.
+  (as of 2026-07-29) reads this module's packaged output directly —
+  `build_target_grid`, `SENTINEL2_COMBINED_BAND_SOURCES`, and a few small
+  helpers — rather than reusing its raw-file reprojection functions;
+  packaging is still the only path that leaves a per-date stack on disk,
+  the compositor never persists one itself.
 - **`--package` requires `--collections sentinel-2` (the literal virtual
   collection keyword), not `sentinel-2-l2a sentinel-2-l1c` listed
   separately** — a dedicated code path (`_is_virtual_sentinel2_request` in

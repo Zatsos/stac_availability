@@ -83,9 +83,23 @@ get made, not just backfilling once.
   raw manifest on disk at once.
 - **Cloud validity signal: `MSK_CLDPRB` + `MSK_CLASSI`, not SCL** — real
   continuous cloud probability + authoritative classification, more precise
-  than SCL's coarse discrete classes.
+  than SCL's coarse discrete classes. **Superseded 2026-07-29**: the
+  compositor now reads exclusively from `packages/sentinel-2/`, which
+  doesn't carry `MSK_CLDPRB`/`MSK_CLASSI` at all — validity signal is now
+  **SCL**, the only per-pixel classification packages actually contain.
+  See the dated section below for why, and the real-data verification
+  behind it.
 - **`MSK_QUALIT` (sensor defect flags): understood, not wired in** — every
   scene checked so far shows zero defects, so no evidence it's needed yet.
+  As of 2026-07-29 this is moot for the compositor specifically: packages
+  don't carry `MSK_QUALIT` either, and once `sentinel2_data/` is deleted
+  there's no way to add it without re-downloading.
+- **Compositor reads packages, not raw `sentinel2_data/` (2026-07-29)** —
+  raw archive is about to be deleted to save disk; packages
+  (`packages/sentinel-2/**/*_stack.tif`) are already reprojected onto the
+  same target grid the compositor builds, so band reads became plain
+  windowed `rasterio` reads with no reprojection step, replacing the old
+  per-band `reproject_one_source_to_target` loop.
 - **Composites are adaptive, non-overlapping**: accumulate dates
   (earliest-first) until 90% coverage or a day-cap, next composite starts
   strictly after the last date used — no date reused across composites.
@@ -426,3 +440,235 @@ Compositor run over Jun-Sep 2025 verified (57 composites, coverage
 92.6-100%, gap_days 0-4). `scripts/` extraction done and verified against
 real data. Everything committed and pushed except this log itself, which is
 intentionally held to fold into the next commit rather than committed alone.
+
+## Compositor refactored to read packages, not raw sentinel2_data/ (2026-07-29)
+
+**Trigger**: the raw single-band archive (`sentinel2_data/`) is about to be
+deleted to reclaim disk space, now that `package_verifier.py` confirmed the
+packaged archive (`packages/sentinel-2/**/*_stack.tif`) is complete: 207/207
+L2A products have exactly one matching package, all pass metadata + raster
+integrity checks. `sentinel2_compositor.py` was the only remaining thing
+that read raw files directly (`index_l2a_tiles_for_date`,
+`reproject_mask_band_to_grid`, and reuse of `sentinel2_packager.py`'s raw
+single-band reprojection helpers) — once the raw archive is gone it would
+have been unable to build any new composite. Refactored it to read
+exclusively from `packages/sentinel-2/`.
+
+**Grid alignment check (done before writing any code, not assumed)**:
+opened a real December 2025 package
+(`packages/sentinel-2/2025-12-02/S2_T35SLV_L2A_00/..._stack.tif`) and
+compared its `transform`/`crs`/`(width, height)` directly against
+`build_target_grid()`'s output for the same bbox
+(`[25.029173, 35.320763, 25.086894, 35.34632]`, 10 m). Identical in every
+field (`| 10.00, 0.00, 320851.59| | 0.00,-10.00, 3913232.07|`, EPSG:32635,
+531x294) — expected, since `sentinel2_packager.py`'s
+`package_sentinel2_combined_product` calls the exact same `build_target_grid()`
+function at packaging time, but confirmed against real data rather than
+assumed. This means package pixels can be read directly with a plain
+windowed `rasterio.read(indexes=..., window=...)` — no reprojection left to
+do. `index_package_stacks_for_date` (renamed from `index_l2a_tiles_for_date`)
+records an `aligned` flag per package and `build_composite_window` now
+**refuses to read** (raises `Sentinel2CompositorError`) any package where it
+doesn't hold, rather than silently reprojecting or misaligning — there is no
+reprojection fallback path anymore by design.
+
+**The real design decision: what replaces `MSK_CLDPRB` + `MSK_CLASSI`.**
+Packages carry 16 real bands + `VALID_DATA_MASK`
+(`SENTINEL2_COMBINED_BAND_SOURCES` in `sentinel2_packager.py`) — no
+`MSK_CLDPRB`, no `MSK_CLASSI`. Two candidates existed in what packages
+actually contain:
+
+- `VALID_DATA_MASK` — already known from the "OpenSTL smoke test" /
+  `visualize_compositor_internals.py` work to be nearly-always-1 (it only
+  flags true nodata gaps, not cloud contamination). Re-confirmed directly
+  against real December 2025 packages before ruling it out: read
+  `VALID_DATA_MASK` for five real dates (2025-12-02, 05, 07, 09, 10) —
+  **every single one reported `mean() == 1.0000`**, including 2025-12-05,
+  whose own `SCL` band shows 95.3% of pixels in cloud classes 8/9/10.
+  Confirms it cannot distinguish cloud from clear at all. Ruled out.
+- `SCL` (Scene Classification Layer) — present in every package as one of
+  the 16 real output bands. This is exactly the signal the original
+  `MSK_CLDPRB`/`MSK_CLASSI` decision (see "Compositor design decisions"
+  above) rejected in favor of continuous probability + authoritative
+  classification — but that tradeoff no longer applies: `MSK_CLDPRB`/
+  `MSK_CLASSI` simply aren't obtainable once packages are the only thing
+  read, so the choice isn't "SCL vs. something more precise," it's "SCL vs.
+  nothing." Checked real per-date SCL class distributions across the same
+  five December dates before committing to this: 2025-12-02 was
+  effectively cloud-free (0% in classes 8/9/10), 2025-12-05 was 95.3%
+  cloud-classed (30.4% medium + 64.4% high + 4.7% thin cirrus), 2025-12-07/
+  09/10 were mixed (25-68% cloud-classed) — real, meaningful day-to-day
+  variation, i.e. a genuinely usable signal, not noise.
+
+**Decision: SCL, via a new `scl_clear_mask()` function**, ANDed with
+`VALID_DATA_MASK` as an extra safety net (catches genuinely missing
+spectral data VALID_DATA_MASK would still correctly flag, independent of
+cloud status). Default excluded classes
+(`DEFAULT_SCL_INVALID_CLASSES = {0, 1, 3, 8, 9, 10}`: no data,
+saturated/defective, cloud shadow, cloud medium/high probability, thin
+cirrus). Two of these (cloud shadow class 3, saturated/defective class 1)
+are exclusions the old `MSK_CLDPRB`/`MSK_CLASSI` signal never had — neither
+band carried a shadow or defect flag. This is a real behavior change, not
+just a substitution, flagged here explicitly for a second pair of eyes:
+it's believed to be an improvement (both are genuinely low-confidence
+pixel classes), but it hasn't been independently scrutinized the way the
+original CLDPRB/CLASSI-vs-SCL comparison was.
+
+**Verification against real data (not "should work"):**
+- `scl_clear_mask()` against the real 2025-12-05 package SCL band:
+  **0.00% clear** — correctly refuses the entire heavily-clouded date, the
+  behavior this whole mechanism exists to produce. Against 2025-12-02:
+  **98.62% clear** — correctly accepts the clear date. Direct, unambiguous
+  before/after contrast.
+- Built a real 3-composite run (Dec 2025, `max_search_days=7`,
+  `coverage_threshold=0.90`) with the refactored (package-reading, SCL)
+  code, and — before overwriting the old module — built the same 3
+  composites with the **unmodified old code** (recovered via
+  `git show HEAD:stac/sentinel2_compositor.py` into a throwaway copy) reading
+  raw `sentinel2_data/`, for a real old-vs-new comparison, not just a
+  fresh run checked in isolation. Both picked the **same reference dates**
+  and the **same `last_date_used`** per composite (2025-12-02→2025-12-02,
+  2025-12-05→2025-12-12, 2025-12-15→2025-12-17); coverage was close but
+  new consistently slightly lower (e.g. 2025-12-05: old 96.6% vs. new
+  92.9%) — expected, since SCL's extra shadow/defect exclusions are
+  strictly more conservative.
+- Compared actual pixel values (not just coverage stats) band-by-band. On
+  the composite where every contributing date had exactly one package
+  (2025-12-15, both 12-15 and 12-17 single-product dates): **B04 was
+  byte-identical between old and new for 100% of pixels both flagged
+  valid with the same `AGE_DAYS`** (`max_abs_diff=0.0`) — confirms package
+  values are the literal same source pixels as raw reprojection, just read
+  through a different, cheaper path. On composites touching a
+  multi-product date (2025-12-02 itself has two packages,
+  `S2_T35SLV_L2A_00`/`01`; 2025-12-05's window used 2025-12-12, also
+  two-product), pixel values differed on ~1-5% of "both valid, same
+  `AGE_DAYS`" pixels — traced to a deliberate behavior change (next bullet),
+  not a bug.
+- **Deliberate correctness refinement, found and documented while doing
+  this comparison**: the old code filled a pixel from *whichever* tile in
+  a multi-tile date had non-nodata data there, gated only on the
+  *date-level union* clear mask — not on whether that specific tile was
+  itself clear at that pixel. The refactor gates per-tile: a pixel is only
+  filled from a tile that is *itself* clear there. Only observable on
+  genuine multi-product dates (rare — confirmed via real archive scan:
+  2025-12-02 and 2025-12-12 have 2 products, 2025-12-05/07/09/10/15/17 have
+  1). Believed to be more correct, not a regression, but a real,
+  intentional behavior change worth a second look.
+- Ran `scripts/visualize_compositor_internals.py` (rewritten, see below)
+  end-to-end against the real archive — produced a real image with visibly
+  correct behavior: `CLEAR_MASK` row shows solid green (98.6% usable) for
+  2025-12-02, solid red (0.0% usable) for 2025-12-05, and a real
+  cloud-shaped mix (23.6% usable) for 2025-12-15; `VALID_DATA_MASK` row is
+  visibly blank/white (~100%) across all three, a direct visual of why it
+  was ruled out. RGB rows render as real, recognizable coastline imagery.
+- Ran the composite output through the same non-empty/real-georeferencing
+  checks `spot_check_stacks.py`/`inspect_geotiff_stack.py` use: 18 bands,
+  real (non-identity) transform, EPSG:32635, 91.9-98.4% band-1 valid
+  fraction across the 3 composites — not empty, not corrupt.
+- Performance, as a side effect of no longer reprojecting per-band per-tile:
+  the same 3-composite December run went from ~7-24s/window (old, raw
+  per-band reprojection) to ~0.15-0.4s/window (new, direct windowed reads)
+  for this small test bbox.
+- Confirmed `sentinel2_data/` untouched throughout (read-only access only,
+  directory mtime unchanged from before this session).
+
+**API changes** (only external caller was `scripts/visualize_compositor_internals.py`,
+updated in the same change; no test file imports `sentinel2_compositor.py`,
+confirmed by full-repo search): `input_dir` renamed to `packages_dir`
+everywhere (now expected to point at `packages/sentinel-2`, not
+`sentinel2_data`); `index_l2a_tiles_for_date` renamed
+`index_package_stacks_for_date` (now returns package stack paths, not raw
+product dirs); `cloud_prob_threshold` (float, CLDPRB percentage) replaced by
+`scl_invalid_classes` (a set of SCL class ints) throughout
+`build_composite_window`/`build_one_composite`/`build_all_sentinel2_composites`/
+the CLI (`--cloud-prob-threshold` → `--scl-invalid-classes`);
+`reproject_mask_band_to_grid` and `atmospheric_clear_mask` removed (no raw
+mask files left to reproject); `CLASSI_*` band-index constants removed;
+`AGE_DAYS`/`GAP_DAYS` logic untouched (self-computed, never depended on raw
+files).
+
+**`scripts/visualize_compositor_internals.py`**: its old raw-file rows
+(`MSK_CLDPRB`, `MSK_CLASSI`, read straight from `sentinel2_data/` via
+`reproject_mask_band_to_grid`) would have broken entirely once the raw
+archive is gone, and no longer reflect what the compositor actually does.
+Rewritten rather than removed: now shows `SCL` (reference date, straight
+from the package — this *is* the validity signal now, nothing left to show
+"instead of" it), a new `CLEAR_MASK` row (the real `scl_clear_mask()`
+decision, not just its raw input), `VALID_DATA_MASK`, `AGE_DAYS`,
+`GAP_DAYS`. `--input-dir` flag removed (nothing left in the script reads
+raw files); `--packages-dir` is now the only data-root flag.
+
+**Not done, out of scope for this task**: `sentinel2_data/` was not
+touched or deleted — that's an explicit separate decision left to the user.
+Re-packaging the archive to add `MSK_CLDPRB`/`MSK_CLASSI` (which would have
+preserved the original, more precise signal) was considered and explicitly
+not pursued here — it would mean re-running packaging against all 207
+products before any deletion, a materially bigger undertaking than "make
+the compositor work off what packages already contain," which is what was
+asked for.
+
+## 2026-07-30 — Second training data path: packages mode, on-the-fly windowing
+
+Added a second, parallel dataset source for OpenSTL — `OpenSTL/tools/
+prepare_data/generate_sentinel2.py` now has a `SOURCE_MODE` switch
+(`"composites"` or `"packages"`), not a separate script, so both paths stay
+in one tested place. Packages mode assembles the packager's per-date single
+stacks directly (real coverage gaps, no cross-date blending) — this is
+"candidate A" from the missing-data reframe above: real gaps fed to OpenSTL
+as-is, no compositor smoothing, to see what that costs a model on its own
+before any fix is applied.
+
+**Breaking output-format change (applies to both modes)**: replaced the old
+pre-expanded `X_train`/`Y_train`/`X_test`/`Y_test` arrays (each sliding
+window's frames physically duplicated once per overlapping window) with a
+single shared `data` (T,C,H,W) array plus `dates`/`band_names`/
+`split_index`/`pre_seq_length`/`aft_seq_length`, and moved window
+construction into `openstl/datasets/dataloader_sentinel2.py`'s
+`Sentinel2Dataset.__getitem__` (on-the-fly slicing off `starts` indices).
+Reason: at packages-mode archive sizes (175 usable dates vs. composites'
+57) pre-expansion was estimated at ~11GB in memory for X+Y combined —
+enough to risk OOM in an unattended run under this project's 10GB WSL2 cap
+(see `OpenSTL/CLAUDE.md`'s WSL memory note). Storing each frame once and
+slicing per `__getitem__` call avoids that: real on-disk `dataset.npz` size
+came out to 1.86GB for packages mode, 605MB for composites mode — both
+comfortably under the cap alongside model/batch tensors.
+
+Side effect, kept rather than patched around: switching to a **date-based**
+train/test split (windows straddling the split boundary are dropped
+entirely, on both sides) fixed a mild leakage bug the old **window-based**
+split had. Composites mode's window count dropped from 36/16 (old) to
+34/13 (new) as a direct, expected consequence — verified this is exactly
+the boundary-window exclusion, not a bug, by checking the dropped windows'
+date ranges.
+
+**Packages mode real numbers** (2026-07-30 archive state): 207 packaged
+products → 175 usable dates (32 multi-tile dates deduped to one product
+each, first alphabetically, no cross-tile mosaicking — same limitation as
+the compositor). Split 122 train / 53 test dates → 117 train windows / 48
+test windows (`pre_seq_length=4`, `aft_seq_length=2`). 18 bands: the 16
+packaged reflectance/SCL bands + `VALID_DATA_MASK` + a newly-computed
+`GAP_DAYS` (real calendar days since the previous frame — packages don't
+carry the compositor's own `GAP_DAYS`, and there's no `AGE_DAYS` equivalent
+since single-date frames have no per-pixel blend to date). Both dataset
+sizes verified end-to-end through the real `openstl/datasets/dataloader.py`
+dispatch path (not just the assembly script in isolation): correct batch
+shapes, correct batch counts for both `sentinel2` and newly-registered
+`sentinel2_packages` dataloaders.
+
+**Registration**: `sentinel2_packages` added alongside `sentinel2` across
+all the usual scattered spots (`dataloader.py`, `dataset_constant.py`,
+`utils/parser.py`'s separate `--dataname` choices list — see `OpenSTL/
+CLAUDE.md`'s registration checklist) plus new `configs/sentinel2_packages/
+{SimVP,ConvLSTM}.py`, same model shapes as the composites configs (same
+288x512 crop, same 18 channels — packages mode changes which frames go in,
+not the spatial/channel shape), `batch_size=8` (vs. composites' 4) to make
+better use of the ~3.4x larger window count. Epoch count intentionally left
+to the CLI `--epoch` flag, not hardcoded in either config, matching the
+existing `sentinel2` configs' convention.
+
+**Still open**: whether/how to exclude `VALID_DATA_MASK` from the training
+loss/metric (same treatment as `AGE_DAYS`/`GAP_DAYS` via an
+`evaluate_sentinel2.py`-style rescoring pass) — not yet built, needed
+before packages-mode results are trusted as "real" numbers rather than
+smoke-test ones. Also open: final go/no-go on `VALID_DATA_MASK` itself
+(fix vs. delete), deferred pending a colleague conversation.
