@@ -119,6 +119,38 @@ SENTINEL_2_VALID_ASSETS = (
     + SENTINEL_2_PROCESSING_ASSETS
 )
 
+
+# Minimal source assets required by the virtual/COMBINED Sentinel-2 package.
+#
+# Keep:
+#   - all spectral bands that physically exist in L2A,
+#   - SCL for quality/persistence monitoring,
+#   - B10 separately from L1C (handled in service.py),
+#   - one per-pixel cloud-probability raster from L2A QI_DATA.
+#
+# AOT/WVP are intentionally not part of the minimal COMBINED download because
+# the current packaged/index/persistence workflows do not consume them.
+SENTINEL_2_COMBINED_L2A_ASSETS = [
+    "B01",
+    "B02",
+    "B03",
+    "B04",
+    "B05",
+    "B06",
+    "B07",
+    "B08",
+    "B8A",
+    "B09",
+    "B11",
+    "B12",
+    "SCL",
+]
+
+# Highest-resolution cloud-probability layer retained from L2A QI_DATA.
+# The 60 m copy is intentionally not downloaded.
+SENTINEL_2_CLOUD_PROBABILITY_TOKEN = "MSK_CLDPRB_20M"
+SENTINEL_2_CLOUD_PROBABILITY_OUTPUT_NAME = "CLOUD_PROBABILITY"
+
 # Which bands/assets are native (not upscaled copies) at each S2 resolution folder.
 # Each band appears only once — in its native folder. The other resolution folders
 # contain ESA-resampled duplicates that we skip to avoid downloading 3x the data.

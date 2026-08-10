@@ -303,8 +303,11 @@ def clip_one_conversion_result(
         return {
             "status": "skipped_not_converted",
             "conversion_status": result.get("status"),
-            "input_path": result.get("output_path"),
+            "input_path": result.get("output_path") or result.get("input_path"),
             "asset_name": result.get("asset_name"),
+            "collection": result.get("collection"),
+            "date": result.get("date"),
+            "item_id": result.get("item_id"),
         }
 
     input_path = result.get("output_path")
@@ -314,6 +317,9 @@ def clip_one_conversion_result(
             "status": "skipped_not_geotiff",
             "input_path": input_path,
             "asset_name": result.get("asset_name"),
+            "collection": result.get("collection"),
+            "date": result.get("date"),
+            "item_id": result.get("item_id"),
         }
 
     if is_already_clipped(input_path):
@@ -428,12 +434,15 @@ def clip_conversion_results_to_bbox(
 
 def find_product_root_from_clip_result(row: dict[str, Any]) -> Path | None:
     """
-    Infer product root folder from a clipped raster path.
+    Infer the shortened local product root from a clip/conversion result.
 
-    Expected structure:
-        output/downloads/<collection>/<date>/<item_id>/...
+    Expected Sentinel layout:
+        output/downloads/<collection>/<date>/<short_product_folder>/...
+
+    The local product folder is deliberately shorter than the STAC item ID, so
+    collection/date path components are preferred over an item-id lookup.
     """
-    output_path = row.get("output_path")
+    output_path = row.get("output_path") or row.get("input_path")
 
     if not output_path:
         return None
@@ -441,8 +450,23 @@ def find_product_root_from_clip_result(row: dict[str, Any]) -> Path | None:
     path = Path(output_path)
     parts = path.parts
 
-    item_id = row.get("item_id")
+    collection = str(row.get("collection") or "").strip()
+    date = str(row.get("date") or "").strip()
 
+    if collection and date:
+        for index, part in enumerate(parts):
+            if part.lower() != collection.lower():
+                continue
+
+            if index + 2 >= len(parts):
+                continue
+
+            if parts[index + 1] != date:
+                continue
+
+            return Path(*parts[: index + 3])
+
+    item_id = row.get("item_id")
     if item_id and item_id in parts:
         item_index = parts.index(item_id)
         return Path(*parts[: item_index + 1])

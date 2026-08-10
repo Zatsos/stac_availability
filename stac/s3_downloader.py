@@ -10,6 +10,7 @@ from stac.config import (
     SENTINEL_2_NATIVE_10M_BANDS,
     SENTINEL_2_NATIVE_20M_BANDS,
     SENTINEL_2_NATIVE_60M_BANDS,
+    SENTINEL_2_CLOUD_PROBABILITY_TOKEN,
 )
 from stac.download_journal import DownloadJournal
 from stac.raster_clipper import build_clipped_output_path
@@ -434,12 +435,41 @@ def shorten_sentinel2_granule_folder_name(
 
     return folder_name
 
+
+
+def _is_sentinel2_cloud_probability_object(key: str) -> bool:
+    """
+    Return True only for the retained L2A cloud-probability raster.
+
+    Current retained source:
+        MSK_CLDPRB_20m.(jp2|tif|tiff)
+
+    The 60 m duplicate and all other QI_DATA raster masks are skipped.
+    """
+    lowered = normalize_key_for_filtering(key)
+    filename = Path(lowered).name.upper()
+
+    return (
+        SENTINEL_2_CLOUD_PROBABILITY_TOKEN in filename
+        and lowered.endswith((".jp2", ".tif", ".tiff"))
+    )
+
 def should_keep_sentinel_2_object(
+    collection: str,
     key: str,
     requested_assets: set[str] | None = None,
 ) -> bool:
     """
-    Keep Sentinel-2 L1C/L2A useful raster, mask, and metadata files.
+    Keep only Sentinel-2 files that are useful to the active workflow.
+
+    IMG_DATA:
+        requested/native spectral bands and SCL.
+
+    QI_DATA:
+        - XML metadata/quality reports;
+        - L2A MSK_CLDPRB_20m cloud-probability raster only.
+
+    Other detector/quality/snow/cloud raster masks are intentionally skipped.
 
     requested_assets: normalized uppercase set of band names to include,
                       or None meaning "all native-resolution bands".
@@ -482,9 +512,21 @@ def should_keep_sentinel_2_object(
 
             return True
 
-    # QI_DATA: always keep regardless of asset filter.
+    # QI_DATA is intentionally strict in package/download workflows:
+    # keep useful XML reports plus one L2A per-pixel cloud-probability raster.
+    # Detector-footprint, generic quality, snow-probability and other raster
+    # masks are not used by the current package/index/persistence pipeline.
     if "/granule/" in lowered and "/qi_data/" in lowered:
-        return True
+        if lowered.endswith(".xml"):
+            return True
+
+        if (
+            collection.strip().lower() == "sentinel-2-l2a"
+            and _is_sentinel2_cloud_probability_object(key)
+        ):
+            return True
+
+        return False
 
     # Core metadata: always keep.
     if "/granule/" in lowered and lowered.endswith("mtd_tl.xml"):
@@ -537,7 +579,11 @@ def should_keep_s3_object(
         return should_keep_sentinel_1_object(key)
 
     if collection.startswith("sentinel-2"):
-        return should_keep_sentinel_2_object(key, requested_assets=requested_assets)
+        return should_keep_sentinel_2_object(
+            collection=collection,
+            key=key,
+            requested_assets=requested_assets,
+        )
 
     if collection.startswith("sentinel-3"):
         return should_keep_sentinel_3_object(key)

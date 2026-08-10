@@ -551,6 +551,41 @@ DEFAULT_SENTINEL2_INDICES = [
 ]
 
 
+SENTINEL2_INDEX_PREVIEW_COLORMAPS: dict[str, str] = {
+    "NDVI": "YlGn",
+    "NDWI": "Blues",
+    "MNDWI": "PuBu",
+    "NDMI": "GnBu",
+    "BSI": "cividis",
+    "EVI": "summer",
+    "EVI2": "Greens",
+    "NBR": "inferno",
+    "NDRE": "RdYlGn",
+    "SAVI": "YlGn",
+    "MSAVI": "Greens",
+    "GNDVI": "PiYG",
+    "NDBI": "magma",
+    "CIrededge": "cubehelix",
+    "BAI": "hot",
+}
+
+SENTINEL2_SCL_CLASSES: dict[int, dict[str, str]] = {
+    0: {"name": "No data", "color": "#000000"},
+    1: {"name": "Saturated or defective", "color": "#ff0000"},
+    2: {"name": "Dark area / cast shadow", "color": "#2f2f2f"},
+    3: {"name": "Cloud shadow", "color": "#643200"},
+    4: {"name": "Vegetation", "color": "#00a000"},
+    5: {"name": "Not vegetated", "color": "#ffe65a"},
+    6: {"name": "Water", "color": "#0000ff"},
+    7: {"name": "Unclassified", "color": "#808080"},
+    8: {"name": "Cloud, medium probability", "color": "#c0c0c0"},
+    9: {"name": "Cloud, high probability", "color": "#ffffff"},
+    10: {"name": "Thin cirrus", "color": "#64c8ff"},
+    11: {"name": "Snow or ice", "color": "#ff96ff"},
+}
+
+
+
 INDEX_METADATA = {
     "NDVI": {
         "formula": "(B08 - B04) / (B08 + B04)",
@@ -631,12 +666,29 @@ INDEX_METADATA = {
 
 
 def _canonical_s2_band_name(value: str | None) -> str | None:
-    """Extract a canonical Sentinel-2 band name from a TIFF description."""
+    """
+    Extract a canonical Sentinel-2 reflectance-band or SCL asset name.
+
+    Reflectance bands are returned as B01...B12/B8A. The Sentinel-2 L2A
+    Scene Classification Layer is returned as SCL.
+    """
     if not value:
         return None
 
-    text = str(value).upper().replace("BAND", "B")
-    matches = re.findall(r"(?<![A-Z0-9])B(?:0?[1-9]|1[0-2]|8A)(?![A-Z0-9])", text)
+    text = str(value).upper()
+
+    if (
+        re.search(r"(?<![A-Z0-9])SCL(?![A-Z0-9])", text)
+        or "SCENE_CLASSIFICATION" in text
+        or "SCENE CLASSIFICATION" in text
+    ):
+        return "SCL"
+
+    text = text.replace("BAND", "B")
+    matches = re.findall(
+        r"(?<![A-Z0-9])B(?:0?[1-9]|1[0-2]|8A)(?![A-Z0-9])",
+        text,
+    )
     if not matches:
         return None
 
@@ -798,59 +850,74 @@ def _resolve_sentinel2_packages_dir(
     root_dir: str | Path = "output/downloads",
 ) -> Path:
     """
-    Resolve the Sentinel-2 package directory only.
+    Resolve the Sentinel-2 package directory without searching raw downloads.
 
-    Supported layouts include:
+    The current notebook layout is:
 
         notebook/
-        ├── output/
-        │   └── downloads/
-        └── packages/
-            └── sentinel-2/
+        └── output/
+            ├── downloads/
+            └── packages/
+                └── sentinel-2/
 
-    The raw ``output/downloads`` directory is never searched for spectral-index
-    input TIFFs. It is used only to derive the sibling package directory.
+    Legacy layouts with ``packages/sentinel-2`` beside ``output`` are also
+    supported. The caller may pass ``output/downloads``, ``output``,
+    ``output/packages``, ``output/packages/sentinel-2``, the notebook/project
+    root, or an equivalent absolute path.
     """
-    supplied = Path(root_dir).resolve()
+    supplied = Path(root_dir).expanduser().resolve()
     cwd = Path.cwd().resolve()
     project_root = Path(__file__).resolve().parent.parent
 
     candidates: list[Path] = []
 
-    # The caller may pass packages/sentinel-2 directly.
+    def add_package_children(packages_dir: Path) -> None:
+        candidates.extend([
+            packages_dir / "sentinel-2",
+            packages_dir / "sentinel_2",
+        ])
+
+    supplied_name = supplied.name.lower()
+    supplied_parent_name = supplied.parent.name.lower()
+
+    # The caller may pass .../packages/sentinel-2 directly.
     if (
-        supplied.name.lower() in {"sentinel-2", "sentinel_2"}
-        and supplied.parent.name.lower() == "packages"
+        supplied_name in {"sentinel-2", "sentinel_2"}
+        and supplied_parent_name == "packages"
     ):
         candidates.append(supplied)
 
     # The caller may pass the packages directory itself.
-    if supplied.name.lower() == "packages":
-        candidates.extend([
-            supplied / "sentinel-2",
-            supplied / "sentinel_2",
-        ])
+    if supplied_name == "packages":
+        add_package_children(supplied)
 
-    # Existing notebook call: root_dir="output/downloads".
-    if (
-        supplied.name.lower() == "downloads"
-        and supplied.parent.name.lower() == "output"
+    # The caller may pass the output directory itself.
+    if supplied_name == "output":
+        add_package_children(supplied / "packages")
+
+    # Standard notebook call: root_dir="output/downloads".
+    # Packages are produced under output/packages, not beside output.
+    if supplied_name == "downloads":
+        add_package_children(supplied.parent / "packages")
+
+        # Retain compatibility with the older sibling layout:
+        # notebook/output/downloads -> notebook/packages/sentinel-2.
+        if supplied_parent_name == "output":
+            add_package_children(supplied.parent.parent / "packages")
+
+    # The caller may pass a notebook root or project root.
+    add_package_children(supplied / "output" / "packages")
+    add_package_children(supplied / "packages")
+
+    # Common execution locations. The output/packages layout is checked first.
+    for base in (
+        cwd,
+        cwd / "notebook",
+        project_root,
+        project_root / "notebook",
     ):
-        notebook_root = supplied.parent.parent
-        candidates.extend([
-            notebook_root / "packages" / "sentinel-2",
-            notebook_root / "packages" / "sentinel_2",
-        ])
-
-    # Common execution locations.
-    candidates.extend([
-        cwd / "packages" / "sentinel-2",
-        cwd / "packages" / "sentinel_2",
-        cwd / "notebook" / "packages" / "sentinel-2",
-        cwd / "notebook" / "packages" / "sentinel_2",
-        project_root / "notebook" / "packages" / "sentinel-2",
-        project_root / "notebook" / "packages" / "sentinel_2",
-    ])
+        add_package_children(base / "output" / "packages")
+        add_package_children(base / "packages")
 
     unique_candidates: list[Path] = []
     seen: set[Path] = set()
@@ -868,8 +935,8 @@ def _resolve_sentinel2_packages_dir(
     searched = "\n  - ".join(str(path) for path in unique_candidates)
     raise FileNotFoundError(
         "The Sentinel-2 package directory was not found.\n\n"
-        "Expected a directory such as:\n"
-        "  notebook/packages/sentinel-2\n\n"
+        "Expected the current notebook layout to contain:\n"
+        "  notebook/output/packages/sentinel-2\n\n"
         f"Checked package locations only:\n  - {searched}"
     )
 
@@ -908,12 +975,12 @@ def find_sentinel2_stack(
     """
     Find a packaged Sentinel-2 COMBINED multiband TIFF.
 
-    Only ``packages/sentinel-2`` is searched. Raw files under
+    Only a packaged Sentinel-2 directory is searched. Raw files under
     ``output/downloads`` are never inspected.
 
-    ``root_dir`` is retained for compatibility with the notebook. When it is
-    ``output/downloads``, the function derives the sibling directory
-    ``packages/sentinel-2`` automatically.
+    With the standard notebook value ``root_dir="output/downloads"``, the
+    function resolves ``output/packages/sentinel-2`` automatically. The older
+    sibling layout ``packages/sentinel-2`` remains supported.
     """
     package_root = _resolve_sentinel2_packages_dir(root_dir)
 
@@ -1005,6 +1072,441 @@ def find_sentinel2_stack(
     return selected
 
 
+
+def display_sentinel2_indices(
+    indices_tif: str | Path,
+    *,
+    source_tif: str | Path | None = None,
+    include_scl: bool = True,
+    columns: int = 4,
+    max_preview_size: int = 800,
+    percentile_range: Sequence[float] = (2.0, 98.0),
+    use_distinct_colormaps: bool = True,
+    colormap_overrides: dict[str, str] | None = None,
+) -> None:
+    """
+    Render every spectral-index band and the packaged L2A SCL layer.
+
+    Each index is rendered as its own figure and then arranged in a compact
+    HTML grid. The preview reads a downsampled copy of each output band and
+    applies a percentile stretch for display only. It does not modify the
+    GeoTIFF or the pixel values used for training/classification.
+
+    Parameters
+    ----------
+    indices_tif:
+        Multiband spectral-index GeoTIFF created by
+        :func:`calculate_sentinel2_indices`.
+    source_tif:
+        Original packaged Sentinel-2 TIFF containing the L2A SCL band.
+    include_scl:
+        Display SCL beside the indices when it is available.
+    columns:
+        Number of independent index figures displayed per notebook row.
+    max_preview_size:
+        Maximum width or height, in pixels, read for each preview. Large
+        rasters are downsampled only for visualization.
+    percentile_range:
+        Two percentiles used as the display minimum and maximum. The default
+        2nd/98th percentile stretch reduces the influence of extreme outliers.
+    use_distinct_colormaps:
+        If True, assign a different preview colormap to each spectral index so
+        the notebook output is easier to visually distinguish.
+    colormap_overrides:
+        Optional mapping from index name to a matplotlib colormap name. Any
+        provided entries override the built-in defaults.
+    """
+    path = Path(indices_tif)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Spectral-index TIFF not found: {path}"
+        )
+
+    source_path = Path(source_tif) if source_tif is not None else None
+    if source_path is not None and not source_path.is_file():
+        raise FileNotFoundError(
+            f"Source Sentinel-2 TIFF not found: {source_path}"
+        )
+
+    plot_columns = int(columns)
+    if plot_columns < 1:
+        raise ValueError("columns must be at least 1.")
+
+    preview_limit = int(max_preview_size)
+    if preview_limit < 64:
+        raise ValueError("max_preview_size must be at least 64 pixels.")
+
+    try:
+        percentiles = [float(value) for value in percentile_range]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "percentile_range must contain two numeric values."
+        ) from exc
+
+    if len(percentiles) != 2:
+        raise ValueError(
+            "percentile_range must contain exactly two values."
+        )
+
+    lower_percentile, upper_percentile = percentiles
+    if not 0.0 <= lower_percentile < upper_percentile <= 100.0:
+        raise ValueError(
+            "percentile_range must satisfy "
+            "0 <= lower < upper <= 100."
+        )
+
+    try:
+        import base64
+        import html
+        from io import BytesIO
+
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import BoundaryNorm, ListedColormap
+        from IPython.display import HTML, display
+        from rasterio.enums import Resampling
+    except ImportError as exc:
+        raise RuntimeError(
+            "Inline spectral-index previews require matplotlib and IPython. "
+            "Install matplotlib in the active notebook kernel with "
+            "`%pip install matplotlib`, restart the kernel, and rerun."
+        ) from exc
+
+    cards: list[str] = []
+    scl_displayed = False
+
+    distinct_cmaps = dict(SENTINEL2_INDEX_PREVIEW_COLORMAPS)
+    if colormap_overrides:
+        distinct_cmaps.update(
+            {
+                str(name): str(cmap)
+                for name, cmap in colormap_overrides.items()
+            }
+        )
+    fallback_cmaps = [
+        "viridis",
+        "plasma",
+        "cividis",
+        "magma",
+        "turbo",
+        "cubehelix",
+        "terrain",
+        "Spectral_r",
+    ]
+
+    with rasterio.open(path) as src:
+        if src.count < 1:
+            raise ValueError(
+                f"The spectral-index TIFF contains no bands: {path}"
+            )
+
+        scale = min(
+            1.0,
+            preview_limit / max(src.width, src.height),
+        )
+        preview_width = max(1, int(round(src.width * scale)))
+        preview_height = max(1, int(round(src.height * scale)))
+
+        for band_id in range(1, src.count + 1):
+            index_name = (
+                src.descriptions[band_id - 1]
+                or f"Index {band_id}"
+            )
+            index_metadata = INDEX_METADATA.get(index_name, {})
+
+            preview = src.read(
+                band_id,
+                out_shape=(preview_height, preview_width),
+                masked=True,
+                resampling=Resampling.bilinear,
+            )
+            values = np.asarray(
+                preview.filled(np.nan),
+                dtype=np.float32,
+            )
+            finite_values = values[np.isfinite(values)]
+
+            figure = plt.figure(figsize=(5.0, 4.0))
+            axis = figure.add_axes([0.04, 0.08, 0.78, 0.82])
+            axis.set_title(f"{band_id}. {index_name}", fontsize=12)
+            axis.set_axis_off()
+
+            display_range_text = "No valid pixels"
+            preview_cmap = "gray"
+
+            if finite_values.size == 0:
+                axis.text(
+                    0.5,
+                    0.5,
+                    "No valid pixels",
+                    ha="center",
+                    va="center",
+                    transform=axis.transAxes,
+                )
+            else:
+                display_min, display_max = np.percentile(
+                    finite_values,
+                    [lower_percentile, upper_percentile],
+                )
+
+                if not np.isfinite(display_min) or not np.isfinite(display_max):
+                    display_min = float(np.nanmin(finite_values))
+                    display_max = float(np.nanmax(finite_values))
+
+                if np.isclose(display_min, display_max):
+                    padding = max(abs(float(display_min)) * 0.01, 1e-6)
+                    display_min = float(display_min) - padding
+                    display_max = float(display_max) + padding
+
+                preview_cmap = "viridis"
+                if use_distinct_colormaps:
+                    preview_cmap = distinct_cmaps.get(
+                        index_name,
+                        fallback_cmaps[(band_id - 1) % len(fallback_cmaps)],
+                    )
+
+                image = axis.imshow(
+                    np.ma.masked_invalid(values),
+                    vmin=float(display_min),
+                    vmax=float(display_max),
+                    cmap=preview_cmap,
+                )
+                colorbar_axis = figure.add_axes([0.85, 0.14, 0.035, 0.70])
+                figure.colorbar(image, cax=colorbar_axis)
+                display_range_text = (
+                    f"Display range: {float(display_min):.6g} to "
+                    f"{float(display_max):.6g}"
+                )
+
+            image_buffer = BytesIO()
+            figure.savefig(
+                image_buffer,
+                format="png",
+                dpi=110,
+                bbox_inches="tight",
+            )
+            plt.close(figure)
+
+            image_data = base64.b64encode(
+                image_buffer.getvalue()
+            ).decode("ascii")
+
+            formula = html.escape(
+                str(index_metadata.get("formula", "-"))
+            )
+            source_bands = index_metadata.get("bands", [])
+            if isinstance(source_bands, (list, tuple)):
+                bands_text = ", ".join(str(value) for value in source_bands)
+            else:
+                bands_text = str(source_bands)
+
+            use_text = html.escape(
+                str(index_metadata.get("use", ""))
+            )
+
+            cards.append(
+                "<div style='border:1px solid; padding:10px; "
+                "border-radius:6px; min-width:0;'>"
+                f"<img src='data:image/png;base64,{image_data}' "
+                f"alt='{html.escape(index_name)} preview' "
+                "style='width:100%; height:auto; display:block;'>"
+                f"<div style='margin-top:8px;'><strong>{band_id}. "
+                f"{html.escape(index_name)}</strong></div>"
+                f"<div><strong>Source bands:</strong> "
+                f"{html.escape(bands_text)}</div>"
+                f"<div><strong>Formula:</strong> <code>{formula}</code></div>"
+                f"<div><strong>Preview:</strong> "
+                f"{html.escape(display_range_text)}</div>"
+                f"<div><strong>Colormap:</strong> "
+                f"{html.escape(str(preview_cmap))}</div>"
+                f"<div style='margin-top:4px;'>{use_text}</div>"
+                "</div>"
+            )
+
+        title = (
+            f"Sentinel-2 spectral-index previews ({src.count})"
+        )
+
+
+    if include_scl and source_path is not None:
+        with rasterio.open(source_path) as source:
+            source_mapping = _read_sentinel2_band_mapping(
+                source_path,
+                source,
+            )
+            scl_band_id = source_mapping.get("SCL")
+
+            if scl_band_id is None:
+                print(
+                    "SCL preview skipped: the packaged Sentinel-2 TIFF does "
+                    "not expose an SCL band in its TIFF metadata or JSON sidecar."
+                )
+            else:
+                scale = min(
+                    1.0,
+                    preview_limit / max(source.width, source.height),
+                )
+                scl_width = max(1, int(round(source.width * scale)))
+                scl_height = max(1, int(round(source.height * scale)))
+
+                scl_preview = source.read(
+                    scl_band_id,
+                    out_shape=(scl_height, scl_width),
+                    masked=True,
+                    resampling=Resampling.nearest,
+                )
+                scl_values = np.asarray(
+                    scl_preview.filled(0),
+                    dtype=np.int16,
+                )
+                scl_mask = np.ma.getmaskarray(scl_preview)
+                valid_scl = (
+                    ~scl_mask
+                    & np.isin(
+                        scl_values,
+                        list(SENTINEL2_SCL_CLASSES),
+                    )
+                )
+                plotted_scl = np.ma.array(
+                    scl_values,
+                    mask=~valid_scl,
+                )
+
+                colors = [
+                    SENTINEL2_SCL_CLASSES[class_id]["color"]
+                    for class_id in range(12)
+                ]
+                scl_cmap = ListedColormap(
+                    colors,
+                    name="Sentinel-2 SCL",
+                )
+                scl_norm = BoundaryNorm(
+                    np.arange(-0.5, 12.5, 1.0),
+                    scl_cmap.N,
+                )
+
+                display_id = len(cards) + 1
+                figure = plt.figure(figsize=(5.0, 4.0))
+                axis = figure.add_axes([0.04, 0.08, 0.76, 0.82])
+                axis.set_title(f"{display_id}. SCL", fontsize=12)
+                axis.set_axis_off()
+
+                image = axis.imshow(
+                    plotted_scl,
+                    cmap=scl_cmap,
+                    norm=scl_norm,
+                    interpolation="nearest",
+                )
+                colorbar_axis = figure.add_axes(
+                    [0.83, 0.12, 0.045, 0.74]
+                )
+                colorbar = figure.colorbar(
+                    image,
+                    cax=colorbar_axis,
+                    ticks=list(range(12)),
+                )
+                colorbar.ax.tick_params(labelsize=7)
+
+                image_buffer = BytesIO()
+                figure.savefig(
+                    image_buffer,
+                    format="png",
+                    dpi=110,
+                    bbox_inches="tight",
+                )
+                plt.close(figure)
+
+                image_data = base64.b64encode(
+                    image_buffer.getvalue()
+                ).decode("ascii")
+
+                present_classes = sorted(
+                    int(value)
+                    for value in np.unique(
+                        scl_values[valid_scl]
+                    )
+                )
+                present_text = ", ".join(
+                    f"{class_id} "
+                    f"{SENTINEL2_SCL_CLASSES[class_id]['name']}"
+                    for class_id in present_classes
+                ) or "No valid SCL classes"
+
+                legend_html = (
+                    "<details style='margin-top:6px;'>"
+                    "<summary><strong>SCL class legend</strong></summary>"
+                    "<div style='margin-top:5px; font-size:0.92em;'>"
+                    + "<br>".join(
+                        (
+                            f"<span style='display:inline-block; width:11px; "
+                            f"height:11px; background:"
+                            f"{SENTINEL2_SCL_CLASSES[class_id]['color']}; "
+                            "border:1px solid #777; margin-right:5px;'></span>"
+                            f"{class_id}: "
+                            f"{html.escape(SENTINEL2_SCL_CLASSES[class_id]['name'])}"
+                        )
+                        for class_id in range(12)
+                    )
+                    + "</div></details>"
+                )
+
+                cards.append(
+                    "<div style='border:1px solid; padding:10px; "
+                    "border-radius:6px; min-width:0;'>"
+                    f"<img src='data:image/png;base64,{image_data}' "
+                    "alt='SCL preview' "
+                    "style='width:100%; height:auto; display:block;'>"
+                    f"<div style='margin-top:8px;'><strong>{display_id}. "
+                    "SCL</strong></div>"
+                    "<div><strong>Source:</strong> Sentinel-2 L2A "
+                    "Scene Classification Layer</div>"
+                    "<div><strong>Formula:</strong> "
+                    "<code>Categorical layer; no mathematical formula</code></div>"
+                    f"<div><strong>Preview:</strong> Classes present: "
+                    f"{html.escape(present_text)}</div>"
+                    "<div><strong>Colormap:</strong> Discrete SCL palette</div>"
+                    "<div style='margin-top:4px;'>Identifies vegetation, "
+                    "bare surfaces, water, clouds, cloud shadows, cirrus, "
+                    "and snow/ice. Nearest-neighbour resampling is used.</div>"
+                    f"{legend_html}"
+                    "</div>"
+                )
+                scl_displayed = True
+
+    if scl_displayed:
+        title = title.replace(
+            ")",
+            " + SCL)",
+            1,
+        )
+
+    grid_html = (
+        "<div style='max-width:100%; overflow-x:auto;'>"
+        f"<div style='font-size:1.15em; font-weight:600; margin:8px 0;'>"
+        f"{html.escape(title)}</div>"
+        "<div style='margin:0 0 10px 0;'>"
+        f"<strong>Indices source:</strong> <code>{html.escape(str(path))}</code><br>"
+        + (
+            f"<strong>SCL source:</strong> <code>{html.escape(str(source_path))}</code><br>"
+            if scl_displayed and source_path is not None
+            else ""
+        )
+        + f"Continuous indices: {lower_percentile:g}th to "
+        f"{upper_percentile:g}th percentile stretch. "
+        + (
+            "SCL uses categorical nearest-neighbour display. "
+            if scl_displayed
+            else ""
+        )
+        + "Saved raster values and resolution are unchanged."
+        "</div>"
+        f"<div style='display:grid; grid-template-columns:repeat({plot_columns}, "
+        "minmax(230px, 1fr)); gap:12px; align-items:start;'>"
+        + "".join(cards)
+        + "</div></div>"
+    )
+
+    display(HTML(grid_html))
+
 def calculate_sentinel2_indices(
     input_tif: str | Path,
     *,
@@ -1012,6 +1514,10 @@ def calculate_sentinel2_indices(
     output_tif: str | Path | None = None,
     reflectance_scale: float | str = "auto",
     nodata: float = -9999.0,
+    show_preview: bool = False,
+    show_scl_preview: bool = True,
+    preview_columns: int = 4,
+    preview_max_size: int = 800,
 ) -> dict[str, object]:
     """
     Calculate Sentinel-2 spectral indices and save them as a multiband GeoTIFF.
@@ -1029,6 +1535,14 @@ def calculate_sentinel2_indices(
         already-normalized reflectance. A numeric scale can be supplied explicitly.
     nodata:
         Output nodata value.
+    show_preview:
+        When True, display every generated index as an inline notebook plot.
+    show_scl_preview:
+        When True, display the packaged L2A SCL layer beside the indices.
+    preview_columns:
+        Number of index previews per row.
+    preview_max_size:
+        Maximum width or height read for each inline preview.
     """
     input_path = Path(input_tif)
     if not input_path.is_file():
@@ -1278,10 +1792,21 @@ def calculate_sentinel2_indices(
     for item in metadata["bands"]:
         print(f"{item['id']:>2} -> {item['name']}: {item['use']}")
 
+    if show_preview:
+        display_sentinel2_indices(
+            output_path,
+            source_tif=input_path,
+            include_scl=show_scl_preview,
+            columns=preview_columns,
+            max_preview_size=preview_max_size,
+        )
+
     return {
         "source_tif": input_path,
         "output_tif": output_path,
         "metadata_json": metadata_path,
+        "preview_displayed": bool(show_preview),
+        "scl_preview_requested": bool(show_scl_preview),
         "id_to_index": {
             item["id"]: item["name"]
             for item in metadata["bands"]
@@ -1297,17 +1822,21 @@ def create_sentinel2_indices(
     output_tif: str | Path | None = None,
     reflectance_scale: float | str = "auto",
     nodata: float = -9999.0,
+    show_preview: bool = False,
+    show_scl_preview: bool = True,
+    preview_columns: int = 4,
+    preview_max_size: int = 800,
 ) -> dict[str, object]:
     """
-    Find a packaged Sentinel-2 stack under packages/sentinel-2 and calculate spectral indices.
+    Find a packaged Sentinel-2 stack under output/packages/sentinel-2 and calculate indices.
 
     Parameters
     ----------
     root_dir:
-        Compatibility path used to resolve the sibling packages/sentinel-2 directory.
+        Download/output path used to resolve output/packages/sentinel-2.
     input_tif:
         Explicit packaged Sentinel-2 multiband TIFF. When omitted, the newest
-        suitable stack under packages/sentinel-2 is selected, optionally using date_hint.
+        suitable stack under output/packages/sentinel-2 is selected, optionally using date_hint.
     date_hint:
         Preferred acquisition date in YYYY-MM-DD form when selecting a stack.
     indices:
@@ -1318,6 +1847,15 @@ def create_sentinel2_indices(
         "auto", 1, 10000, or another positive numeric scale.
     nodata:
         Nodata value written to the output GeoTIFF.
+    show_preview:
+        When True, render the generated index bands directly below the
+        notebook cell.
+    show_scl_preview:
+        When True, also render the packaged L2A SCL layer when available.
+    preview_columns:
+        Number of index previews per notebook row.
+    preview_max_size:
+        Maximum width or height read for each preview.
     """
     selected_tif = (
         Path(input_tif)
@@ -1331,7 +1869,2440 @@ def create_sentinel2_indices(
         output_tif=output_tif,
         reflectance_scale=reflectance_scale,
         nodata=nodata,
+        show_preview=show_preview,
+        show_scl_preview=show_scl_preview,
+        preview_columns=preview_columns,
+        preview_max_size=preview_max_size,
     )
+
+
+DEFAULT_SENTINEL2_CHANGE_THRESHOLDS: dict[str, float] = {
+    "NDVI": 0.05,
+    "NDWI": 0.05,
+    "MNDWI": 0.05,
+    "NDMI": 0.05,
+    "BSI": 0.05,
+    "EVI": 0.05,
+    "EVI2": 0.05,
+    "NBR": 0.05,
+    "NDRE": 0.05,
+    "SAVI": 0.05,
+    "MSAVI": 0.05,
+    "GNDVI": 0.05,
+    "NDBI": 0.05,
+    "CIrededge": 0.10,
+    "BAI": 1.00,
+}
+
+SENTINEL2_INTERPRETED_CHANGE_CLASSES: dict[int, dict[str, str]] = {
+    0: {
+        "name": "Other valid / no highlighted change",
+        "color": "#d9d9d9",
+        "description": "Valid pixel without one of the highlighted persistence-monitoring transitions.",
+    },
+    1: {
+        "name": "Stable vegetation",
+        "color": "#1a9850",
+        "description": "SCL vegetation in both dates.",
+    },
+    2: {
+        "name": "Vegetation to not vegetated",
+        "color": "#fdae61",
+        "description": "SCL changed from vegetation to not vegetated.",
+    },
+    3: {
+        "name": "Possible built-up / road development",
+        "color": "#7f0000",
+        "description": (
+            "Vegetation changed to not vegetated while NDVI decreased and "
+            "NDBI or BSI increased. This is an inference, not a definitive "
+            "building or road classification."
+        ),
+    },
+    4: {
+        "name": "Not vegetated to vegetation",
+        "color": "#66bd63",
+        "description": "Possible vegetation gain, regrowth, or seasonal vegetation recovery.",
+    },
+    5: {
+        "name": "Stable water",
+        "color": "#2c7bb6",
+        "description": "SCL water in both dates.",
+    },
+    6: {
+        "name": "Water gain / inundation",
+        "color": "#00bfff",
+        "description": "Second date is classified as water while the first date is not.",
+    },
+    7: {
+        "name": "Water loss / drying",
+        "color": "#f46d43",
+        "description": "First date is classified as water while the second date is not.",
+    },
+    8: {
+        "name": "Other SCL class change",
+        "color": "#984ea3",
+        "description": "A valid SCL transition not represented by the highlighted categories.",
+    },
+}
+
+DEFAULT_SENTINEL2_INTERPRETATION_THRESHOLDS: dict[str, float] = {
+    "ndvi_loss": 0.10,
+    "built_up_gain": 0.05,
+}
+
+
+
+def _normalize_sentinel2_indices(
+    indices: Sequence[str],
+) -> list[str]:
+    """Normalize and validate a requested spectral-index sequence."""
+    requested: list[str] = []
+
+    for value in indices:
+        canonical = str(value).strip()
+
+        if canonical.lower() == "cirededge":
+            canonical = "CIrededge"
+        else:
+            canonical = canonical.upper()
+
+        if canonical not in INDEX_METADATA:
+            valid_names = ", ".join(DEFAULT_SENTINEL2_INDICES)
+            raise ValueError(
+                f"Unsupported index '{value}'. Valid values: {valid_names}"
+            )
+
+        if canonical not in requested:
+            requested.append(canonical)
+
+    if not requested:
+        raise ValueError("At least one Sentinel-2 index must be requested.")
+
+    return requested
+
+
+def find_sentinel2_stacks(
+    root_dir: str | Path,
+    *,
+    date_hint: DateValue,
+    indices: Sequence[str] = DEFAULT_SENTINEL2_INDICES,
+    require_scl: bool = False,
+) -> list[Path]:
+    """
+    Find every packaged Sentinel-2 COMBINED TIFF for one acquisition date.
+
+    This supports a bbox intersecting more than one MGRS tile. Only the
+    packaged Sentinel-2 directory is searched; raw files under
+    ``output/downloads`` are never inspected.
+    """
+    package_root = _resolve_sentinel2_packages_dir(root_dir)
+    normalized_date = _normalize_date(date_hint)
+    requested = _normalize_sentinel2_indices(indices)
+
+    required_bands = {
+        band
+        for index_name in requested
+        for band in INDEX_METADATA[index_name]["bands"]
+    }
+
+    dated_candidates: list[tuple[bool, Path]] = []
+    inspected: list[str] = []
+
+    for tif_path in _iter_tiff_files(package_root):
+        lower_name = tif_path.name.lower()
+        lower_path = str(tif_path).lower()
+
+        if any(
+            token in lower_name
+            for token in (
+                "spectral_indices",
+                "index_changes",
+                "indices_aligned",
+                "scl_aligned",
+                "valid_comparison_mask",
+                "scl_changed",
+            )
+        ):
+            continue
+
+        if "comparisons" in lower_path:
+            continue
+
+        if not _date_matches_path(tif_path, normalized_date):
+            continue
+
+        try:
+            with rasterio.open(tif_path) as src:
+                mapping = _read_sentinel2_band_mapping(
+                    tif_path,
+                    src,
+                )
+        except rasterio.errors.RasterioIOError:
+            continue
+
+        missing = sorted(required_bands - set(mapping))
+        missing_scl = require_scl and "SCL" not in mapping
+
+        inspected.append(
+            f"{tif_path} -> "
+            + (
+                "valid"
+                if not missing and not missing_scl
+                else (
+                    "missing "
+                    + ", ".join(
+                        missing
+                        + (["SCL"] if missing_scl else [])
+                    )
+                )
+            )
+        )
+
+        if missing or missing_scl:
+            continue
+
+        dated_candidates.append(
+            ("combined" in lower_name, tif_path)
+        )
+
+    if not dated_candidates:
+        details = "\n".join(inspected[:30])
+
+        if len(inspected) > 30:
+            details += (
+                f"\n... and {len(inspected) - 30} more packaged TIFF files."
+            )
+
+        raise FileNotFoundError(
+            "No packaged Sentinel-2 COMBINED TIFFs were found for "
+            f"{normalized_date}.\n\n"
+            f"Searched package directory only:\n  - {package_root}"
+            + (
+                "\n\nInspected date-matching TIFFs:\n" + details
+                if details
+                else "\n\nNo TIFFs matched the requested date."
+            )
+        )
+
+    combined_candidates = [
+        path
+        for is_combined, path in dated_candidates
+        if is_combined
+    ]
+
+    selected = (
+        combined_candidates
+        if combined_candidates
+        else [path for _, path in dated_candidates]
+    )
+
+    selected = sorted(
+        {path.resolve() for path in selected},
+        key=lambda path: str(path).lower(),
+    )
+
+    print(
+        f"Sentinel-2 packages for {normalized_date}: "
+        f"{len(selected)} stack(s)"
+    )
+    for path in selected:
+        print(f"  - {path}")
+
+    return selected
+
+
+def _normalize_stack_paths(
+    values: Sequence[str | Path] | None,
+) -> list[Path] | None:
+    if values is None:
+        return None
+
+    paths = [Path(value).expanduser().resolve() for value in values]
+
+    if not paths:
+        raise ValueError("The explicit TIFF path list cannot be empty.")
+
+    missing = [path for path in paths if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "The following Sentinel-2 package TIFFs do not exist:\n  - "
+            + "\n  - ".join(str(path) for path in missing)
+        )
+
+    return paths
+
+
+def _build_sentinel2_comparison_grid(
+    first_stacks: Sequence[Path],
+    second_stacks: Sequence[Path],
+    *,
+    reference: str = "first",
+    target_resolution: float | Sequence[float] | None = None,
+    max_pixels: int = 40_000_000,
+) -> dict[str, object]:
+    """
+    Build one exact target grid shared by both acquisition dates.
+
+    The target CRS and pixel origin come from the selected reference date.
+    Bounds from all granules in both dates are transformed to that CRS and
+    snapped to the reference pixel grid.
+    """
+    import math
+    from rasterio.transform import Affine
+    from rasterio.warp import transform_bounds
+
+    reference_key = str(reference).strip().lower()
+    if reference_key not in {"first", "second"}:
+        raise ValueError("reference must be 'first' or 'second'.")
+
+    reference_stacks = (
+        first_stacks
+        if reference_key == "first"
+        else second_stacks
+    )
+
+    if not reference_stacks:
+        raise ValueError("No reference Sentinel-2 stacks were supplied.")
+
+    with rasterio.open(reference_stacks[0]) as reference_src:
+        if reference_src.crs is None:
+            raise ValueError(
+                f"Reference TIFF has no CRS: {reference_stacks[0]}"
+            )
+
+        reference_crs = reference_src.crs
+        reference_transform = reference_src.transform
+
+        default_x_res = abs(float(reference_transform.a))
+        default_y_res = abs(float(reference_transform.e))
+
+        if default_x_res <= 0 or default_y_res <= 0:
+            raise ValueError(
+                f"Invalid reference pixel size in {reference_stacks[0]}"
+            )
+
+        anchor_x = float(reference_transform.c)
+        anchor_y = float(reference_transform.f)
+
+    if target_resolution is None:
+        x_res = default_x_res
+        y_res = default_y_res
+    elif isinstance(target_resolution, (int, float)):
+        x_res = y_res = float(target_resolution)
+    else:
+        values = [float(value) for value in target_resolution]
+        if len(values) != 2:
+            raise ValueError(
+                "target_resolution must be one number or two values "
+                "(x_resolution, y_resolution)."
+            )
+        x_res, y_res = values
+
+    if x_res <= 0 or y_res <= 0:
+        raise ValueError("target_resolution values must be positive.")
+
+    transformed_bounds: list[tuple[float, float, float, float]] = []
+
+    for tif_path in [*first_stacks, *second_stacks]:
+        with rasterio.open(tif_path) as src:
+            if src.crs is None:
+                raise ValueError(f"TIFF has no CRS: {tif_path}")
+
+            if src.crs == reference_crs:
+                bounds = tuple(float(value) for value in src.bounds)
+            else:
+                bounds = transform_bounds(
+                    src.crs,
+                    reference_crs,
+                    *src.bounds,
+                    densify_pts=21,
+                )
+
+            transformed_bounds.append(bounds)
+
+    min_x = min(bounds[0] for bounds in transformed_bounds)
+    min_y = min(bounds[1] for bounds in transformed_bounds)
+    max_x = max(bounds[2] for bounds in transformed_bounds)
+    max_y = max(bounds[3] for bounds in transformed_bounds)
+
+    left = anchor_x + math.floor(
+        (min_x - anchor_x) / x_res
+    ) * x_res
+    right = anchor_x + math.ceil(
+        (max_x - anchor_x) / x_res
+    ) * x_res
+    top = anchor_y - math.floor(
+        (anchor_y - max_y) / y_res
+    ) * y_res
+    bottom = anchor_y - math.ceil(
+        (anchor_y - min_y) / y_res
+    ) * y_res
+
+    width = int(round((right - left) / x_res))
+    height = int(round((top - bottom) / y_res))
+
+    if width < 1 or height < 1:
+        raise ValueError(
+            "The calculated comparison grid has invalid dimensions."
+        )
+
+    pixel_count = width * height
+    if pixel_count > int(max_pixels):
+        raise ValueError(
+            "The comparison grid is too large for in-memory processing: "
+            f"{width} x {height} = {pixel_count:,} pixels. "
+            "Use a smaller bbox or increase max_pixels explicitly."
+        )
+
+    transform = Affine(
+        x_res,
+        0.0,
+        left,
+        0.0,
+        -y_res,
+        top,
+    )
+
+    return {
+        "crs": reference_crs,
+        "transform": transform,
+        "width": width,
+        "height": height,
+        "bounds": (left, bottom, right, top),
+        "resolution": (x_res, y_res),
+        "reference": reference_key,
+        "pixel_count": pixel_count,
+    }
+
+
+def _create_index_tiffs_for_stacks(
+    stacks: Sequence[Path],
+    *,
+    date_value: str,
+    indices: Sequence[str],
+    output_dir: Path,
+    reflectance_scale: float | str,
+    nodata: float,
+) -> list[Path]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    outputs: list[Path] = []
+
+    import contextlib
+    import io
+
+    for stack_index, stack_path in enumerate(stacks):
+        output_path = output_dir / (
+            f"{stack_index:02d}_{stack_path.stem}_spectral_indices.tif"
+        )
+
+        # Suppress the full per-index report for every intermediate granule.
+        # The final comparison prints one concise summary and writes all
+        # per-index details to CSV/JSON.
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = calculate_sentinel2_indices(
+                stack_path,
+                indices=indices,
+                output_tif=output_path,
+                reflectance_scale=reflectance_scale,
+                nodata=nodata,
+                show_preview=False,
+            )
+
+        outputs.append(Path(result["output_tif"]))
+        print(f"  Prepared indices: {stack_path.name}")
+
+    return outputs
+
+
+def _index_band_mapping(
+    src: rasterio.io.DatasetReader,
+) -> dict[str, int]:
+    mapping: dict[str, int] = {}
+
+    for band_id in range(1, src.count + 1):
+        description = src.descriptions[band_id - 1]
+        if description:
+            mapping[str(description)] = band_id
+
+    return mapping
+
+
+def _mosaic_continuous_tiffs(
+    tiffs: Sequence[Path],
+    *,
+    indices: Sequence[str],
+    grid: dict[str, object],
+    nodata: float,
+) -> np.ndarray:
+    """Align and mosaic continuous index TIFFs onto one exact grid."""
+    from rasterio.enums import Resampling
+    from rasterio.warp import reproject
+
+    height = int(grid["height"])
+    width = int(grid["width"])
+    destination_crs = grid["crs"]
+    destination_transform = grid["transform"]
+
+    sums = np.zeros(
+        (len(indices), height, width),
+        dtype=np.float32,
+    )
+    counts = np.zeros(
+        (len(indices), height, width),
+        dtype=np.uint16,
+    )
+
+    for tif_path in tiffs:
+        with rasterio.open(tif_path) as src:
+            mapping = _index_band_mapping(src)
+            missing = [name for name in indices if name not in mapping]
+
+            if missing:
+                raise ValueError(
+                    f"{tif_path} is missing index bands: "
+                    + ", ".join(missing)
+                )
+
+            source_nodata = (
+                float(src.nodata)
+                if src.nodata is not None
+                else float(nodata)
+            )
+
+            for output_index, index_name in enumerate(indices):
+                temporary = np.full(
+                    (height, width),
+                    nodata,
+                    dtype=np.float32,
+                )
+
+                reproject(
+                    source=rasterio.band(
+                        src,
+                        mapping[index_name],
+                    ),
+                    destination=temporary,
+                    src_transform=src.transform,
+                    src_crs=src.crs,
+                    src_nodata=source_nodata,
+                    dst_transform=destination_transform,
+                    dst_crs=destination_crs,
+                    dst_nodata=nodata,
+                    resampling=Resampling.bilinear,
+                    num_threads=1,
+                )
+
+                valid = (
+                    np.isfinite(temporary)
+                    & ~np.isclose(temporary, nodata)
+                )
+                sums[output_index, valid] += temporary[valid]
+                counts[output_index, valid] += 1
+
+    mosaic = np.full(
+        (len(indices), height, width),
+        nodata,
+        dtype=np.float32,
+    )
+    valid_counts = counts > 0
+    mosaic[valid_counts] = (
+        sums[valid_counts] / counts[valid_counts]
+    )
+
+    return mosaic
+
+
+def _mosaic_scl_stacks(
+    stacks: Sequence[Path],
+    *,
+    grid: dict[str, object],
+    scl_nodata: int = 255,
+) -> np.ndarray | None:
+    """
+    Align and mosaic SCL using nearest-neighbour resampling only.
+    """
+    from rasterio.enums import Resampling
+    from rasterio.warp import reproject
+
+    height = int(grid["height"])
+    width = int(grid["width"])
+    destination = np.full(
+        (height, width),
+        scl_nodata,
+        dtype=np.uint8,
+    )
+    found_scl = False
+
+    for tif_path in stacks:
+        with rasterio.open(tif_path) as src:
+            mapping = _read_sentinel2_band_mapping(
+                tif_path,
+                src,
+            )
+            scl_band_id = mapping.get("SCL")
+
+            if scl_band_id is None:
+                continue
+
+            found_scl = True
+            temporary = np.full(
+                (height, width),
+                scl_nodata,
+                dtype=np.uint8,
+            )
+
+            reproject(
+                source=rasterio.band(src, scl_band_id),
+                destination=temporary,
+                src_transform=src.transform,
+                src_crs=src.crs,
+                src_nodata=0,
+                dst_transform=grid["transform"],
+                dst_crs=grid["crs"],
+                dst_nodata=scl_nodata,
+                resampling=Resampling.nearest,
+                num_threads=1,
+            )
+
+            valid = temporary != scl_nodata
+            fill = valid & (destination == scl_nodata)
+            destination[fill] = temporary[fill]
+
+    return destination if found_scl else None
+
+
+def _write_comparison_multiband_tif(
+    output_path: Path,
+    arrays: np.ndarray,
+    *,
+    band_names: Sequence[str],
+    grid: dict[str, object],
+    nodata: float,
+    tags: dict[str, str] | None = None,
+) -> Path:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    profile = {
+        "driver": "GTiff",
+        "height": int(grid["height"]),
+        "width": int(grid["width"]),
+        "count": len(band_names),
+        "dtype": "float32",
+        "crs": grid["crs"],
+        "transform": grid["transform"],
+        "nodata": nodata,
+        "compress": "deflate",
+        "predictor": 3,
+        "BIGTIFF": "IF_SAFER",
+    }
+
+    with rasterio.open(output_path, "w", **profile) as dst:
+        for band_id, band_name in enumerate(band_names, start=1):
+            dst.write(
+                arrays[band_id - 1].astype(np.float32),
+                band_id,
+            )
+            dst.set_band_description(band_id, band_name)
+
+        if tags:
+            dst.update_tags(**tags)
+
+    return output_path
+
+
+def _write_comparison_uint8_tif(
+    output_path: Path,
+    array: np.ndarray,
+    *,
+    description: str,
+    grid: dict[str, object],
+    nodata: int,
+    tags: dict[str, str] | None = None,
+) -> Path:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    profile = {
+        "driver": "GTiff",
+        "height": int(grid["height"]),
+        "width": int(grid["width"]),
+        "count": 1,
+        "dtype": "uint8",
+        "crs": grid["crs"],
+        "transform": grid["transform"],
+        "nodata": nodata,
+        "compress": "deflate",
+        "BIGTIFF": "IF_SAFER",
+    }
+
+    with rasterio.open(output_path, "w", **profile) as dst:
+        dst.write(array.astype(np.uint8), 1)
+        dst.set_band_description(1, description)
+
+        if tags:
+            dst.update_tags(**tags)
+
+    return output_path
+
+
+def _comparison_pixel_area_m2(
+    grid: dict[str, object],
+) -> float | None:
+    crs = grid["crs"]
+
+    if crs is None or not getattr(crs, "is_projected", False):
+        return None
+
+    transform = grid["transform"]
+    return abs(float(transform.a) * float(transform.e))
+
+
+def _calculate_index_change_statistics(
+    first_values: np.ndarray,
+    second_values: np.ndarray,
+    changes: np.ndarray,
+    *,
+    index_name: str,
+    nodata: float,
+    threshold: float,
+    pixel_area_m2: float | None,
+) -> dict[str, object]:
+    valid = (
+        np.isfinite(first_values)
+        & np.isfinite(second_values)
+        & np.isfinite(changes)
+        & ~np.isclose(first_values, nodata)
+        & ~np.isclose(second_values, nodata)
+        & ~np.isclose(changes, nodata)
+    )
+
+    valid_count = int(np.count_nonzero(valid))
+
+    if valid_count == 0:
+        return {
+            "index": index_name,
+            "threshold": float(threshold),
+            "valid_pixels": 0,
+            "first_mean": None,
+            "second_mean": None,
+            "mean_change": None,
+            "median_change": None,
+            "std_change": None,
+            "min_change": None,
+            "max_change": None,
+            "increased_pixels": 0,
+            "decreased_pixels": 0,
+            "persistent_pixels": 0,
+            "increased_percent": None,
+            "decreased_percent": None,
+            "persistent_percent": None,
+            "valid_area_km2": None,
+        }
+
+    first_valid = first_values[valid]
+    second_valid = second_values[valid]
+    change_valid = changes[valid]
+
+    increased = int(
+        np.count_nonzero(change_valid > threshold)
+    )
+    decreased = int(
+        np.count_nonzero(change_valid < -threshold)
+    )
+    persistent = valid_count - increased - decreased
+
+    return {
+        "index": index_name,
+        "threshold": float(threshold),
+        "valid_pixels": valid_count,
+        "first_mean": float(np.mean(first_valid)),
+        "second_mean": float(np.mean(second_valid)),
+        "mean_change": float(np.mean(change_valid)),
+        "median_change": float(np.median(change_valid)),
+        "std_change": float(np.std(change_valid)),
+        "min_change": float(np.min(change_valid)),
+        "max_change": float(np.max(change_valid)),
+        "increased_pixels": increased,
+        "decreased_pixels": decreased,
+        "persistent_pixels": persistent,
+        "increased_percent": 100.0 * increased / valid_count,
+        "decreased_percent": 100.0 * decreased / valid_count,
+        "persistent_percent": 100.0 * persistent / valid_count,
+        "valid_area_km2": (
+            valid_count * pixel_area_m2 / 1_000_000.0
+            if pixel_area_m2 is not None
+            else None
+        ),
+    }
+
+
+def _calculate_scl_transitions(
+    first_scl: np.ndarray,
+    second_scl: np.ndarray,
+    *,
+    scl_nodata: int,
+    pixel_area_m2: float | None,
+) -> list[dict[str, object]]:
+    valid = (
+        (first_scl != scl_nodata)
+        & (second_scl != scl_nodata)
+        & np.isin(
+            first_scl,
+            list(SENTINEL2_SCL_CLASSES),
+        )
+        & np.isin(
+            second_scl,
+            list(SENTINEL2_SCL_CLASSES),
+        )
+    )
+
+    total = int(np.count_nonzero(valid))
+    if total == 0:
+        return []
+
+    codes = (
+        first_scl[valid].astype(np.int16) * 12
+        + second_scl[valid].astype(np.int16)
+    )
+    unique_codes, counts = np.unique(
+        codes,
+        return_counts=True,
+    )
+
+    records: list[dict[str, object]] = []
+
+    for code, count in zip(unique_codes, counts):
+        from_id = int(code // 12)
+        to_id = int(code % 12)
+        pixel_count = int(count)
+
+        records.append(
+            {
+                "from_id": from_id,
+                "from_class": SENTINEL2_SCL_CLASSES[from_id]["name"],
+                "to_id": to_id,
+                "to_class": SENTINEL2_SCL_CLASSES[to_id]["name"],
+                "pixels": pixel_count,
+                "percent": 100.0 * pixel_count / total,
+                "area_km2": (
+                    pixel_count * pixel_area_m2 / 1_000_000.0
+                    if pixel_area_m2 is not None
+                    else None
+                ),
+            }
+        )
+
+    records.sort(
+        key=lambda row: int(row["pixels"]),
+        reverse=True,
+    )
+    return records
+
+
+
+def _mosaic_sentinel2_rgb_preview(
+    stacks: Sequence[Path],
+    *,
+    grid: dict[str, object],
+    max_preview_size: int,
+) -> np.ndarray:
+    """
+    Build a low-memory RGB mosaic from packaged Sentinel-2 stacks.
+
+    The preview uses B04/B03/B02, reprojects each source to a reduced version
+    of the exact comparison grid, and averages overlapping granules. It is
+    used only for notebook visualization; scientific outputs remain unchanged.
+    """
+    from rasterio.enums import Resampling
+    from rasterio.transform import Affine
+    from rasterio.warp import reproject
+
+    full_width = int(grid["width"])
+    full_height = int(grid["height"])
+    preview_limit = max(64, int(max_preview_size))
+
+    scale = min(
+        1.0,
+        preview_limit / max(full_width, full_height),
+    )
+    preview_width = max(1, int(round(full_width * scale)))
+    preview_height = max(1, int(round(full_height * scale)))
+
+    preview_transform = grid["transform"] * Affine.scale(
+        full_width / preview_width,
+        full_height / preview_height,
+    )
+
+    sums = np.zeros(
+        (3, preview_height, preview_width),
+        dtype=np.float32,
+    )
+    counts = np.zeros(
+        (3, preview_height, preview_width),
+        dtype=np.uint16,
+    )
+    found_rgb = False
+    destination_nodata = -9999.0
+
+    for tif_path in stacks:
+        with rasterio.open(tif_path) as src:
+            mapping = _read_sentinel2_band_mapping(
+                tif_path,
+                src,
+            )
+            required = ["B04", "B03", "B02"]
+            if any(name not in mapping for name in required):
+                continue
+
+            found_rgb = True
+
+            for output_index, band_name in enumerate(required):
+                band_id = mapping[band_name]
+                source_values = src.read(band_id).astype(np.float32)
+                source_valid = src.read_masks(band_id) > 0
+
+                source_nodata = src.nodatavals[band_id - 1]
+                if source_nodata is None or not np.isfinite(source_nodata):
+                    source_nodata = destination_nodata
+
+                source_values[~source_valid] = float(source_nodata)
+
+                temporary = np.full(
+                    (preview_height, preview_width),
+                    destination_nodata,
+                    dtype=np.float32,
+                )
+
+                reproject(
+                    source=source_values,
+                    destination=temporary,
+                    src_transform=src.transform,
+                    src_crs=src.crs,
+                    src_nodata=float(source_nodata),
+                    dst_transform=preview_transform,
+                    dst_crs=grid["crs"],
+                    dst_nodata=destination_nodata,
+                    resampling=Resampling.bilinear,
+                    num_threads=1,
+                )
+
+                valid = (
+                    np.isfinite(temporary)
+                    & ~np.isclose(temporary, destination_nodata)
+                )
+                sums[output_index, valid] += temporary[valid]
+                counts[output_index, valid] += 1
+
+    if not found_rgb:
+        raise ValueError(
+            "The selected Sentinel-2 package TIFFs do not expose B04, B03, "
+            "and B02 for an RGB preview."
+        )
+
+    mosaic = np.full(
+        sums.shape,
+        np.nan,
+        dtype=np.float32,
+    )
+    valid_counts = counts > 0
+    mosaic[valid_counts] = (
+        sums[valid_counts] / counts[valid_counts]
+    )
+    return mosaic
+
+
+def _stretch_sentinel2_rgb_pair(
+    first_rgb: np.ndarray,
+    second_rgb: np.ndarray,
+    *,
+    percentile_range: Sequence[float] = (2.0, 98.0),
+    gamma: float = 1.15,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply one shared per-channel stretch to two RGB mosaics."""
+    lower, upper = [float(value) for value in percentile_range]
+    if not 0.0 <= lower < upper <= 100.0:
+        raise ValueError(
+            "RGB percentile_range must satisfy 0 <= lower < upper <= 100."
+        )
+
+    gamma_value = float(gamma)
+    if gamma_value <= 0:
+        raise ValueError("RGB gamma must be greater than zero.")
+
+    outputs = [
+        np.zeros(
+            (first_rgb.shape[1], first_rgb.shape[2], 3),
+            dtype=np.float32,
+        ),
+        np.zeros(
+            (second_rgb.shape[1], second_rgb.shape[2], 3),
+            dtype=np.float32,
+        ),
+    ]
+
+    for channel in range(3):
+        combined = np.concatenate(
+            [
+                first_rgb[channel][np.isfinite(first_rgb[channel])],
+                second_rgb[channel][np.isfinite(second_rgb[channel])],
+            ]
+        )
+
+        if combined.size == 0:
+            continue
+
+        display_min, display_max = np.percentile(
+            combined,
+            [lower, upper],
+        )
+        if np.isclose(display_min, display_max):
+            display_max = float(display_min) + 1.0
+
+        for output, values in zip(
+            outputs,
+            (first_rgb[channel], second_rgb[channel]),
+        ):
+            normalized = (
+                values - float(display_min)
+            ) / (
+                float(display_max) - float(display_min)
+            )
+            normalized = np.clip(normalized, 0.0, 1.0)
+            normalized = np.power(
+                normalized,
+                1.0 / gamma_value,
+            )
+            normalized[~np.isfinite(values)] = 0.0
+            output[:, :, channel] = normalized
+
+    return outputs[0], outputs[1]
+
+
+def _interpret_sentinel2_changes(
+    first_scl: np.ndarray,
+    second_scl: np.ndarray,
+    changes: np.ndarray,
+    *,
+    indices: Sequence[str],
+    base_valid_mask: np.ndarray,
+    invalid_scl_classes: Sequence[int],
+    nodata: float,
+    scl_nodata: int,
+    pixel_area_m2: float | None,
+    ndvi_loss_threshold: float,
+    built_up_gain_threshold: float,
+) -> tuple[np.ndarray, list[dict[str, object]]]:
+    """
+    Create a human-readable persistence/change interpretation map.
+
+    Most categories are direct SCL transitions. The possible built-up/road
+    category is a conservative inference requiring vegetation -> not
+    vegetated, NDVI loss, and an increase in NDBI or BSI. It must not be
+    presented as a definitive building/road classifier.
+    """
+    interpreted_nodata = 255
+    interpreted = np.full(
+        first_scl.shape,
+        interpreted_nodata,
+        dtype=np.uint8,
+    )
+
+    invalid_classes = {
+        int(value)
+        for value in invalid_scl_classes
+    }
+    valid = (
+        base_valid_mask
+        & (first_scl != scl_nodata)
+        & (second_scl != scl_nodata)
+        & np.isin(first_scl, list(SENTINEL2_SCL_CLASSES))
+        & np.isin(second_scl, list(SENTINEL2_SCL_CLASSES))
+        & ~np.isin(first_scl, list(invalid_classes))
+        & ~np.isin(second_scl, list(invalid_classes))
+    )
+
+    interpreted[valid] = 0
+
+    stable_vegetation = valid & (first_scl == 4) & (second_scl == 4)
+    vegetation_loss = valid & (first_scl == 4) & (second_scl == 5)
+    vegetation_gain = valid & (first_scl == 5) & (second_scl == 4)
+    stable_water = valid & (first_scl == 6) & (second_scl == 6)
+    water_gain = valid & (first_scl != 6) & (second_scl == 6)
+    water_loss = valid & (first_scl == 6) & (second_scl != 6)
+    other_change = valid & (first_scl != second_scl)
+
+    interpreted[stable_vegetation] = 1
+    interpreted[vegetation_loss] = 2
+    interpreted[vegetation_gain] = 4
+    interpreted[stable_water] = 5
+    interpreted[water_gain] = 6
+    interpreted[water_loss] = 7
+
+    already_highlighted = np.isin(
+        interpreted,
+        [1, 2, 4, 5, 6, 7],
+    )
+    interpreted[other_change & ~already_highlighted] = 8
+
+    index_positions = {
+        name: position
+        for position, name in enumerate(indices)
+    }
+
+    def change_for(name: str) -> np.ndarray | None:
+        position = index_positions.get(name)
+        if position is None:
+            return None
+        values = changes[position]
+        return np.where(
+            np.isfinite(values) & ~np.isclose(values, nodata),
+            values,
+            np.nan,
+        )
+
+    ndvi_change = change_for("NDVI")
+    ndbi_change = change_for("NDBI")
+    bsi_change = change_for("BSI")
+
+    if ndvi_change is not None and (
+        ndbi_change is not None or bsi_change is not None
+    ):
+        built_signal = np.zeros(
+            first_scl.shape,
+            dtype=bool,
+        )
+
+        if ndbi_change is not None:
+            built_signal |= (
+                ndbi_change >= float(built_up_gain_threshold)
+            )
+        if bsi_change is not None:
+            built_signal |= (
+                bsi_change >= float(built_up_gain_threshold)
+            )
+
+        possible_built = (
+            vegetation_loss
+            & np.isfinite(ndvi_change)
+            & (ndvi_change <= -float(ndvi_loss_threshold))
+            & built_signal
+        )
+        interpreted[possible_built] = 3
+
+    total_valid = int(np.count_nonzero(valid))
+    records: list[dict[str, object]] = []
+
+    for class_id, metadata in SENTINEL2_INTERPRETED_CHANGE_CLASSES.items():
+        pixel_count = int(
+            np.count_nonzero(interpreted == class_id)
+        )
+        records.append(
+            {
+                "class_id": class_id,
+                "change": metadata["name"],
+                "pixels": pixel_count,
+                "percent_of_valid": (
+                    100.0 * pixel_count / total_valid
+                    if total_valid
+                    else None
+                ),
+                "area_km2": (
+                    pixel_count * pixel_area_m2 / 1_000_000.0
+                    if pixel_area_m2 is not None
+                    else None
+                ),
+                "description": metadata["description"],
+            }
+        )
+
+    return interpreted, records
+
+
+def _write_dict_rows_csv(
+    output_path: Path,
+    rows: Sequence[dict[str, object]],
+) -> Path:
+    import csv
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if not rows:
+        output_path.write_text("", encoding="utf-8")
+        return output_path
+
+    fieldnames = list(rows[0].keys())
+
+    with output_path.open(
+        "w",
+        encoding="utf-8",
+        newline="",
+    ) as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=fieldnames,
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+    return output_path
+
+
+def display_sentinel2_comparison(
+    comparison_result: dict[str, object],
+    *,
+    columns: int = 1,
+    max_preview_size: int = 700,
+    percentile_range: Sequence[float] = (2.0, 98.0),
+    show_rgb_preview: bool = True,
+    show_interpreted_changes: bool = True,
+) -> None:
+    """
+    Display first date, second date, and change for every index.
+
+    The two dates use the same display range for each index. Difference maps
+    use a symmetric range around zero. SCL is rendered categorically and is
+    compared with a changed/unchanged map instead of numeric subtraction.
+    Optional true-color previews show the original selected Sentinel-2
+    package TIFFs, and an interpreted-change card summarizes likely
+    persistence-monitoring transitions.
+    """
+    try:
+        import base64
+        import html
+        from io import BytesIO
+
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import BoundaryNorm, ListedColormap
+        from IPython.display import HTML, display
+        from rasterio.enums import Resampling
+    except ImportError as exc:
+        raise RuntimeError(
+            "Comparison previews require matplotlib and IPython in the "
+            "active notebook kernel."
+        ) from exc
+
+    first_path = Path(comparison_result["first_indices_tif"])
+    second_path = Path(comparison_result["second_indices_tif"])
+    change_path = Path(comparison_result["change_tif"])
+
+    first_date = str(comparison_result["first_date"])
+    second_date = str(comparison_result["second_date"])
+    statistics = {
+        row["index"]: row
+        for row in comparison_result.get("index_statistics", [])
+    }
+
+    plot_columns = max(1, int(columns))
+    preview_limit = max(64, int(max_preview_size))
+    lower_percentile, upper_percentile = [
+        float(value)
+        for value in percentile_range
+    ]
+
+    cards: list[str] = []
+
+    with (
+        rasterio.open(first_path) as first_src,
+        rasterio.open(second_path) as second_src,
+        rasterio.open(change_path) as change_src,
+    ):
+        if not (
+            first_src.count
+            == second_src.count
+            == change_src.count
+        ):
+            raise ValueError(
+                "The comparison index TIFFs do not have matching band counts."
+            )
+
+        scale = min(
+            1.0,
+            preview_limit
+            / max(first_src.width, first_src.height),
+        )
+        preview_width = max(
+            1,
+            int(round(first_src.width * scale)),
+        )
+        preview_height = max(
+            1,
+            int(round(first_src.height * scale)),
+        )
+
+        for band_id in range(1, first_src.count + 1):
+            index_name = (
+                first_src.descriptions[band_id - 1]
+                or f"Index {band_id}"
+            )
+
+            first_preview = first_src.read(
+                band_id,
+                out_shape=(preview_height, preview_width),
+                masked=True,
+                resampling=Resampling.bilinear,
+            )
+            second_preview = second_src.read(
+                band_id,
+                out_shape=(preview_height, preview_width),
+                masked=True,
+                resampling=Resampling.bilinear,
+            )
+            change_preview = change_src.read(
+                band_id,
+                out_shape=(preview_height, preview_width),
+                masked=True,
+                resampling=Resampling.bilinear,
+            )
+
+            first_values = np.asarray(
+                first_preview.filled(np.nan),
+                dtype=np.float32,
+            )
+            second_values = np.asarray(
+                second_preview.filled(np.nan),
+                dtype=np.float32,
+            )
+            change_values = np.asarray(
+                change_preview.filled(np.nan),
+                dtype=np.float32,
+            )
+
+            combined_values = np.concatenate(
+                [
+                    first_values[np.isfinite(first_values)],
+                    second_values[np.isfinite(second_values)],
+                ]
+            )
+
+            if combined_values.size:
+                value_min, value_max = np.percentile(
+                    combined_values,
+                    [lower_percentile, upper_percentile],
+                )
+                if np.isclose(value_min, value_max):
+                    padding = max(
+                        abs(float(value_min)) * 0.01,
+                        1e-6,
+                    )
+                    value_min -= padding
+                    value_max += padding
+            else:
+                value_min, value_max = 0.0, 1.0
+
+            finite_change = change_values[
+                np.isfinite(change_values)
+            ]
+            if finite_change.size:
+                difference_limit = float(
+                    np.percentile(
+                        np.abs(finite_change),
+                        upper_percentile,
+                    )
+                )
+                difference_limit = max(
+                    difference_limit,
+                    1e-6,
+                )
+            else:
+                difference_limit = 1.0
+
+            index_cmap = SENTINEL2_INDEX_PREVIEW_COLORMAPS.get(
+                index_name,
+                "viridis",
+            )
+
+            figure, axes = plt.subplots(
+                1,
+                3,
+                figsize=(12.0, 4.0),
+            )
+            figure.suptitle(
+                f"{band_id}. {index_name}",
+                fontsize=13,
+            )
+
+            images = [
+                axes[0].imshow(
+                    np.ma.masked_invalid(first_values),
+                    vmin=float(value_min),
+                    vmax=float(value_max),
+                    cmap=index_cmap,
+                ),
+                axes[1].imshow(
+                    np.ma.masked_invalid(second_values),
+                    vmin=float(value_min),
+                    vmax=float(value_max),
+                    cmap=index_cmap,
+                ),
+                axes[2].imshow(
+                    np.ma.masked_invalid(change_values),
+                    vmin=-difference_limit,
+                    vmax=difference_limit,
+                    cmap="RdBu_r",
+                ),
+            ]
+
+            axes[0].set_title(first_date)
+            axes[1].set_title(second_date)
+            axes[2].set_title(
+                f"Change: {second_date} - {first_date}"
+            )
+
+            for axis in axes:
+                axis.set_axis_off()
+
+            figure.colorbar(
+                images[0],
+                ax=axes[:2],
+                fraction=0.025,
+                pad=0.02,
+            )
+            figure.colorbar(
+                images[2],
+                ax=axes[2],
+                fraction=0.046,
+                pad=0.04,
+            )
+            figure.tight_layout(rect=(0, 0, 1, 0.94))
+
+            buffer = BytesIO()
+            figure.savefig(
+                buffer,
+                format="png",
+                dpi=110,
+                bbox_inches="tight",
+            )
+            plt.close(figure)
+
+            image_data = base64.b64encode(
+                buffer.getvalue()
+            ).decode("ascii")
+
+            row = statistics.get(index_name, {})
+            mean_change = row.get("mean_change")
+            persistent_percent = row.get("persistent_percent")
+
+            cards.append(
+                "<div style='border:1px solid; padding:10px; "
+                "border-radius:6px; min-width:0;'>"
+                f"<img src='data:image/png;base64,{image_data}' "
+                f"alt='{html.escape(index_name)} comparison' "
+                "style='width:100%; height:auto; display:block;'>"
+                f"<div><strong>{html.escape(index_name)}</strong></div>"
+                f"<div><strong>Mean change:</strong> "
+                f"{html.escape(str(mean_change))}</div>"
+                f"<div><strong>Persistent pixels:</strong> "
+                f"{html.escape(str(persistent_percent))}%</div>"
+                "<div><strong>Change direction:</strong> "
+                f"{html.escape(second_date)} minus "
+                f"{html.escape(first_date)}</div>"
+                "</div>"
+            )
+
+    first_scl_path = comparison_result.get("first_scl_tif")
+    second_scl_path = comparison_result.get("second_scl_tif")
+    scl_changed_path = comparison_result.get("scl_changed_tif")
+
+    if first_scl_path and second_scl_path and scl_changed_path:
+        with (
+            rasterio.open(first_scl_path) as first_scl_src,
+            rasterio.open(second_scl_path) as second_scl_src,
+            rasterio.open(scl_changed_path) as changed_src,
+        ):
+            scale = min(
+                1.0,
+                preview_limit
+                / max(first_scl_src.width, first_scl_src.height),
+            )
+            preview_width = max(
+                1,
+                int(round(first_scl_src.width * scale)),
+            )
+            preview_height = max(
+                1,
+                int(round(first_scl_src.height * scale)),
+            )
+
+            first_scl = first_scl_src.read(
+                1,
+                out_shape=(preview_height, preview_width),
+                masked=True,
+                resampling=Resampling.nearest,
+            )
+            second_scl = second_scl_src.read(
+                1,
+                out_shape=(preview_height, preview_width),
+                masked=True,
+                resampling=Resampling.nearest,
+            )
+            changed = changed_src.read(
+                1,
+                out_shape=(preview_height, preview_width),
+                masked=True,
+                resampling=Resampling.nearest,
+            )
+
+            colors = [
+                SENTINEL2_SCL_CLASSES[class_id]["color"]
+                for class_id in range(12)
+            ]
+            scl_cmap = ListedColormap(colors)
+            scl_norm = BoundaryNorm(
+                np.arange(-0.5, 12.5, 1.0),
+                scl_cmap.N,
+            )
+            changed_cmap = ListedColormap(
+                ["#d9d9d9", "#e31a1c"]
+            )
+            changed_norm = BoundaryNorm(
+                [-0.5, 0.5, 1.5],
+                changed_cmap.N,
+            )
+
+            figure, axes = plt.subplots(
+                1,
+                3,
+                figsize=(12.0, 4.0),
+            )
+            figure.suptitle(
+                "SCL categorical comparison",
+                fontsize=13,
+            )
+
+            first_image = axes[0].imshow(
+                first_scl,
+                cmap=scl_cmap,
+                norm=scl_norm,
+                interpolation="nearest",
+            )
+            axes[1].imshow(
+                second_scl,
+                cmap=scl_cmap,
+                norm=scl_norm,
+                interpolation="nearest",
+            )
+            changed_image = axes[2].imshow(
+                changed,
+                cmap=changed_cmap,
+                norm=changed_norm,
+                interpolation="nearest",
+            )
+
+            axes[0].set_title(first_date)
+            axes[1].set_title(second_date)
+            axes[2].set_title("Changed / unchanged")
+
+            for axis in axes:
+                axis.set_axis_off()
+
+            colorbar = figure.colorbar(
+                first_image,
+                ax=axes[:2],
+                ticks=list(range(12)),
+                fraction=0.025,
+                pad=0.02,
+            )
+            colorbar.ax.set_yticklabels(
+                [
+                    f"{class_id} "
+                    f"{SENTINEL2_SCL_CLASSES[class_id]['name']}"
+                    for class_id in range(12)
+                ]
+            )
+            colorbar.ax.tick_params(labelsize=6)
+            changed_colorbar = figure.colorbar(
+                changed_image,
+                ax=axes[2],
+                ticks=[0, 1],
+                fraction=0.046,
+                pad=0.04,
+            )
+            changed_colorbar.ax.set_yticklabels(
+                ["Unchanged", "Changed"]
+            )
+            figure.tight_layout(rect=(0, 0, 1, 0.94))
+
+            buffer = BytesIO()
+            figure.savefig(
+                buffer,
+                format="png",
+                dpi=110,
+                bbox_inches="tight",
+            )
+            plt.close(figure)
+
+            image_data = base64.b64encode(
+                buffer.getvalue()
+            ).decode("ascii")
+
+            transition_rows = comparison_result.get(
+                "scl_transitions",
+                [],
+            )
+            top_transitions = transition_rows[:12]
+            scl_legend_html = (
+                "<div style='margin-top:8px;'><strong>SCL classes</strong><br>"
+                + "<br>".join(
+                    (
+                        f"<span style='display:inline-block; width:11px; "
+                        f"height:11px; background:"
+                        f"{SENTINEL2_SCL_CLASSES[class_id]['color']}; "
+                        "border:1px solid #777; margin-right:5px;'></span>"
+                        f"{class_id}: "
+                        f"{html.escape(SENTINEL2_SCL_CLASSES[class_id]['name'])}"
+                    )
+                    for class_id in range(12)
+                )
+                + "</div>"
+            )
+
+            transitions_html = "<br>".join(
+                (
+                    f"{html.escape(str(row['from_class']))} → "
+                    f"{html.escape(str(row['to_class']))}: "
+                    f"{float(row['percent']):.2f}%"
+                )
+                for row in top_transitions
+            ) or "No valid SCL transitions"
+
+            cards.append(
+                "<div style='border:1px solid; padding:10px; "
+                "border-radius:6px; min-width:0;'>"
+                f"<img src='data:image/png;base64,{image_data}' "
+                "alt='SCL comparison' "
+                "style='width:100%; height:auto; display:block;'>"
+                "<div><strong>SCL comparison</strong></div>"
+                "<div>SCL is categorical; values are not subtracted.</div>"
+                f"{scl_legend_html}"
+                "<details style='margin-top:6px;'>"
+                "<summary><strong>Most common transitions</strong></summary>"
+                f"<div style='margin-top:5px;'>{transitions_html}</div>"
+                "</details>"
+                "</div>"
+            )
+
+
+    if show_rgb_preview:
+        first_source_tifs = [
+            Path(path)
+            for path in comparison_result.get("first_source_tifs", [])
+        ]
+        second_source_tifs = [
+            Path(path)
+            for path in comparison_result.get("second_source_tifs", [])
+        ]
+
+        if first_source_tifs and second_source_tifs:
+            try:
+                first_rgb_raw = _mosaic_sentinel2_rgb_preview(
+                    first_source_tifs,
+                    grid=comparison_result["grid"],
+                    max_preview_size=preview_limit,
+                )
+                second_rgb_raw = _mosaic_sentinel2_rgb_preview(
+                    second_source_tifs,
+                    grid=comparison_result["grid"],
+                    max_preview_size=preview_limit,
+                )
+                first_rgb, second_rgb = _stretch_sentinel2_rgb_pair(
+                    first_rgb_raw,
+                    second_rgb_raw,
+                )
+
+                figure, axes = plt.subplots(
+                    1,
+                    2,
+                    figsize=(10.5, 4.8),
+                )
+                figure.suptitle(
+                    "Original Sentinel-2 true-color comparison (B04/B03/B02)",
+                    fontsize=13,
+                )
+                axes[0].imshow(first_rgb)
+                axes[1].imshow(second_rgb)
+                axes[0].set_title(f"Sentinel-2 - {first_date}")
+                axes[1].set_title(f"Sentinel-2 - {second_date}")
+                for axis in axes:
+                    axis.set_axis_off()
+                figure.tight_layout(rect=(0, 0, 1, 0.94))
+
+                buffer = BytesIO()
+                figure.savefig(
+                    buffer,
+                    format="png",
+                    dpi=110,
+                    bbox_inches="tight",
+                )
+                plt.close(figure)
+                image_data = base64.b64encode(
+                    buffer.getvalue()
+                ).decode("ascii")
+
+                first_names = "<br>".join(
+                    html.escape(path.name)
+                    for path in first_source_tifs
+                )
+                second_names = "<br>".join(
+                    html.escape(path.name)
+                    for path in second_source_tifs
+                )
+                first_paths = "<br>".join(
+                    f"<code>{html.escape(str(path))}</code>"
+                    for path in first_source_tifs
+                )
+                second_paths = "<br>".join(
+                    f"<code>{html.escape(str(path))}</code>"
+                    for path in second_source_tifs
+                )
+
+                cards.append(
+                    "<div style='border:1px solid; padding:10px; "
+                    "border-radius:6px; min-width:0;'>"
+                    f"<img src='data:image/png;base64,{image_data}' "
+                    "alt='Original Sentinel-2 comparison' "
+                    "style='width:100%; height:auto; display:block;'>"
+                    "<div><strong>Original selected Sentinel-2 imagery</strong></div>"
+                    "<div style='display:grid; grid-template-columns:1fr 1fr; "
+                    "gap:12px; margin-top:6px;'>"
+                    f"<div><strong>Sentinel-2 - {html.escape(first_date)}</strong><br>"
+                    f"{first_names}</div>"
+                    f"<div><strong>Sentinel-2 - {html.escape(second_date)}</strong><br>"
+                    f"{second_names}</div>"
+                    "</div>"
+                    "<details style='margin-top:7px;'>"
+                    "<summary><strong>Exact selected TIFF paths</strong></summary>"
+                    "<div style='display:grid; grid-template-columns:1fr 1fr; "
+                    "gap:12px; margin-top:6px;'>"
+                    f"<div>{first_paths}</div><div>{second_paths}</div>"
+                    "</div></details>"
+                    "<div style='margin-top:6px;'>Both dates use one shared "
+                    "display stretch so visible brightness/color differences "
+                    "can be compared directly.</div>"
+                    "</div>"
+                )
+            except Exception as exc:
+                print(f"RGB comparison preview skipped: {exc}")
+
+    interpreted_path = comparison_result.get("interpreted_change_tif")
+    interpreted_rows = comparison_result.get(
+        "interpreted_changes",
+        [],
+    )
+
+    if (
+        show_interpreted_changes
+        and interpreted_path
+        and Path(interpreted_path).is_file()
+    ):
+        with rasterio.open(interpreted_path) as interpreted_src:
+            scale = min(
+                1.0,
+                preview_limit
+                / max(interpreted_src.width, interpreted_src.height),
+            )
+            preview_width = max(
+                1,
+                int(round(interpreted_src.width * scale)),
+            )
+            preview_height = max(
+                1,
+                int(round(interpreted_src.height * scale)),
+            )
+            interpreted_preview = interpreted_src.read(
+                1,
+                out_shape=(preview_height, preview_width),
+                masked=True,
+                resampling=Resampling.nearest,
+            )
+
+        interpreted_colors = [
+            SENTINEL2_INTERPRETED_CHANGE_CLASSES[class_id]["color"]
+            for class_id in range(9)
+        ]
+        interpreted_cmap = ListedColormap(interpreted_colors)
+        interpreted_norm = BoundaryNorm(
+            np.arange(-0.5, 9.5, 1.0),
+            interpreted_cmap.N,
+        )
+
+        figure, axis = plt.subplots(
+            1,
+            1,
+            figsize=(8.8, 5.2),
+        )
+        image = axis.imshow(
+            interpreted_preview,
+            cmap=interpreted_cmap,
+            norm=interpreted_norm,
+            interpolation="nearest",
+        )
+        axis.set_title(
+            f"Interpreted change signals: {first_date} to {second_date}"
+        )
+        axis.set_axis_off()
+        colorbar = figure.colorbar(
+            image,
+            ax=axis,
+            ticks=list(range(9)),
+            fraction=0.035,
+            pad=0.025,
+        )
+        colorbar.ax.set_yticklabels(
+            [
+                SENTINEL2_INTERPRETED_CHANGE_CLASSES[class_id]["name"]
+                for class_id in range(9)
+            ]
+        )
+        colorbar.ax.tick_params(labelsize=7)
+        figure.tight_layout()
+
+        buffer = BytesIO()
+        figure.savefig(
+            buffer,
+            format="png",
+            dpi=110,
+            bbox_inches="tight",
+        )
+        plt.close(figure)
+        image_data = base64.b64encode(
+            buffer.getvalue()
+        ).decode("ascii")
+
+        highlighted_rows = [
+            row
+            for row in interpreted_rows
+            if int(row.get("class_id", 0)) != 0
+            and int(row.get("pixels", 0)) > 0
+        ]
+        summary_rows = "".join(
+            (
+                "<tr>"
+                f"<td>{html.escape(str(row['change']))}</td>"
+                f"<td style='text-align:right;'>{int(row['pixels']):,}</td>"
+                f"<td style='text-align:right;'>"
+                f"{float(row['percent_of_valid']):.2f}%</td>"
+                f"<td style='text-align:right;'>"
+                + (
+                    f"{float(row['area_km2']):.4f}"
+                    if row.get("area_km2") is not None
+                    else "-"
+                )
+                + "</td></tr>"
+            )
+            for row in highlighted_rows
+        ) or "<tr><td colspan='4'>No highlighted changes found.</td></tr>"
+
+        cards.append(
+            "<div style='border:1px solid; padding:10px; "
+            "border-radius:6px; min-width:0;'>"
+            f"<img src='data:image/png;base64,{image_data}' "
+            "alt='Interpreted change map' "
+            "style='width:100%; height:auto; display:block;'>"
+            "<div><strong>What changed?</strong></div>"
+            "<table style='width:100%; border-collapse:collapse; margin-top:6px;'>"
+            "<thead><tr><th style='text-align:left;'>Interpretation</th>"
+            "<th>Pixels</th><th>% valid</th><th>Area km²</th></tr></thead>"
+            f"<tbody>{summary_rows}</tbody></table>"
+            "<div style='margin-top:8px;'><strong>Important:</strong> "
+            "‘Possible built-up / road development’ is an inference from "
+            "vegetation → not vegetated together with NDVI decline and "
+            "NDBI/BSI increase. SCL itself does not distinguish buildings, "
+            "roads, and bare soil, so this signal requires visual or model-based "
+            "verification.</div>"
+            "</div>"
+        )
+
+    grid_html = (
+        "<div style='max-width:100%; overflow-x:auto;'>"
+        "<div style='font-size:1.2em; font-weight:600; margin:8px 0;'>"
+        f"Sentinel-2 persistence comparison: "
+        f"{html.escape(first_date)} → {html.escape(second_date)}"
+        "</div>"
+        "<div style='margin-bottom:10px;'>"
+        "All outputs use one exact CRS, affine transform, pixel size, "
+        "width, and height. Continuous indices use bilinear alignment; "
+        "SCL uses nearest-neighbour alignment."
+        "</div>"
+        f"<div style='display:grid; grid-template-columns:repeat({plot_columns}, "
+        "minmax(420px, 1fr)); gap:14px; align-items:start;'>"
+        + "".join(cards)
+        + "</div></div>"
+    )
+
+    display(HTML(grid_html))
+
+
+def compare_sentinel2_dates(
+    root_dir: str | Path = "output/downloads",
+    *,
+    first_date: DateValue,
+    second_date: DateValue,
+    first_tifs: Sequence[str | Path] | None = None,
+    second_tifs: Sequence[str | Path] | None = None,
+    indices: Sequence[str] = DEFAULT_SENTINEL2_INDICES,
+    output_dir: str | Path | None = None,
+    reference: str = "first",
+    target_resolution: float | Sequence[float] | None = None,
+    reflectance_scale: float | str = "auto",
+    nodata: float = -9999.0,
+    use_scl_mask: bool = True,
+    invalid_scl_classes: Sequence[int] = (
+        0,
+        1,
+        3,
+        8,
+        9,
+        10,
+        11,
+    ),
+    change_thresholds: dict[str, float] | None = None,
+    show_preview: bool = True,
+    show_rgb_preview: bool = True,
+    show_interpreted_changes: bool = True,
+    interpret_changes: bool = True,
+    interpretation_thresholds: dict[str, float] | None = None,
+    preview_columns: int = 1,
+    preview_max_size: int = 700,
+    keep_intermediate: bool = False,
+    max_pixels: int = 40_000_000,
+) -> dict[str, object]:
+    """
+    Compare two Sentinel-2 acquisitions for persistence/change monitoring.
+
+    Processing steps:
+      1. Find every COMBINED package for each date.
+      2. Calculate the same requested indices for every granule.
+      3. Mosaic all granules for each date.
+      4. Build one exact common grid and align both dates to it.
+      5. Align continuous indices with bilinear resampling.
+      6. Align SCL with nearest-neighbour resampling.
+      7. Optionally reject clouds/shadows/no-data using SCL in both dates.
+      8. Calculate ``second_date - first_date`` for every index.
+      9. Produce SCL changed/unchanged and transition statistics.
+      10. Produce original RGB previews and a human-readable interpreted
+          change map, including possible vegetation-to-built/road signals.
+    """
+    import shutil
+
+    normalized_first_date = _normalize_date(first_date)
+    normalized_second_date = _normalize_date(second_date)
+
+    if normalized_first_date == normalized_second_date:
+        raise ValueError(
+            "first_date and second_date must be different."
+        )
+
+    requested_indices = _normalize_sentinel2_indices(indices)
+
+    explicit_first = _normalize_stack_paths(first_tifs)
+    explicit_second = _normalize_stack_paths(second_tifs)
+
+    first_stacks = (
+        explicit_first
+        if explicit_first is not None
+        else find_sentinel2_stacks(
+            root_dir,
+            date_hint=normalized_first_date,
+            indices=requested_indices,
+            require_scl=False,
+        )
+    )
+    second_stacks = (
+        explicit_second
+        if explicit_second is not None
+        else find_sentinel2_stacks(
+            root_dir,
+            date_hint=normalized_second_date,
+            indices=requested_indices,
+            require_scl=False,
+        )
+    )
+
+    package_root = _resolve_sentinel2_packages_dir(root_dir)
+    comparison_dir = (
+        Path(output_dir).expanduser().resolve()
+        if output_dir is not None
+        else (
+            package_root
+            / "comparisons"
+            / f"{normalized_first_date}_to_{normalized_second_date}"
+        )
+    )
+    comparison_dir.mkdir(parents=True, exist_ok=True)
+
+    intermediate_dir = comparison_dir / "_intermediate"
+
+    first_index_tiffs = _create_index_tiffs_for_stacks(
+        first_stacks,
+        date_value=normalized_first_date,
+        indices=requested_indices,
+        output_dir=intermediate_dir / normalized_first_date,
+        reflectance_scale=reflectance_scale,
+        nodata=nodata,
+    )
+    second_index_tiffs = _create_index_tiffs_for_stacks(
+        second_stacks,
+        date_value=normalized_second_date,
+        indices=requested_indices,
+        output_dir=intermediate_dir / normalized_second_date,
+        reflectance_scale=reflectance_scale,
+        nodata=nodata,
+    )
+
+    grid = _build_sentinel2_comparison_grid(
+        first_stacks,
+        second_stacks,
+        reference=reference,
+        target_resolution=target_resolution,
+        max_pixels=max_pixels,
+    )
+
+    first_indices = _mosaic_continuous_tiffs(
+        first_index_tiffs,
+        indices=requested_indices,
+        grid=grid,
+        nodata=nodata,
+    )
+    second_indices = _mosaic_continuous_tiffs(
+        second_index_tiffs,
+        indices=requested_indices,
+        grid=grid,
+        nodata=nodata,
+    )
+
+    scl_nodata = 255
+    first_scl = _mosaic_scl_stacks(
+        first_stacks,
+        grid=grid,
+        scl_nodata=scl_nodata,
+    )
+    second_scl = _mosaic_scl_stacks(
+        second_stacks,
+        grid=grid,
+        scl_nodata=scl_nodata,
+    )
+
+    thresholds = dict(DEFAULT_SENTINEL2_CHANGE_THRESHOLDS)
+    if change_thresholds:
+        for name, value in change_thresholds.items():
+            canonical = (
+                "CIrededge"
+                if str(name).lower() == "cirededge"
+                else str(name).upper()
+            )
+            if canonical not in INDEX_METADATA:
+                raise ValueError(
+                    f"Unsupported change threshold index: {name}"
+                )
+            thresholds[canonical] = float(value)
+
+    invalid_classes = {
+        int(value)
+        for value in invalid_scl_classes
+    }
+
+    quality_mask = np.ones(
+        (int(grid["height"]), int(grid["width"])),
+        dtype=bool,
+    )
+    scl_mask_applied = False
+
+    if use_scl_mask:
+        if first_scl is not None and second_scl is not None:
+            quality_mask = (
+                (first_scl != scl_nodata)
+                & (second_scl != scl_nodata)
+                & ~np.isin(
+                    first_scl,
+                    list(invalid_classes),
+                )
+                & ~np.isin(
+                    second_scl,
+                    list(invalid_classes),
+                )
+            )
+            scl_mask_applied = True
+        else:
+            print(
+                "Warning: SCL masking was requested, but SCL was not "
+                "available for both dates. Index differences will use only "
+                "raster validity masks."
+            )
+
+    changes = np.full_like(
+        first_indices,
+        nodata,
+        dtype=np.float32,
+    )
+    all_valid_mask = quality_mask.copy()
+    statistics: list[dict[str, object]] = []
+    pixel_area_m2 = _comparison_pixel_area_m2(grid)
+
+    for index_position, index_name in enumerate(requested_indices):
+        first_values = first_indices[index_position]
+        second_values = second_indices[index_position]
+
+        valid = (
+            quality_mask
+            & np.isfinite(first_values)
+            & np.isfinite(second_values)
+            & ~np.isclose(first_values, nodata)
+            & ~np.isclose(second_values, nodata)
+        )
+
+        all_valid_mask &= valid
+        changes[index_position, valid] = (
+            second_values[valid] - first_values[valid]
+        )
+
+        statistics.append(
+            _calculate_index_change_statistics(
+                first_values,
+                second_values,
+                changes[index_position],
+                index_name=index_name,
+                nodata=nodata,
+                threshold=thresholds.get(index_name, 0.05),
+                pixel_area_m2=pixel_area_m2,
+            )
+        )
+
+    tags = {
+        "first_date": normalized_first_date,
+        "second_date": normalized_second_date,
+        "reference_grid": str(grid["reference"]),
+        "comparison_direction": (
+            f"{normalized_second_date} - {normalized_first_date}"
+        ),
+        "scl_mask_applied": str(scl_mask_applied),
+    }
+
+    first_indices_path = _write_comparison_multiband_tif(
+        comparison_dir
+        / f"indices_{normalized_first_date}_aligned.tif",
+        first_indices,
+        band_names=requested_indices,
+        grid=grid,
+        nodata=nodata,
+        tags={
+            **tags,
+            "acquisition_date": normalized_first_date,
+        },
+    )
+    second_indices_path = _write_comparison_multiband_tif(
+        comparison_dir
+        / f"indices_{normalized_second_date}_aligned.tif",
+        second_indices,
+        band_names=requested_indices,
+        grid=grid,
+        nodata=nodata,
+        tags={
+            **tags,
+            "acquisition_date": normalized_second_date,
+        },
+    )
+    change_path = _write_comparison_multiband_tif(
+        comparison_dir
+        / (
+            f"index_changes_{normalized_first_date}_to_"
+            f"{normalized_second_date}.tif"
+        ),
+        changes,
+        band_names=[
+            f"{name}_CHANGE"
+            for name in requested_indices
+        ],
+        grid=grid,
+        nodata=nodata,
+        tags=tags,
+    )
+
+    valid_mask_path = _write_comparison_uint8_tif(
+        comparison_dir / "valid_comparison_mask.tif",
+        all_valid_mask.astype(np.uint8),
+        description="VALID_COMPARISON_MASK",
+        grid=grid,
+        nodata=255,
+        tags=tags,
+    )
+
+    first_scl_path: Path | None = None
+    second_scl_path: Path | None = None
+    scl_changed_path: Path | None = None
+    scl_transitions: list[dict[str, object]] = []
+
+    if first_scl is not None and second_scl is not None:
+        first_scl_path = _write_comparison_uint8_tif(
+            comparison_dir
+            / f"scl_{normalized_first_date}_aligned.tif",
+            first_scl,
+            description="SCL",
+            grid=grid,
+            nodata=scl_nodata,
+            tags={
+                **tags,
+                "acquisition_date": normalized_first_date,
+            },
+        )
+        second_scl_path = _write_comparison_uint8_tif(
+            comparison_dir
+            / f"scl_{normalized_second_date}_aligned.tif",
+            second_scl,
+            description="SCL",
+            grid=grid,
+            nodata=scl_nodata,
+            tags={
+                **tags,
+                "acquisition_date": normalized_second_date,
+            },
+        )
+
+        scl_valid = (
+            (first_scl != scl_nodata)
+            & (second_scl != scl_nodata)
+        )
+        scl_changed = np.full(
+            first_scl.shape,
+            scl_nodata,
+            dtype=np.uint8,
+        )
+        scl_changed[scl_valid] = (
+            first_scl[scl_valid]
+            != second_scl[scl_valid]
+        ).astype(np.uint8)
+
+        scl_changed_path = _write_comparison_uint8_tif(
+            comparison_dir / "scl_changed.tif",
+            scl_changed,
+            description="SCL_CHANGED",
+            grid=grid,
+            nodata=scl_nodata,
+            tags=tags,
+        )
+
+        scl_transitions = _calculate_scl_transitions(
+            first_scl,
+            second_scl,
+            scl_nodata=scl_nodata,
+            pixel_area_m2=pixel_area_m2,
+        )
+
+
+    interpreted_change_path: Path | None = None
+    interpreted_changes: list[dict[str, object]] = []
+
+    interpretation_values = dict(
+        DEFAULT_SENTINEL2_INTERPRETATION_THRESHOLDS
+    )
+    if interpretation_thresholds:
+        for key, value in interpretation_thresholds.items():
+            normalized_key = str(key).strip().lower()
+            if normalized_key not in interpretation_values:
+                raise ValueError(
+                    "Unsupported interpretation threshold: "
+                    f"{key}. Valid keys: "
+                    + ", ".join(sorted(interpretation_values))
+                )
+            interpretation_values[normalized_key] = float(value)
+
+    if (
+        interpret_changes
+        and first_scl is not None
+        and second_scl is not None
+    ):
+        interpreted_change_map, interpreted_changes = (
+            _interpret_sentinel2_changes(
+                first_scl,
+                second_scl,
+                changes,
+                indices=requested_indices,
+                base_valid_mask=all_valid_mask,
+                invalid_scl_classes=invalid_classes,
+                nodata=nodata,
+                scl_nodata=scl_nodata,
+                pixel_area_m2=pixel_area_m2,
+                ndvi_loss_threshold=interpretation_values["ndvi_loss"],
+                built_up_gain_threshold=interpretation_values["built_up_gain"],
+            )
+        )
+
+        interpreted_change_path = _write_comparison_uint8_tif(
+            comparison_dir / "interpreted_change_map.tif",
+            interpreted_change_map,
+            description="INTERPRETED_CHANGE_CLASS",
+            grid=grid,
+            nodata=255,
+            tags={
+                **tags,
+                "interpretation_note": (
+                    "Possible built-up/road is an inference from SCL + "
+                    "NDVI + NDBI/BSI, not a definitive classifier."
+                ),
+            },
+        )
+
+    stats_csv_path = _write_dict_rows_csv(
+        comparison_dir / "index_change_statistics.csv",
+        statistics,
+    )
+    transitions_csv_path = _write_dict_rows_csv(
+        comparison_dir / "scl_transition_matrix.csv",
+        scl_transitions,
+    )
+    interpreted_csv_path = _write_dict_rows_csv(
+        comparison_dir / "interpreted_change_summary.csv",
+        interpreted_changes,
+    )
+
+    metadata_path = comparison_dir / "comparison_metadata.json"
+    metadata = {
+        "first_date": normalized_first_date,
+        "second_date": normalized_second_date,
+        "comparison_direction": (
+            f"{normalized_second_date} - {normalized_first_date}"
+        ),
+        "first_source_tifs": [
+            str(path)
+            for path in first_stacks
+        ],
+        "second_source_tifs": [
+            str(path)
+            for path in second_stacks
+        ],
+        "indices": requested_indices,
+        "reference": str(grid["reference"]),
+        "grid": {
+            "crs": str(grid["crs"]),
+            "transform": [
+                float(value)
+                for value in grid["transform"]
+            ],
+            "width": int(grid["width"]),
+            "height": int(grid["height"]),
+            "bounds": [
+                float(value)
+                for value in grid["bounds"]
+            ],
+            "resolution": [
+                float(value)
+                for value in grid["resolution"]
+            ],
+            "pixel_count": int(grid["pixel_count"]),
+        },
+        "resampling": {
+            "indices": "bilinear",
+            "scl": "nearest",
+        },
+        "scl_mask": {
+            "requested": bool(use_scl_mask),
+            "applied": bool(scl_mask_applied),
+            "invalid_classes": sorted(invalid_classes),
+        },
+        "outputs": {
+            "first_indices_tif": str(first_indices_path),
+            "second_indices_tif": str(second_indices_path),
+            "change_tif": str(change_path),
+            "valid_comparison_mask_tif": str(valid_mask_path),
+            "first_scl_tif": (
+                str(first_scl_path)
+                if first_scl_path is not None
+                else None
+            ),
+            "second_scl_tif": (
+                str(second_scl_path)
+                if second_scl_path is not None
+                else None
+            ),
+            "scl_changed_tif": (
+                str(scl_changed_path)
+                if scl_changed_path is not None
+                else None
+            ),
+            "index_statistics_csv": str(stats_csv_path),
+            "scl_transitions_csv": str(transitions_csv_path),
+            "interpreted_change_tif": (
+                str(interpreted_change_path)
+                if interpreted_change_path is not None
+                else None
+            ),
+            "interpreted_change_summary_csv": str(interpreted_csv_path),
+        },
+        "index_statistics": statistics,
+        "scl_transitions": scl_transitions,
+        "interpreted_changes": interpreted_changes,
+        "interpretation_thresholds": interpretation_values,
+        "interpretation_caution": (
+            "Possible built-up/road development is an inference from "
+            "SCL and spectral-index changes, not a definitive object "
+            "classification. Buildings, roads, and bare soil require "
+            "additional validation."
+        ),
+    }
+    metadata_path.write_text(
+        json.dumps(
+            metadata,
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    result: dict[str, object] = {
+        "first_date": normalized_first_date,
+        "second_date": normalized_second_date,
+        "first_source_tifs": first_stacks,
+        "second_source_tifs": second_stacks,
+        "comparison_dir": comparison_dir,
+        "first_indices_tif": first_indices_path,
+        "second_indices_tif": second_indices_path,
+        "change_tif": change_path,
+        "valid_comparison_mask_tif": valid_mask_path,
+        "first_scl_tif": first_scl_path,
+        "second_scl_tif": second_scl_path,
+        "scl_changed_tif": scl_changed_path,
+        "index_statistics_csv": stats_csv_path,
+        "scl_transitions_csv": transitions_csv_path,
+        "interpreted_change_tif": interpreted_change_path,
+        "interpreted_change_summary_csv": interpreted_csv_path,
+        "metadata_json": metadata_path,
+        "index_statistics": statistics,
+        "scl_transitions": scl_transitions,
+        "interpreted_changes": interpreted_changes,
+        "interpretation_thresholds": interpretation_values,
+        "grid": grid,
+        "scl_mask_applied": scl_mask_applied,
+    }
+
+    if not keep_intermediate:
+        shutil.rmtree(
+            intermediate_dir,
+            ignore_errors=True,
+        )
+
+    print("\nSentinel-2 persistence comparison created")
+    print("-----------------------------------------")
+    print(f"First date:       {normalized_first_date}")
+    print(f"Second date:      {normalized_second_date}")
+    print(
+        "Exact grid:       "
+        f"{grid['width']} x {grid['height']}, "
+        f"CRS {grid['crs']}, "
+        f"resolution {grid['resolution']}"
+    )
+    print(f"Change direction: {normalized_second_date} - {normalized_first_date}")
+    print(f"SCL mask applied: {scl_mask_applied}")
+    print(f"Output directory: {comparison_dir}")
+
+    if show_preview:
+        display_sentinel2_comparison(
+            result,
+            columns=preview_columns,
+            max_preview_size=preview_max_size,
+            show_rgb_preview=show_rgb_preview,
+            show_interpreted_changes=show_interpreted_changes,
+        )
+
+    return result
 
 def get_s1(
     bbox: BBox,
@@ -1651,10 +4622,19 @@ def get_ALL(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
 
 __all__ = [
     "DEFAULT_SENTINEL2_INDICES",
+    "SENTINEL2_INDEX_PREVIEW_COLORMAPS",
+    "SENTINEL2_SCL_CLASSES",
+    "DEFAULT_SENTINEL2_CHANGE_THRESHOLDS",
+    "SENTINEL2_INTERPRETED_CHANGE_CLASSES",
+    "DEFAULT_SENTINEL2_INTERPRETATION_THRESHOLDS",
     "INDEX_METADATA",
     "find_sentinel2_stack",
+    "display_sentinel2_indices",
     "calculate_sentinel2_indices",
     "create_sentinel2_indices",
+    "find_sentinel2_stacks",
+    "display_sentinel2_comparison",
+    "compare_sentinel2_dates",
     "search_available_dates",
     "check_downloaded",
     "get_s1",

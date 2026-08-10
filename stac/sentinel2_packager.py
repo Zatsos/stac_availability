@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,7 @@ SENTINEL2_L2A_BANDS = [
 
 MASK_OR_CLASS_BANDS = {
     "SCL",
+    "CLOUD_PROBABILITY",
     "VALID_DATA_MASK",
 }
 
@@ -349,6 +351,10 @@ def default_source_nodata_for_band(
     band = band.upper()
 
     if band.startswith("MSK_"):
+        return None
+
+    if band == "CLOUD_PROBABILITY":
+        # 0 means 0% cloud probability and is a valid pixel value.
         return None
 
     if band == "SCL":
@@ -695,9 +701,12 @@ SENTINEL2_COMBINED_BAND_SOURCES = [
     {"output_name": "B10_L1C", "source_collection": "sentinel-2-l1c", "source_band": "B10"},
     {"output_name": "B11", "source_collection": "sentinel-2-l2a", "source_band": "B11"},
     {"output_name": "B12", "source_collection": "sentinel-2-l2a", "source_band": "B12"},
-    {"output_name": "AOT", "source_collection": "sentinel-2-l2a", "source_band": "AOT"},
-    {"output_name": "WVP", "source_collection": "sentinel-2-l2a", "source_band": "WVP"},
     {"output_name": "SCL", "source_collection": "sentinel-2-l2a", "source_band": "SCL"},
+    {
+        "output_name": "CLOUD_PROBABILITY",
+        "source_collection": "sentinel-2-l2a",
+        "source_band": "CLOUD_PROBABILITY",
+    },
 ]
 
 
@@ -777,6 +786,206 @@ def first_band_file(
         return None
 
     return files[0]
+
+
+
+def first_cloud_probability_file(
+    product_dir: Path | None,
+) -> Path | None:
+    """
+    Return the retained L2A 20 m cloud-probability raster.
+
+    Expected clipped filename:
+        MSK_CLDPRB_20m_clipped.tif
+    """
+    if product_dir is None or not product_dir.exists():
+        return None
+
+    candidates = []
+
+    for path in product_dir.rglob("*"):
+        if not is_clipped_geotiff(path):
+            continue
+
+        stem = clipped_stem_without_suffix(path).upper()
+        if "MSK_CLDPRB_20M" in stem:
+            candidates.append(path)
+
+    if not candidates:
+        return None
+
+    return sorted(candidates, key=lambda path: str(path).lower())[0]
+
+
+def _source_metadata_files(
+    product_dir: Path | None,
+) -> list[Path]:
+    """
+    Return XML metadata plus manifest.safe from one downloaded product.
+
+    manifest.safe is XML content even though its filename does not end in .xml.
+    """
+    if product_dir is None or not product_dir.exists():
+        return []
+
+    files = [
+        path
+        for path in product_dir.rglob("*")
+        if (
+            path.is_file()
+            and (
+                path.suffix.lower() == ".xml"
+                or path.name.lower() == "manifest.safe"
+            )
+        )
+    ]
+
+    return sorted(files, key=lambda path: str(path).lower())
+
+
+def _clip_metadata_files(
+    product_dir: Path | None,
+) -> list[Path]:
+    if product_dir is None or not product_dir.exists():
+        return []
+
+    return sorted(
+        [
+            path
+            for path in product_dir.rglob("clip_metadata.json")
+            if path.is_file()
+        ],
+        key=lambda path: str(path).lower(),
+    )
+
+
+def _load_clip_metadata_bundle(
+    sources: list[tuple[str, Path | None]],
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+
+    for collection, product_dir in sources:
+        for metadata_path in _clip_metadata_files(product_dir):
+            try:
+                content = json.loads(
+                    metadata_path.read_text(encoding="utf-8")
+                )
+                error = None
+            except Exception as exc:
+                content = None
+                error = str(exc)
+
+            records.append(
+                {
+                    "collection": collection,
+                    "source_file": str(metadata_path),
+                    "content": content,
+                    "error": error,
+                }
+            )
+
+    return records
+
+
+def write_merged_source_metadata_xml(
+    output_path: Path,
+    *,
+    date: str,
+    tile: str | None,
+    sources: list[tuple[str, Path | None]],
+    clip_metadata_records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Merge every downloaded source XML document into one package-side XML.
+
+    Original XML roots are nested without flattening their structure.
+    clip_metadata.json records are embedded as JSON text so the package remains
+    self-contained after intermediate L1C/L2A folders are removed.
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    root = ET.Element(
+        "Sentinel2CombinedMetadataBundle",
+        {
+            "date": date,
+            "tile": tile or "TUNKNOWN",
+        },
+    )
+
+    xml_container = ET.SubElement(root, "SourceXmlDocuments")
+    merged_xml_count = 0
+    unparsed_xml_count = 0
+
+    for collection, product_dir in sources:
+        for metadata_path in _source_metadata_files(product_dir):
+            relative_path = (
+                str(metadata_path.relative_to(product_dir))
+                if product_dir is not None
+                else metadata_path.name
+            )
+
+            wrapper = ET.SubElement(
+                xml_container,
+                "SourceDocument",
+                {
+                    "collection": collection,
+                    "relative_path": relative_path,
+                    "source_file": str(metadata_path),
+                },
+            )
+
+            try:
+                parsed_root = ET.parse(metadata_path).getroot()
+                wrapper.append(parsed_root)
+                merged_xml_count += 1
+            except Exception as exc:
+                wrapper.set("parse_error", str(exc))
+                raw_text = ET.SubElement(wrapper, "RawText")
+                raw_text.text = metadata_path.read_text(
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                unparsed_xml_count += 1
+
+    clip_container = ET.SubElement(root, "ClipMetadataJsonDocuments")
+
+    for record in clip_metadata_records:
+        clip_node = ET.SubElement(
+            clip_container,
+            "ClipMetadataJson",
+            {
+                "collection": str(record.get("collection", "")),
+                "source_file": str(record.get("source_file", "")),
+            },
+        )
+
+        if record.get("error"):
+            clip_node.set("read_error", str(record["error"]))
+
+        clip_node.text = json.dumps(
+            record.get("content"),
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    tree = ET.ElementTree(root)
+    try:
+        ET.indent(tree, space="  ")
+    except AttributeError:
+        pass
+
+    tree.write(
+        output_path,
+        encoding="utf-8",
+        xml_declaration=True,
+    )
+
+    return {
+        "output_xml": str(output_path),
+        "merged_xml_documents": merged_xml_count,
+        "unparsed_xml_documents": unparsed_xml_count,
+        "clip_metadata_json_documents": len(clip_metadata_records),
+    }
 
 
 def combined_output_base_name(
@@ -862,10 +1071,15 @@ def package_sentinel2_combined_product(
         else:
             source_product_dir = None
 
-        source_file = first_band_file(
-            product_dir=source_product_dir,
-            band=source_band,
-        )
+        if source_band == "CLOUD_PROBABILITY":
+            source_file = first_cloud_probability_file(
+                product_dir=source_product_dir,
+            )
+        else:
+            source_file = first_band_file(
+                product_dir=source_product_dir,
+                band=source_band,
+            )
 
         if source_file is None:
             missing_bands.append(output_name)
@@ -948,11 +1162,36 @@ def package_sentinel2_combined_product(
         "notes": [
             "This is a virtual Sentinel-2 package made from L2A plus B10 from matching L1C.",
             "B10_L1C is kept explicitly named because it comes from L1C/top-of-atmosphere data.",
+"CLOUD_PROBABILITY comes from the retained L2A MSK_CLDPRB_20m per-pixel mask.",
+"AOT and WVP are not retained in the minimal COMBINED package because the current downstream workflows do not consume them.",
             "All layers are resampled with nearest-neighbour to avoid interpolated/fake values.",
             "Lower-resolution bands are aligned to the target 10 m grid, but no real higher-resolution information is created.",
             "No cross-tile mosaicking is performed here; mosaicking is left to the later PostGIS stage.",
         ],
     }
+
+    metadata_sources = [
+        ("sentinel-2-l2a", l2a_product_dir),
+        ("sentinel-2-l1c", l1c_product_dir),
+    ]
+    clip_metadata_records = _load_clip_metadata_bundle(
+        metadata_sources
+    )
+
+    merged_xml_path = (
+        output_root
+        / f"{base_name}_source_metadata.xml"
+    )
+    merged_xml_summary = write_merged_source_metadata_xml(
+        merged_xml_path,
+        date=date,
+        tile=tile,
+        sources=metadata_sources,
+        clip_metadata_records=clip_metadata_records,
+    )
+
+    metadata["source_clip_metadata"] = clip_metadata_records
+    metadata["merged_source_metadata"] = merged_xml_summary
 
     written_tif = write_multiband_geotiff(
         output_path=output_tif_path,
@@ -977,6 +1216,9 @@ def package_sentinel2_combined_product(
         "l1c_product_dir": str(l1c_product_dir) if l1c_product_dir else None,
         "output_tif": str(written_tif),
         "output_metadata": str(written_json),
+        "output_merged_metadata_xml": str(merged_xml_path),
+        "merged_xml_documents": merged_xml_summary["merged_xml_documents"],
+        "clip_metadata_json_documents": merged_xml_summary["clip_metadata_json_documents"],
         "band_count": len(output_band_names),
         "bands": output_band_names,
         "missing_bands": missing_bands,

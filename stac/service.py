@@ -1,5 +1,6 @@
 from __future__ import annotations
 import queue
+import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from stac.config import (
     SENTINEL_2_NATIVE_10M_BANDS,
     SENTINEL_2_NATIVE_20M_BANDS,
     SENTINEL_2_NATIVE_60M_BANDS,
+    SENTINEL_2_COMBINED_L2A_ASSETS,
 )
 from stac.download_journal import DownloadJournal
 from stac.s3_client import create_cdse_s3_client
@@ -457,6 +459,115 @@ def _dates_from_manifest(result: dict[str, Any]) -> list[str]:
     return sorted(dates)
 
 
+
+
+def _prune_empty_dirs_up_to(
+    start_dir: Path,
+    stop_dir: Path,
+) -> None:
+    """Remove empty parents after cleanup; stop_dir itself is never deleted."""
+    current = start_dir.resolve()
+    stop = stop_dir.resolve()
+
+    while current != stop:
+        try:
+            current.rmdir()
+        except OSError:
+            break
+
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+
+
+def _cleanup_packaged_sentinel2_sources(
+    package_result: dict[str, Any],
+    *,
+    output_dir: str | Path,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """
+    Delete intermediate L1C/L2A product folders only after a complete package
+    and its metadata sidecars have been verified on disk.
+
+    Incomplete/failed packages intentionally retain their source folders.
+    """
+    downloads_root = Path(output_dir).resolve()
+
+    deleted_dirs: list[str] = []
+    skipped_packages: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+
+    for package in package_result.get("packages", []):
+        output_tif = Path(str(package.get("output_tif") or ""))
+        output_json = Path(str(package.get("output_metadata") or ""))
+        output_xml = Path(str(package.get("output_merged_metadata_xml") or ""))
+        missing_bands = list(package.get("missing_bands") or [])
+
+        verification_errors: list[str] = []
+        if missing_bands:
+            verification_errors.append(
+                "missing package bands: " + ", ".join(missing_bands)
+            )
+
+        for label, path in (
+            ("package TIFF", output_tif),
+            ("package JSON", output_json),
+            ("merged metadata XML", output_xml),
+        ):
+            if not path.is_file():
+                verification_errors.append(f"{label} not found: {path}")
+
+        if verification_errors:
+            skipped_packages.append(
+                {
+                    "tile": package.get("tile"),
+                    "reasons": verification_errors,
+                }
+            )
+            continue
+
+        for raw_source_dir in (
+            package.get("l2a_product_dir"),
+            package.get("l1c_product_dir"),
+        ):
+            if not raw_source_dir:
+                continue
+
+            source_dir = Path(str(raw_source_dir))
+            try:
+                if source_dir.exists():
+                    shutil.rmtree(source_dir)
+                    deleted_dirs.append(str(source_dir))
+                    _prune_empty_dirs_up_to(
+                        source_dir.parent,
+                        downloads_root,
+                    )
+            except Exception as exc:
+                failures.append(
+                    {
+                        "tile": package.get("tile"),
+                        "source_dir": str(source_dir),
+                        "error": str(exc),
+                    }
+                )
+
+    if verbose:
+        print(
+            "  Sentinel-2 source cleanup: "
+            f"{len(deleted_dirs)} product folder(s) deleted, "
+            f"{len(skipped_packages)} package(s) retained for safety, "
+            f"{len(failures)} cleanup failure(s)"
+        )
+
+    return {
+        "deleted_product_dirs": deleted_dirs,
+        "deleted_product_dir_count": len(deleted_dirs),
+        "skipped_packages": skipped_packages,
+        "cleanup_failures": failures,
+    }
+
 def _download_virtual_sentinel2_package_from_s3(
     bbox: list[float],
     start_date: str,
@@ -489,7 +600,7 @@ def _download_virtual_sentinel2_package_from_s3(
         start_date=start_date,
         end_date=end_date,
         collections=["sentinel-2-l2a"],
-        requested_assets=None,
+        requested_assets=SENTINEL_2_COMBINED_L2A_ASSETS,
         output_dir=output_dir,
         dry_run=dry_run,
         overwrite=overwrite,
@@ -530,7 +641,7 @@ def _download_virtual_sentinel2_package_from_s3(
             "end_date": end_date,
             "collections": ["sentinel-2"],
             "virtual_collections": ["sentinel-2-l2a", "sentinel-2-l1c"],
-            "l2a_requested_assets": [],
+            "l2a_requested_assets": list(SENTINEL_2_COMBINED_L2A_ASSETS),
             "l1c_requested_assets": ["B10"],
             "output_dir": output_dir,
             "dry_run": dry_run,
@@ -598,6 +709,7 @@ def _download_virtual_sentinel2_package_from_s3(
         "netcdf_geotiff_counts": {},
         "package_results": [],
         "package_counts": {},
+        "source_cleanup": [],
     }
 
     if dry_run or not package_bands:
@@ -621,6 +733,18 @@ def _download_virtual_sentinel2_package_from_s3(
                 verbose=verbose,
             )
             package_results.append(package_result)
+
+            cleanup_result = _cleanup_packaged_sentinel2_sources(
+                package_result,
+                output_dir=output_dir,
+                verbose=verbose,
+            )
+            result["source_cleanup"].append(
+                {
+                    "date": package_date,
+                    **cleanup_result,
+                }
+            )
 
         except Exception as exc:
             package_results.append(
@@ -646,6 +770,18 @@ def _download_virtual_sentinel2_package_from_s3(
         "failed_packages": sum(
             row.get("failed", 0)
             for row in package_results
+        ),
+        "source_product_dirs_deleted": sum(
+            row.get("deleted_product_dir_count", 0)
+            for row in result.get("source_cleanup", [])
+        ),
+        "source_cleanup_failures": sum(
+            len(row.get("cleanup_failures", []))
+            for row in result.get("source_cleanup", [])
+        ),
+        "source_packages_retained_for_safety": sum(
+            len(row.get("skipped_packages", []))
+            for row in result.get("source_cleanup", [])
         ),
     }
 

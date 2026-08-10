@@ -128,6 +128,9 @@ def convert_one_download_result(
             "download_status": result.get("status"),
             "input_path": result.get("output_path"),
             "asset_name": result.get("asset_name"),
+            "collection": result.get("collection"),
+            "date": result.get("date"),
+            "item_id": result.get("item_id"),
             "error": result.get("error"),
         }
 
@@ -138,6 +141,9 @@ def convert_one_download_result(
             "status": "skipped_not_jp2",
             "input_path": input_path,
             "asset_name": result.get("asset_name"),
+            "collection": result.get("collection"),
+            "date": result.get("date"),
+            "item_id": result.get("item_id"),
         }
 
     if is_geotiff_file(input_path):
@@ -158,6 +164,9 @@ def convert_one_download_result(
             "status": "skipped_not_jp2",
             "input_path": input_path,
             "asset_name": result.get("asset_name"),
+            "collection": result.get("collection"),
+            "date": result.get("date"),
+            "item_id": result.get("item_id"),
         }
 
     output_path = build_geotiff_output_path(input_path)
