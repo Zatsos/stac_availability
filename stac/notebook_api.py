@@ -254,6 +254,9 @@ def _run_download(
     overwrite: bool,
     dry_run: bool,
     verbose: bool,
+    preferred_l2a_item_id: str | None = None,
+    single_largest_item: bool = False,
+    sentinel2_target_grid: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     normalized_bbox = _normalize_bbox(bbox)
     normalized_date = _normalize_date(date)
@@ -280,6 +283,9 @@ def _run_download(
         verbose=verbose,
         package_bands=package,
         max_workers=workers,
+        preferred_l2a_item_id=preferred_l2a_item_id,
+        single_largest_item=single_largest_item,
+        sentinel2_target_grid=sentinel2_target_grid,
     )
 
     _print_result_summary(label, result)
@@ -1507,70 +1513,336 @@ def display_sentinel2_indices(
 
     display(HTML(grid_html))
 
+
+def _sanitize_png_prefix(value: str) -> str:
+    """Return a filesystem-safe filename prefix for derived PNG outputs."""
+    token = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value).strip()).strip("_")
+    return f"{token}_" if token else ""
+
+
+def _index_png_display_range(
+    values: np.ndarray,
+    *,
+    nodata: float,
+    percentile_range: Sequence[float] = (2.0, 98.0),
+) -> tuple[float, float]:
+    valid = (
+        np.isfinite(values)
+        & ~np.isclose(values, float(nodata))
+    )
+    if not np.any(valid):
+        return 0.0, 1.0
+
+    finite = values[valid].astype(np.float32, copy=False)
+    lower, upper = [float(value) for value in percentile_range]
+    vmin, vmax = np.percentile(finite, [lower, upper])
+    if not np.isfinite(vmin) or not np.isfinite(vmax):
+        vmin = float(np.nanmin(finite))
+        vmax = float(np.nanmax(finite))
+    if np.isclose(vmin, vmax):
+        padding = max(abs(float(vmin)) * 0.01, 1e-6)
+        vmin -= padding
+        vmax += padding
+    return float(vmin), float(vmax)
+
+
+def _write_float_png(
+    output_path: str | Path,
+    values: np.ndarray,
+    *,
+    nodata: float,
+    cmap: str = "viridis",
+    vmin: float | None = None,
+    vmax: float | None = None,
+) -> dict[str, object]:
+    """Write a full-resolution color PNG from a float index array."""
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise RuntimeError(
+            "PNG export requires matplotlib. Install it in the active notebook "
+            "kernel with `%pip install matplotlib`, restart the kernel, and rerun."
+        ) from exc
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    array = np.asarray(values, dtype=np.float32)
+    mask = (
+        ~np.isfinite(array)
+        | np.isclose(array, float(nodata))
+    )
+    plotted = np.ma.array(array, mask=mask)
+
+    if vmin is None or vmax is None:
+        vmin, vmax = _index_png_display_range(
+            array,
+            nodata=nodata,
+        )
+
+    cmap_obj = plt.get_cmap(cmap).copy()
+    cmap_obj.set_bad((0.0, 0.0, 0.0, 0.0))
+    plt.imsave(
+        output_path,
+        plotted,
+        cmap=cmap_obj,
+        vmin=float(vmin),
+        vmax=float(vmax),
+        origin="upper",
+    )
+
+    return {
+        "path": str(output_path),
+        "cmap": cmap,
+        "display_min": float(vmin),
+        "display_max": float(vmax),
+        "width": int(array.shape[1]),
+        "height": int(array.shape[0]),
+    }
+
+
+def _write_scl_png(
+    output_path: str | Path,
+    values: np.ndarray,
+    *,
+    nodata: int = 255,
+) -> Path:
+    """Write the categorical Sentinel-2 SCL layer as a full-resolution PNG."""
+    try:
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import BoundaryNorm, ListedColormap
+    except ImportError as exc:
+        raise RuntimeError(
+            "PNG export requires matplotlib. Install it in the active notebook kernel."
+        ) from exc
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    array = np.asarray(values)
+    valid = (
+        (array != nodata)
+        & np.isin(array, list(SENTINEL2_SCL_CLASSES))
+    )
+    plotted = np.ma.array(array, mask=~valid)
+    colors = [
+        SENTINEL2_SCL_CLASSES[class_id]["color"]
+        for class_id in range(12)
+    ]
+    cmap = ListedColormap(colors)
+    cmap.set_bad((0.0, 0.0, 0.0, 0.0))
+    norm = BoundaryNorm(np.arange(-0.5, 12.5, 1.0), cmap.N)
+    plt.imsave(output_path, plotted, cmap=cmap, vmin=-0.5, vmax=11.5, origin="upper")
+    return output_path
+
+
+def _write_binary_png(
+    output_path: str | Path,
+    values: np.ndarray,
+    *,
+    true_value: int = 1,
+) -> Path:
+    """Write a binary mask PNG without introducing intermediate GeoTIFFs."""
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise RuntimeError("PNG export requires matplotlib.") from exc
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    array = np.asarray(values)
+    rendered = (array == true_value).astype(np.uint8)
+    plt.imsave(output_path, rendered, cmap="gray", vmin=0, vmax=1, origin="upper")
+    return output_path
+
+
+def _write_interpreted_change_png(
+    output_path: str | Path,
+    values: np.ndarray,
+    *,
+    nodata: int = 255,
+) -> Path:
+    """Write interpreted categorical change classes as a PNG."""
+    try:
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import BoundaryNorm, ListedColormap
+    except ImportError as exc:
+        raise RuntimeError("PNG export requires matplotlib.") from exc
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    array = np.asarray(values)
+    valid_ids = list(SENTINEL2_INTERPRETED_CHANGE_CLASSES)
+    valid = (array != nodata) & np.isin(array, valid_ids)
+    plotted = np.ma.array(array, mask=~valid)
+    colors = [
+        SENTINEL2_INTERPRETED_CHANGE_CLASSES[class_id]["color"]
+        for class_id in valid_ids
+    ]
+    cmap = ListedColormap(colors)
+    cmap.set_bad((0.0, 0.0, 0.0, 0.0))
+    norm = BoundaryNorm(np.arange(-0.5, len(valid_ids) + 0.5, 1.0), cmap.N)
+    plt.imsave(output_path, plotted, cmap=cmap, vmin=-0.5, vmax=float(len(valid_ids)) - 0.5, origin="upper")
+    return output_path
+
+
+def _write_index_comparison_panel_png(
+    output_path: str | Path,
+    first_values: np.ndarray,
+    second_values: np.ndarray,
+    changes: np.ndarray,
+    *,
+    index_name: str,
+    first_date: str,
+    second_date: str,
+    nodata: float,
+) -> Path:
+    """Write one human-readable first/second/change comparison panel as PNG."""
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise RuntimeError("PNG export requires matplotlib.") from exc
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    valid_first = np.isfinite(first_values) & ~np.isclose(first_values, nodata)
+    valid_second = np.isfinite(second_values) & ~np.isclose(second_values, nodata)
+    combined = np.concatenate([
+        first_values[valid_first],
+        second_values[valid_second],
+    ]) if np.any(valid_first) or np.any(valid_second) else np.array([], dtype=np.float32)
+
+    if combined.size:
+        vmin, vmax = np.percentile(combined, [2.0, 98.0])
+        if np.isclose(vmin, vmax):
+            vmax = float(vmin) + 1e-6
+    else:
+        vmin, vmax = 0.0, 1.0
+
+    valid_change = np.isfinite(changes) & ~np.isclose(changes, nodata)
+    if np.any(valid_change):
+        change_limit = float(np.percentile(np.abs(changes[valid_change]), 98.0))
+        change_limit = max(change_limit, 1e-6)
+    else:
+        change_limit = 1.0
+
+    first_plot = np.ma.array(first_values, mask=~valid_first)
+    second_plot = np.ma.array(second_values, mask=~valid_second)
+    change_plot = np.ma.array(changes, mask=~valid_change)
+    cmap = SENTINEL2_INDEX_PREVIEW_COLORMAPS.get(index_name, "viridis")
+
+    fig, axes = plt.subplots(1, 3, figsize=(12, 4))
+    fig.suptitle(index_name)
+    im0 = axes[0].imshow(first_plot, cmap=cmap, vmin=float(vmin), vmax=float(vmax))
+    axes[1].imshow(second_plot, cmap=cmap, vmin=float(vmin), vmax=float(vmax))
+    im2 = axes[2].imshow(change_plot, cmap="RdBu_r", vmin=-change_limit, vmax=change_limit)
+    axes[0].set_title(first_date)
+    axes[1].set_title(second_date)
+    axes[2].set_title(f"Change: {second_date} - {first_date}")
+    for axis in axes:
+        axis.set_axis_off()
+    fig.colorbar(im0, ax=axes[:2], fraction=0.025, pad=0.02)
+    fig.colorbar(im2, ax=axes[2], fraction=0.046, pad=0.04)
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    fig.savefig(output_path, dpi=120, bbox_inches="tight")
+    plt.close(fig)
+    return output_path
+
+
+def _display_png_gallery(paths: Sequence[str | Path], *, columns: int = 4) -> None:
+    """Display exported PNG files in the notebook without requiring GeoTIFF outputs."""
+    try:
+        import base64
+        import html
+        from IPython.display import HTML, display
+    except ImportError:
+        return
+
+    cards: list[str] = []
+    for value in paths:
+        path = Path(value)
+        if not path.is_file():
+            continue
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        cards.append(
+            "<div style='border:1px solid; padding:8px; min-width:0;'>"
+            f"<img src='data:image/png;base64,{encoded}' "
+            "style='width:100%;height:auto;display:block;'>"
+            f"<div style='margin-top:5px;'><code>{html.escape(path.name)}</code></div>"
+            "</div>"
+        )
+    if not cards:
+        return
+    display(HTML(
+        f"<div style='display:grid;grid-template-columns:repeat({max(1, int(columns))},"
+        "minmax(220px,1fr));gap:10px;'>" + "".join(cards) + "</div>"
+    ))
+
+
 def calculate_sentinel2_indices(
     input_tif: str | Path,
     *,
     indices: Sequence[str] = DEFAULT_SENTINEL2_INDICES,
     output_tif: str | Path | None = None,
+    output_dir: str | Path | None = None,
+    filename_prefix: str = "",
     reflectance_scale: float | str = "auto",
     nodata: float = -9999.0,
     show_preview: bool = False,
     show_scl_preview: bool = True,
     preview_columns: int = 4,
     preview_max_size: int = 800,
+    export_png: bool = True,
+    write_tiff: bool = False,
+    write_metadata: bool = True,
 ) -> dict[str, object]:
     """
-    Calculate Sentinel-2 spectral indices and save them as a multiband GeoTIFF.
+    Calculate Sentinel-2 spectral indices.
 
-    Parameters
-    ----------
-    input_tif:
-        Packaged multiband Sentinel-2 GeoTIFF with band descriptions.
-    indices:
-        Any subset of DEFAULT_SENTINEL2_INDICES.
-    output_tif:
-        Destination path. By default, `<source>_spectral_indices.tif`.
-    reflectance_scale:
-        `"auto"` uses 10,000 for integer-like Sentinel-2 reflectance and 1 for
-        already-normalized reflectance. A numeric scale can be supplied explicitly.
-    nodata:
-        Output nodata value.
-    show_preview:
-        When True, display every generated index as an inline notebook plot.
-    show_scl_preview:
-        When True, display the packaged L2A SCL layer beside the indices.
-    preview_columns:
-        Number of index previews per row.
-    preview_max_size:
-        Maximum width or height read for each inline preview.
+    User-facing outputs are PNG-only by default. GeoTIFF output is retained
+    only as an opt-in internal compatibility mode (``write_tiff=True``), used
+    by the comparison pipeline for temporary numeric processing and normally
+    deleted before the comparison returns.
+
+    PNG files preserve the source raster width/height and therefore preserve
+    pixel-to-pixel visual alignment, but PNG itself does not store CRS/affine
+    georeferencing or the original float32 index values. Those spatial details
+    are recorded in the JSON metadata sidecar.
     """
+    del preview_max_size  # PNGs are exported at full raster resolution.
+
     input_path = Path(input_tif)
     if not input_path.is_file():
         raise FileNotFoundError(f"Sentinel-2 TIFF not found: {input_path}")
 
-    requested = []
-    for name in indices:
-        canonical = str(name).strip()
-        if canonical.lower() == "cirededge":
-            canonical = "CIrededge"
-        else:
-            canonical = canonical.upper()
-        if canonical not in INDEX_METADATA:
-            valid_names = ", ".join(DEFAULT_SENTINEL2_INDICES)
-            raise ValueError(f"Unsupported index '{name}'. Valid values: {valid_names}")
-        if canonical not in requested:
-            requested.append(canonical)
-
+    requested = _normalize_sentinel2_indices(indices)
     required_bands = sorted({
         band
         for index_name in requested
         for band in INDEX_METADATA[index_name]["bands"]
     })
 
-    output_path = Path(output_tif) if output_tif else input_path.with_name(
-        f"{input_path.stem}_spectral_indices.tif"
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_tif_path = Path(output_tif) if output_tif is not None else None
+    if output_dir is not None:
+        png_dir = Path(output_dir)
+    elif legacy_tif_path is not None:
+        png_dir = legacy_tif_path.parent
+    else:
+        png_dir = input_path.parent / f"{input_path.stem}_spectral_indices"
+    png_dir.mkdir(parents=True, exist_ok=True)
+
+    prefix = _sanitize_png_prefix(filename_prefix)
+    if not prefix and legacy_tif_path is not None:
+        legacy_stem = legacy_tif_path.stem
+        if legacy_stem.endswith("_spectral_indices"):
+            legacy_stem = legacy_stem[:-len("_spectral_indices")]
+        # Keep old direct callers distinct without making normal event outputs noisy.
+        if legacy_stem and legacy_stem != input_path.stem:
+            prefix = _sanitize_png_prefix(legacy_stem)
+
+    output_pngs: dict[str, Path] = {}
+    png_records: list[dict[str, object]] = []
+    output_tif_path: Path | None = None
 
     with rasterio.open(input_path) as src:
         band_ids = _read_sentinel2_band_mapping(input_path, src)
@@ -1585,26 +1857,24 @@ def calculate_sentinel2_indices(
 
         raw: dict[str, np.ndarray] = {}
         valid_masks: dict[str, np.ndarray] = {}
-
         for band_name in required_bands:
             band_id = band_ids[band_name]
             array = src.read(band_id).astype(np.float32)
             mask = src.read_masks(band_id) > 0
-
             band_nodata = src.nodatavals[band_id - 1]
             if band_nodata is not None and np.isfinite(band_nodata):
                 mask &= array != band_nodata
-
             mask &= np.isfinite(array)
             raw[band_name] = array
             valid_masks[band_name] = mask
 
         if reflectance_scale == "auto":
-            sample_max = max(
-                float(np.nanpercentile(np.abs(values[mask]), 99))
-                for band_name, values in raw.items()
-                if np.any(mask := valid_masks[band_name])
-            )
+            samples = [
+                float(np.nanpercentile(np.abs(values[valid_masks[name]]), 99))
+                for name, values in raw.items()
+                if np.any(valid_masks[name])
+            ]
+            sample_max = max(samples) if samples else 1.0
             scale = 10000.0 if sample_max > 2.0 else 1.0
         else:
             scale = float(reflectance_scale)
@@ -1627,191 +1897,189 @@ def calculate_sentinel2_indices(
         B08 = bands.get("B08")
         B11 = bands.get("B11")
         B12 = bands.get("B12")
-
         calculated: dict[str, np.ndarray] = {}
 
         for index_name in requested:
-            # NDVI: general vegetation health and density.
             if index_name == "NDVI":
-                calculated[index_name] = _safe_ratio(
-                    B08 - B04, B08 + B04, valid_for("B08", "B04"), nodata=nodata
-                )
-
-            # NDWI: open water, flood, and wetland detection.
+                calculated[index_name] = _safe_ratio(B08 - B04, B08 + B04, valid_for("B08", "B04"), nodata=nodata)
             elif index_name == "NDWI":
-                calculated[index_name] = _safe_ratio(
-                    B03 - B08, B03 + B08, valid_for("B03", "B08"), nodata=nodata
-                )
-
-            # MNDWI: open water with improved suppression of built-up areas and soil.
+                calculated[index_name] = _safe_ratio(B03 - B08, B03 + B08, valid_for("B03", "B08"), nodata=nodata)
             elif index_name == "MNDWI":
-                calculated[index_name] = _safe_ratio(
-                    B03 - B11, B03 + B11, valid_for("B03", "B11"), nodata=nodata
-                )
-
-            # NDMI: vegetation water content, drought, and water stress.
+                calculated[index_name] = _safe_ratio(B03 - B11, B03 + B11, valid_for("B03", "B11"), nodata=nodata)
             elif index_name == "NDMI":
-                calculated[index_name] = _safe_ratio(
-                    B08 - B11, B08 + B11, valid_for("B08", "B11"), nodata=nodata
-                )
-
-            # BSI: exposed and sparsely vegetated soil.
+                calculated[index_name] = _safe_ratio(B08 - B11, B08 + B11, valid_for("B08", "B11"), nodata=nodata)
             elif index_name == "BSI":
                 numerator = (B11 + B04) - (B08 + B02)
                 denominator = (B11 + B04) + (B08 + B02)
-                calculated[index_name] = _safe_ratio(
-                    numerator,
-                    denominator,
-                    valid_for("B11", "B04", "B08", "B02"),
-                    nodata=nodata,
-                )
-
-            # EVI: vegetation index with atmospheric and soil-background correction.
+                calculated[index_name] = _safe_ratio(numerator, denominator, valid_for("B11", "B04", "B08", "B02"), nodata=nodata)
             elif index_name == "EVI":
-                calculated[index_name] = _safe_ratio(
-                    2.5 * (B08 - B04),
-                    B08 + 6.0 * B04 - 7.5 * B02 + 1.0,
-                    valid_for("B08", "B04", "B02"),
-                    nodata=nodata,
-                )
-
-            # EVI2: two-band EVI alternative that does not require blue reflectance.
+                calculated[index_name] = _safe_ratio(2.5 * (B08 - B04), B08 + 6.0 * B04 - 7.5 * B02 + 1.0, valid_for("B08", "B04", "B02"), nodata=nodata)
             elif index_name == "EVI2":
-                calculated[index_name] = _safe_ratio(
-                    2.5 * (B08 - B04),
-                    B08 + 2.4 * B04 + 1.0,
-                    valid_for("B08", "B04"),
-                    nodata=nodata,
-                )
-
-            # NBR: burned-area mapping, burn severity, and recovery.
+                calculated[index_name] = _safe_ratio(2.5 * (B08 - B04), B08 + 2.4 * B04 + 1.0, valid_for("B08", "B04"), nodata=nodata)
             elif index_name == "NBR":
-                calculated[index_name] = _safe_ratio(
-                    B08 - B12, B08 + B12, valid_for("B08", "B12"), nodata=nodata
-                )
-
-            # NDRE: chlorophyll and nitrogen status in higher-biomass vegetation.
+                calculated[index_name] = _safe_ratio(B08 - B12, B08 + B12, valid_for("B08", "B12"), nodata=nodata)
             elif index_name == "NDRE":
-                calculated[index_name] = _safe_ratio(
-                    B08 - B05, B08 + B05, valid_for("B08", "B05"), nodata=nodata
-                )
-
-            # SAVI: sparse vegetation where exposed soil affects NDVI.
+                calculated[index_name] = _safe_ratio(B08 - B05, B08 + B05, valid_for("B08", "B05"), nodata=nodata)
             elif index_name == "SAVI":
-                calculated[index_name] = _safe_ratio(
-                    1.5 * (B08 - B04),
-                    B08 + B04 + 0.5,
-                    valid_for("B08", "B04"),
-                    nodata=nodata,
-                )
-
-            # MSAVI: self-adjusting vegetation index that minimizes soil influence.
+                calculated[index_name] = _safe_ratio(1.5 * (B08 - B04), B08 + B04 + 0.5, valid_for("B08", "B04"), nodata=nodata)
             elif index_name == "MSAVI":
                 valid = valid_for("B08", "B04")
                 radicand = (2.0 * B08 + 1.0) ** 2 - 8.0 * (B08 - B04)
                 usable = valid & np.isfinite(radicand) & (radicand >= 0)
                 result = np.full(B08.shape, nodata, dtype=np.float32)
-                result[usable] = 0.5 * (
-                    2.0 * B08[usable] + 1.0 - np.sqrt(radicand[usable])
-                )
+                result[usable] = 0.5 * (2.0 * B08[usable] + 1.0 - np.sqrt(radicand[usable]))
                 calculated[index_name] = result
-
-            # GNDVI: chlorophyll and vegetation stress using the green band.
             elif index_name == "GNDVI":
-                calculated[index_name] = _safe_ratio(
-                    B08 - B03, B08 + B03, valid_for("B08", "B03"), nodata=nodata
-                )
-
-            # NDBI: built-up and urban-area detection.
+                calculated[index_name] = _safe_ratio(B08 - B03, B08 + B03, valid_for("B08", "B03"), nodata=nodata)
             elif index_name == "NDBI":
-                calculated[index_name] = _safe_ratio(
-                    B11 - B08, B11 + B08, valid_for("B11", "B08"), nodata=nodata
-                )
-
-            # CIrededge: chlorophyll content and LAI assessment.
+                calculated[index_name] = _safe_ratio(B11 - B08, B11 + B08, valid_for("B11", "B08"), nodata=nodata)
             elif index_name == "CIrededge":
-                ratio = _safe_ratio(
-                    B08, B05, valid_for("B08", "B05"), nodata=nodata
-                )
+                ratio = _safe_ratio(B08, B05, valid_for("B08", "B05"), nodata=nodata)
                 ratio[ratio != nodata] -= 1.0
                 calculated[index_name] = ratio
-
-            # BAI: burned areas and charcoal-signal enhancement.
             elif index_name == "BAI":
                 denominator = (0.1 - B04) ** 2 + (0.06 - B08) ** 2
-                calculated[index_name] = _safe_ratio(
-                    np.ones(B04.shape, dtype=np.float32),
-                    denominator,
-                    valid_for("B04", "B08"),
+                calculated[index_name] = _safe_ratio(np.ones(B04.shape, dtype=np.float32), denominator, valid_for("B04", "B08"), nodata=nodata)
+
+        if export_png:
+            for index_name in requested:
+                png_path = png_dir / f"{prefix}{index_name}.png"
+                record = _write_float_png(
+                    png_path,
+                    calculated[index_name],
                     nodata=nodata,
+                    cmap=SENTINEL2_INDEX_PREVIEW_COLORMAPS.get(index_name, "viridis"),
+                )
+                output_pngs[index_name] = png_path
+                png_records.append({"name": index_name, **record})
+
+            scl_band_id = band_ids.get("SCL")
+            if scl_band_id is not None and show_scl_preview:
+                scl = src.read(scl_band_id)
+                scl_png = _write_scl_png(png_dir / f"{prefix}SCL.png", scl, nodata=255)
+                output_pngs["SCL"] = scl_png
+
+        if write_tiff:
+            output_tif_path = legacy_tif_path or (png_dir / f"{prefix}spectral_indices.tif")
+            output_tif_path.parent.mkdir(parents=True, exist_ok=True)
+            profile = src.profile.copy()
+            profile.update(
+                driver="GTiff",
+                count=len(requested),
+                dtype="float32",
+                nodata=nodata,
+                compress="deflate",
+                predictor=3,
+                BIGTIFF="IF_SAFER",
+            )
+            with rasterio.open(output_tif_path, "w", **profile) as dst:
+                for output_band_id, index_name in enumerate(requested, start=1):
+                    dst.write(calculated[index_name], output_band_id)
+                    dst.set_band_description(output_band_id, index_name)
+                dst.update_tags(
+                    product="Sentinel-2 spectral indices",
+                    source_tif=str(input_path),
+                    reflectance_scale=str(scale),
+                    index_names=",".join(requested),
                 )
 
-        profile = src.profile.copy()
-        profile.update(
-            driver="GTiff",
-            count=len(requested),
-            dtype="float32",
-            nodata=nodata,
-            compress="deflate",
-            predictor=3,
-            BIGTIFF="IF_SAFER",
-        )
+        spatial_metadata = {
+            "crs": str(src.crs) if src.crs is not None else None,
+            "transform": [float(value) for value in src.transform[:6]],
+            "width": int(src.width),
+            "height": int(src.height),
+            "bounds": [float(value) for value in src.bounds],
+            "resolution": [abs(float(src.transform.a)), abs(float(src.transform.e))],
+        }
 
-        with rasterio.open(output_path, "w", **profile) as dst:
-            for output_band_id, index_name in enumerate(requested, start=1):
-                dst.write(calculated[index_name], output_band_id)
-                dst.set_band_description(output_band_id, index_name)
-
-            dst.update_tags(
-                product="Sentinel-2 spectral indices",
-                source_tif=str(input_path),
-                reflectance_scale=str(scale),
-                index_names=",".join(requested),
-            )
-
-    metadata_path = output_path.with_suffix(".json")
+    metadata_path = png_dir / f"{prefix}spectral_indices_metadata.json"
     metadata = {
         "source_tif": str(input_path),
-        "output_tif": str(output_path),
+        "output_format": "PNG",
+        "png_note": (
+            "PNG files are visualization products. They preserve raster width/height "
+            "but do not store CRS/affine georeferencing or exact float32 index values."
+        ),
+        "spatial_reference": spatial_metadata,
         "reflectance_scale": scale,
         "nodata": nodata,
+        "pngs": {name: str(path) for name, path in output_pngs.items()},
+        "png_display": png_records,
+        "temporary_or_requested_tiff": str(output_tif_path) if output_tif_path else None,
         "bands": [
-            {
-                "id": output_band_id,
-                "name": index_name,
-                **INDEX_METADATA[index_name],
-            }
-            for output_band_id, index_name in enumerate(requested, start=1)
+            {"id": band_id, "name": name, **INDEX_METADATA[name]}
+            for band_id, name in enumerate(requested, start=1)
         ],
     }
-    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    if write_metadata:
+        metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
-    print(f"Created indices TIFF: {output_path}")
-    print(f"Created metadata JSON: {metadata_path}")
-    print("\nOutput ID -> index")
-    for item in metadata["bands"]:
-        print(f"{item['id']:>2} -> {item['name']}: {item['use']}")
+    if export_png:
+        print(f"Created {len(output_pngs)} PNG file(s) in: {png_dir}")
+    if output_tif_path is not None:
+        print(f"Created temporary/explicit indices TIFF: {output_tif_path}")
+    if write_metadata:
+        print(f"Created metadata JSON: {metadata_path}")
 
-    if show_preview:
-        display_sentinel2_indices(
-            output_path,
-            source_tif=input_path,
-            include_scl=show_scl_preview,
-            columns=preview_columns,
-            max_preview_size=preview_max_size,
-        )
+    if show_preview and output_pngs:
+        _display_png_gallery(list(output_pngs.values()), columns=preview_columns)
 
     return {
         "source_tif": input_path,
-        "output_tif": output_path,
-        "metadata_json": metadata_path,
+        "output_dir": png_dir,
+        "output_pngs": output_pngs,
+        "output_tif": output_tif_path,
+        "metadata_json": metadata_path if write_metadata else None,
         "preview_displayed": bool(show_preview),
         "scl_preview_requested": bool(show_scl_preview),
-        "id_to_index": {
-            item["id"]: item["name"]
-            for item in metadata["bands"]
-        },
+        "id_to_index": {i: name for i, name in enumerate(requested, start=1)},
     }
+
+def _resolve_indices_root(
+    root_dir: str | Path = "output/downloads",
+) -> Path:
+    """Resolve the notebook-wide derived-products root: output/indexes."""
+    supplied = Path(root_dir).expanduser()
+    name = supplied.name.lower()
+    parent_name = supplied.parent.name.lower()
+
+    if name == "indexes":
+        return supplied.resolve()
+    if name == "downloads":
+        return (supplied.parent / "indexes").resolve()
+    if name == "output":
+        return (supplied / "indexes").resolve()
+    if name == "packages":
+        return (supplied.parent / "indexes").resolve()
+    if name in {"sentinel-2", "sentinel_2"} and parent_name == "packages":
+        return (supplied.parent.parent / "indexes").resolve()
+
+    # Project/notebook root fallback.
+    return (supplied / "output" / "indexes").resolve()
+
+
+def _infer_date_from_path(path: str | Path) -> str | None:
+    """Infer YYYY-MM-DD from a package path or Sentinel-2 filename."""
+    candidate = Path(path)
+
+    for part in reversed(candidate.parts):
+        try:
+            return date_type.fromisoformat(part).isoformat()
+        except ValueError:
+            pass
+
+    match = re.search(r"(?<!\\d)(20\\d{2})(\\d{2})(\\d{2})(?!\\d)", candidate.name)
+    if match:
+        try:
+            return date_type(
+                int(match.group(1)),
+                int(match.group(2)),
+                int(match.group(3)),
+            ).isoformat()
+        except ValueError:
+            return None
+
+    return None
 
 def create_sentinel2_indices(
     root_dir: str | Path = "output/downloads",
@@ -1820,6 +2088,7 @@ def create_sentinel2_indices(
     date_hint: str | None = None,
     indices: Sequence[str] = DEFAULT_SENTINEL2_INDICES,
     output_tif: str | Path | None = None,
+    output_dir: str | Path | None = None,
     reflectance_scale: float | str = "auto",
     nodata: float = -9999.0,
     show_preview: bool = False,
@@ -1827,54 +2096,43 @@ def create_sentinel2_indices(
     preview_columns: int = 4,
     preview_max_size: int = 800,
 ) -> dict[str, object]:
-    """
-    Find a packaged Sentinel-2 stack under output/packages/sentinel-2 and calculate indices.
-
-    Parameters
-    ----------
-    root_dir:
-        Download/output path used to resolve output/packages/sentinel-2.
-    input_tif:
-        Explicit packaged Sentinel-2 multiband TIFF. When omitted, the newest
-        suitable stack under output/packages/sentinel-2 is selected, optionally using date_hint.
-    date_hint:
-        Preferred acquisition date in YYYY-MM-DD form when selecting a stack.
-    indices:
-        Any subset of DEFAULT_SENTINEL2_INDICES.
-    output_tif:
-        Optional destination path for the multiband indices GeoTIFF.
-    reflectance_scale:
-        "auto", 1, 10000, or another positive numeric scale.
-    nodata:
-        Nodata value written to the output GeoTIFF.
-    show_preview:
-        When True, render the generated index bands directly below the
-        notebook cell.
-    show_scl_preview:
-        When True, also render the packaged L2A SCL layer when available.
-    preview_columns:
-        Number of index previews per notebook row.
-    preview_max_size:
-        Maximum width or height read for each preview.
-    """
+    """Find a packaged Sentinel-2 stack and export each requested index as PNG."""
     selected_tif = (
         Path(input_tif)
         if input_tif is not None
         else find_sentinel2_stack(root_dir, date_hint=date_hint)
     )
 
+    output_date = (
+        _normalize_date(date_hint)
+        if date_hint is not None
+        else (_infer_date_from_path(selected_tif) or "undated")
+    )
+    if output_dir is not None:
+        resolved_output_dir = Path(output_dir)
+    elif output_tif is not None:
+        # Backward-compatible: use the parent of the old TIFF destination.
+        resolved_output_dir = Path(output_tif).parent
+    else:
+        resolved_output_dir = (
+            _resolve_indices_root(root_dir)
+            / "sentinel-2"
+            / output_date
+        )
+
     return calculate_sentinel2_indices(
         selected_tif,
         indices=indices,
-        output_tif=output_tif,
+        output_dir=resolved_output_dir,
         reflectance_scale=reflectance_scale,
         nodata=nodata,
         show_preview=show_preview,
         show_scl_preview=show_scl_preview,
         preview_columns=preview_columns,
         preview_max_size=preview_max_size,
+        export_png=True,
+        write_tiff=False,
     )
-
 
 DEFAULT_SENTINEL2_CHANGE_THRESHOLDS: dict[str, float] = {
     "NDVI": 0.05,
@@ -2307,6 +2565,10 @@ def _create_index_tiffs_for_stacks(
                 reflectance_scale=reflectance_scale,
                 nodata=nodata,
                 show_preview=False,
+                show_scl_preview=False,
+                export_png=False,
+                write_tiff=True,
+                write_metadata=False,
             )
 
         outputs.append(Path(result["output_tif"]))
@@ -2452,12 +2714,14 @@ def _mosaic_scl_stacks(
                 dtype=np.uint8,
             )
 
+            source_scl_nodata = src.nodata if src.nodata is not None else 0
+
             reproject(
                 source=rasterio.band(src, scl_band_id),
                 destination=temporary,
                 src_transform=src.transform,
                 src_crs=src.crs,
-                src_nodata=0,
+                src_nodata=source_scl_nodata,
                 dst_transform=grid["transform"],
                 dst_crs=grid["crs"],
                 dst_nodata=scl_nodata,
@@ -3746,15 +4010,7 @@ def compare_sentinel2_dates(
     reflectance_scale: float | str = "auto",
     nodata: float = -9999.0,
     use_scl_mask: bool = True,
-    invalid_scl_classes: Sequence[int] = (
-        0,
-        1,
-        3,
-        8,
-        9,
-        10,
-        11,
-    ),
+    invalid_scl_classes: Sequence[int] = (0, 1, 3, 8, 9, 10, 11),
     change_thresholds: dict[str, float] | None = None,
     show_preview: bool = True,
     show_rgb_preview: bool = True,
@@ -3767,181 +4023,91 @@ def compare_sentinel2_dates(
     max_pixels: int = 40_000_000,
 ) -> dict[str, object]:
     """
-    Compare two Sentinel-2 acquisitions for persistence/change monitoring.
+    Compare two Sentinel-2 acquisitions and export final derived products as PNG.
 
-    Processing steps:
-      1. Find every COMBINED package for each date.
-      2. Calculate the same requested indices for every granule.
-      3. Mosaic all granules for each date.
-      4. Build one exact common grid and align both dates to it.
-      5. Align continuous indices with bilinear resampling.
-      6. Align SCL with nearest-neighbour resampling.
-      7. Optionally reject clouds/shadows/no-data using SCL in both dates.
-      8. Calculate ``second_date - first_date`` for every index.
-      9. Produce SCL changed/unchanged and transition statistics.
-      10. Produce original RGB previews and a human-readable interpreted
-          change map, including possible vegetation-to-built/road signals.
+    Float32 GeoTIFFs may be created only inside ``_intermediate`` to perform
+    numerical mosaicking/reprojection. With the default ``keep_intermediate=False``
+    they are deleted before this function returns. Final user-facing index and
+    comparison products are PNG + JSON/CSV only.
     """
     import shutil
 
     normalized_first_date = _normalize_date(first_date)
     normalized_second_date = _normalize_date(second_date)
-
     if normalized_first_date == normalized_second_date:
-        raise ValueError(
-            "first_date and second_date must be different."
-        )
+        raise ValueError("first_date and second_date must be different.")
 
     requested_indices = _normalize_sentinel2_indices(indices)
-
     explicit_first = _normalize_stack_paths(first_tifs)
     explicit_second = _normalize_stack_paths(second_tifs)
-
-    first_stacks = (
-        explicit_first
-        if explicit_first is not None
-        else find_sentinel2_stacks(
-            root_dir,
-            date_hint=normalized_first_date,
-            indices=requested_indices,
-            require_scl=False,
-        )
+    first_stacks = explicit_first if explicit_first is not None else find_sentinel2_stacks(
+        root_dir, date_hint=normalized_first_date, indices=requested_indices, require_scl=False
     )
-    second_stacks = (
-        explicit_second
-        if explicit_second is not None
-        else find_sentinel2_stacks(
-            root_dir,
-            date_hint=normalized_second_date,
-            indices=requested_indices,
-            require_scl=False,
-        )
+    second_stacks = explicit_second if explicit_second is not None else find_sentinel2_stacks(
+        root_dir, date_hint=normalized_second_date, indices=requested_indices, require_scl=False
     )
 
-    package_root = _resolve_sentinel2_packages_dir(root_dir)
     comparison_dir = (
         Path(output_dir).expanduser().resolve()
         if output_dir is not None
-        else (
-            package_root
-            / "comparisons"
-            / f"{normalized_first_date}_to_{normalized_second_date}"
-        )
+        else _resolve_indices_root(root_dir) / "sentinel-2" / "comparisons" / f"{normalized_first_date}_to_{normalized_second_date}"
     )
     comparison_dir.mkdir(parents=True, exist_ok=True)
-
     intermediate_dir = comparison_dir / "_intermediate"
 
     first_index_tiffs = _create_index_tiffs_for_stacks(
-        first_stacks,
-        date_value=normalized_first_date,
-        indices=requested_indices,
+        first_stacks, date_value=normalized_first_date, indices=requested_indices,
         output_dir=intermediate_dir / normalized_first_date,
-        reflectance_scale=reflectance_scale,
-        nodata=nodata,
+        reflectance_scale=reflectance_scale, nodata=nodata,
     )
     second_index_tiffs = _create_index_tiffs_for_stacks(
-        second_stacks,
-        date_value=normalized_second_date,
-        indices=requested_indices,
+        second_stacks, date_value=normalized_second_date, indices=requested_indices,
         output_dir=intermediate_dir / normalized_second_date,
-        reflectance_scale=reflectance_scale,
-        nodata=nodata,
+        reflectance_scale=reflectance_scale, nodata=nodata,
     )
 
     grid = _build_sentinel2_comparison_grid(
-        first_stacks,
-        second_stacks,
-        reference=reference,
-        target_resolution=target_resolution,
-        max_pixels=max_pixels,
+        first_stacks, second_stacks, reference=reference,
+        target_resolution=target_resolution, max_pixels=max_pixels,
     )
-
-    first_indices = _mosaic_continuous_tiffs(
-        first_index_tiffs,
-        indices=requested_indices,
-        grid=grid,
-        nodata=nodata,
-    )
-    second_indices = _mosaic_continuous_tiffs(
-        second_index_tiffs,
-        indices=requested_indices,
-        grid=grid,
-        nodata=nodata,
-    )
+    first_indices = _mosaic_continuous_tiffs(first_index_tiffs, indices=requested_indices, grid=grid, nodata=nodata)
+    second_indices = _mosaic_continuous_tiffs(second_index_tiffs, indices=requested_indices, grid=grid, nodata=nodata)
 
     scl_nodata = 255
-    first_scl = _mosaic_scl_stacks(
-        first_stacks,
-        grid=grid,
-        scl_nodata=scl_nodata,
-    )
-    second_scl = _mosaic_scl_stacks(
-        second_stacks,
-        grid=grid,
-        scl_nodata=scl_nodata,
-    )
+    first_scl = _mosaic_scl_stacks(first_stacks, grid=grid, scl_nodata=scl_nodata)
+    second_scl = _mosaic_scl_stacks(second_stacks, grid=grid, scl_nodata=scl_nodata)
 
     thresholds = dict(DEFAULT_SENTINEL2_CHANGE_THRESHOLDS)
     if change_thresholds:
         for name, value in change_thresholds.items():
-            canonical = (
-                "CIrededge"
-                if str(name).lower() == "cirededge"
-                else str(name).upper()
-            )
+            canonical = "CIrededge" if str(name).lower() == "cirededge" else str(name).upper()
             if canonical not in INDEX_METADATA:
-                raise ValueError(
-                    f"Unsupported change threshold index: {name}"
-                )
+                raise ValueError(f"Unsupported change threshold index: {name}")
             thresholds[canonical] = float(value)
 
-    invalid_classes = {
-        int(value)
-        for value in invalid_scl_classes
-    }
-
-    quality_mask = np.ones(
-        (int(grid["height"]), int(grid["width"])),
-        dtype=bool,
-    )
+    invalid_classes = {int(value) for value in invalid_scl_classes}
+    quality_mask = np.ones((int(grid["height"]), int(grid["width"])), dtype=bool)
     scl_mask_applied = False
-
     if use_scl_mask:
         if first_scl is not None and second_scl is not None:
             quality_mask = (
                 (first_scl != scl_nodata)
                 & (second_scl != scl_nodata)
-                & ~np.isin(
-                    first_scl,
-                    list(invalid_classes),
-                )
-                & ~np.isin(
-                    second_scl,
-                    list(invalid_classes),
-                )
+                & ~np.isin(first_scl, list(invalid_classes))
+                & ~np.isin(second_scl, list(invalid_classes))
             )
             scl_mask_applied = True
         else:
-            print(
-                "Warning: SCL masking was requested, but SCL was not "
-                "available for both dates. Index differences will use only "
-                "raster validity masks."
-            )
+            print("Warning: SCL masking requested but unavailable for both dates.")
 
-    changes = np.full_like(
-        first_indices,
-        nodata,
-        dtype=np.float32,
-    )
+    changes = np.full_like(first_indices, nodata, dtype=np.float32)
     all_valid_mask = quality_mask.copy()
     statistics: list[dict[str, object]] = []
     pixel_area_m2 = _comparison_pixel_area_m2(grid)
 
-    for index_position, index_name in enumerate(requested_indices):
-        first_values = first_indices[index_position]
-        second_values = second_indices[index_position]
-
+    for pos, index_name in enumerate(requested_indices):
+        first_values = first_indices[pos]
+        second_values = second_indices[pos]
         valid = (
             quality_mask
             & np.isfinite(first_values)
@@ -3949,249 +4115,147 @@ def compare_sentinel2_dates(
             & ~np.isclose(first_values, nodata)
             & ~np.isclose(second_values, nodata)
         )
-
         all_valid_mask &= valid
-        changes[index_position, valid] = (
-            second_values[valid] - first_values[valid]
+        changes[pos, valid] = second_values[valid] - first_values[valid]
+        statistics.append(_calculate_index_change_statistics(
+            first_values, second_values, changes[pos],
+            index_name=index_name, nodata=nodata,
+            threshold=thresholds.get(index_name, 0.05), pixel_area_m2=pixel_area_m2,
+        ))
+
+    first_dir = comparison_dir / normalized_first_date
+    second_dir = comparison_dir / normalized_second_date
+    changes_dir = comparison_dir / "changes"
+    panels_dir = comparison_dir / "comparison_panels"
+    first_pngs: dict[str, str] = {}
+    second_pngs: dict[str, str] = {}
+    change_pngs: dict[str, str] = {}
+    panel_pngs: dict[str, str] = {}
+    png_display: dict[str, dict[str, float]] = {}
+
+    for pos, index_name in enumerate(requested_indices):
+        first_values = first_indices[pos]
+        second_values = second_indices[pos]
+        valid_pair = np.concatenate([
+            first_values[np.isfinite(first_values) & ~np.isclose(first_values, nodata)],
+            second_values[np.isfinite(second_values) & ~np.isclose(second_values, nodata)],
+        ])
+        if valid_pair.size:
+            shared_min, shared_max = np.percentile(valid_pair, [2.0, 98.0])
+            if np.isclose(shared_min, shared_max):
+                shared_max = float(shared_min) + 1e-6
+        else:
+            shared_min, shared_max = 0.0, 1.0
+
+        change_values = changes[pos]
+        valid_change = change_values[np.isfinite(change_values) & ~np.isclose(change_values, nodata)]
+        change_limit = float(np.percentile(np.abs(valid_change), 98.0)) if valid_change.size else 1.0
+        change_limit = max(change_limit, 1e-6)
+        cmap = SENTINEL2_INDEX_PREVIEW_COLORMAPS.get(index_name, "viridis")
+
+        first_path = first_dir / f"{index_name}.png"
+        second_path = second_dir / f"{index_name}.png"
+        change_path = changes_dir / f"{index_name}_CHANGE.png"
+        panel_path = panels_dir / f"{index_name}_comparison.png"
+        _write_float_png(first_path, first_values, nodata=nodata, cmap=cmap, vmin=float(shared_min), vmax=float(shared_max))
+        _write_float_png(second_path, second_values, nodata=nodata, cmap=cmap, vmin=float(shared_min), vmax=float(shared_max))
+        _write_float_png(change_path, change_values, nodata=nodata, cmap="RdBu_r", vmin=-change_limit, vmax=change_limit)
+        _write_index_comparison_panel_png(
+            panel_path, first_values, second_values, change_values,
+            index_name=index_name, first_date=normalized_first_date,
+            second_date=normalized_second_date, nodata=nodata,
         )
+        first_pngs[index_name] = str(first_path)
+        second_pngs[index_name] = str(second_path)
+        change_pngs[index_name] = str(change_path)
+        panel_pngs[index_name] = str(panel_path)
+        png_display[index_name] = {
+            "first_second_min": float(shared_min),
+            "first_second_max": float(shared_max),
+            "change_abs_limit": float(change_limit),
+        }
 
-        statistics.append(
-            _calculate_index_change_statistics(
-                first_values,
-                second_values,
-                changes[index_position],
-                index_name=index_name,
-                nodata=nodata,
-                threshold=thresholds.get(index_name, 0.05),
-                pixel_area_m2=pixel_area_m2,
-            )
-        )
-
-    tags = {
-        "first_date": normalized_first_date,
-        "second_date": normalized_second_date,
-        "reference_grid": str(grid["reference"]),
-        "comparison_direction": (
-            f"{normalized_second_date} - {normalized_first_date}"
-        ),
-        "scl_mask_applied": str(scl_mask_applied),
-    }
-
-    first_indices_path = _write_comparison_multiband_tif(
-        comparison_dir
-        / f"indices_{normalized_first_date}_aligned.tif",
-        first_indices,
-        band_names=requested_indices,
-        grid=grid,
-        nodata=nodata,
-        tags={
-            **tags,
-            "acquisition_date": normalized_first_date,
-        },
-    )
-    second_indices_path = _write_comparison_multiband_tif(
-        comparison_dir
-        / f"indices_{normalized_second_date}_aligned.tif",
-        second_indices,
-        band_names=requested_indices,
-        grid=grid,
-        nodata=nodata,
-        tags={
-            **tags,
-            "acquisition_date": normalized_second_date,
-        },
-    )
-    change_path = _write_comparison_multiband_tif(
-        comparison_dir
-        / (
-            f"index_changes_{normalized_first_date}_to_"
-            f"{normalized_second_date}.tif"
-        ),
-        changes,
-        band_names=[
-            f"{name}_CHANGE"
-            for name in requested_indices
-        ],
-        grid=grid,
-        nodata=nodata,
-        tags=tags,
-    )
-
-    valid_mask_path = _write_comparison_uint8_tif(
-        comparison_dir / "valid_comparison_mask.tif",
-        all_valid_mask.astype(np.uint8),
-        description="VALID_COMPARISON_MASK",
-        grid=grid,
-        nodata=255,
-        tags=tags,
-    )
+    valid_mask_path = _write_binary_png(comparison_dir / "valid_comparison_mask.png", all_valid_mask.astype(np.uint8))
 
     first_scl_path: Path | None = None
     second_scl_path: Path | None = None
     scl_changed_path: Path | None = None
     scl_transitions: list[dict[str, object]] = []
-
     if first_scl is not None and second_scl is not None:
-        first_scl_path = _write_comparison_uint8_tif(
-            comparison_dir
-            / f"scl_{normalized_first_date}_aligned.tif",
-            first_scl,
-            description="SCL",
-            grid=grid,
-            nodata=scl_nodata,
-            tags={
-                **tags,
-                "acquisition_date": normalized_first_date,
-            },
-        )
-        second_scl_path = _write_comparison_uint8_tif(
-            comparison_dir
-            / f"scl_{normalized_second_date}_aligned.tif",
-            second_scl,
-            description="SCL",
-            grid=grid,
-            nodata=scl_nodata,
-            tags={
-                **tags,
-                "acquisition_date": normalized_second_date,
-            },
-        )
+        first_scl_path = _write_scl_png(comparison_dir / f"SCL_{normalized_first_date}.png", first_scl, nodata=scl_nodata)
+        second_scl_path = _write_scl_png(comparison_dir / f"SCL_{normalized_second_date}.png", second_scl, nodata=scl_nodata)
+        scl_valid = (first_scl != scl_nodata) & (second_scl != scl_nodata)
+        scl_changed = np.full(first_scl.shape, scl_nodata, dtype=np.uint8)
+        scl_changed[scl_valid] = (first_scl[scl_valid] != second_scl[scl_valid]).astype(np.uint8)
+        scl_changed_path = _write_binary_png(comparison_dir / "SCL_changed.png", scl_changed, true_value=1)
+        scl_transitions = _calculate_scl_transitions(first_scl, second_scl, scl_nodata=scl_nodata, pixel_area_m2=pixel_area_m2)
 
-        scl_valid = (
-            (first_scl != scl_nodata)
-            & (second_scl != scl_nodata)
-        )
-        scl_changed = np.full(
-            first_scl.shape,
-            scl_nodata,
-            dtype=np.uint8,
-        )
-        scl_changed[scl_valid] = (
-            first_scl[scl_valid]
-            != second_scl[scl_valid]
-        ).astype(np.uint8)
-
-        scl_changed_path = _write_comparison_uint8_tif(
-            comparison_dir / "scl_changed.tif",
-            scl_changed,
-            description="SCL_CHANGED",
-            grid=grid,
-            nodata=scl_nodata,
-            tags=tags,
-        )
-
-        scl_transitions = _calculate_scl_transitions(
-            first_scl,
-            second_scl,
-            scl_nodata=scl_nodata,
-            pixel_area_m2=pixel_area_m2,
-        )
-
-
-    interpreted_change_path: Path | None = None
-    interpreted_changes: list[dict[str, object]] = []
-
-    interpretation_values = dict(
-        DEFAULT_SENTINEL2_INTERPRETATION_THRESHOLDS
-    )
+    interpretation_values = dict(DEFAULT_SENTINEL2_INTERPRETATION_THRESHOLDS)
     if interpretation_thresholds:
         for key, value in interpretation_thresholds.items():
             normalized_key = str(key).strip().lower()
             if normalized_key not in interpretation_values:
-                raise ValueError(
-                    "Unsupported interpretation threshold: "
-                    f"{key}. Valid keys: "
-                    + ", ".join(sorted(interpretation_values))
-                )
+                raise ValueError("Unsupported interpretation threshold: " + str(key))
             interpretation_values[normalized_key] = float(value)
 
-    if (
-        interpret_changes
-        and first_scl is not None
-        and second_scl is not None
-    ):
-        interpreted_change_map, interpreted_changes = (
-            _interpret_sentinel2_changes(
-                first_scl,
-                second_scl,
-                changes,
-                indices=requested_indices,
-                base_valid_mask=all_valid_mask,
-                invalid_scl_classes=invalid_classes,
-                nodata=nodata,
-                scl_nodata=scl_nodata,
-                pixel_area_m2=pixel_area_m2,
-                ndvi_loss_threshold=interpretation_values["ndvi_loss"],
-                built_up_gain_threshold=interpretation_values["built_up_gain"],
-            )
+    interpreted_change_path: Path | None = None
+    interpreted_changes: list[dict[str, object]] = []
+    if interpret_changes and first_scl is not None and second_scl is not None:
+        interpreted_change_map, interpreted_changes = _interpret_sentinel2_changes(
+            first_scl, second_scl, changes,
+            indices=requested_indices, base_valid_mask=all_valid_mask,
+            invalid_scl_classes=invalid_classes, nodata=nodata,
+            scl_nodata=scl_nodata, pixel_area_m2=pixel_area_m2,
+            ndvi_loss_threshold=interpretation_values["ndvi_loss"],
+            built_up_gain_threshold=interpretation_values["built_up_gain"],
+        )
+        interpreted_change_path = _write_interpreted_change_png(
+            comparison_dir / "interpreted_change_map.png", interpreted_change_map, nodata=255
         )
 
-        interpreted_change_path = _write_comparison_uint8_tif(
-            comparison_dir / "interpreted_change_map.tif",
-            interpreted_change_map,
-            description="INTERPRETED_CHANGE_CLASS",
-            grid=grid,
-            nodata=255,
-            tags={
-                **tags,
-                "interpretation_note": (
-                    "Possible built-up/road is an inference from SCL + "
-                    "NDVI + NDBI/BSI, not a definitive classifier."
-                ),
-            },
-        )
+    rgb_comparison_path: Path | None = None
+    if show_rgb_preview:
+        try:
+            import matplotlib.pyplot as plt
+            first_rgb_raw = _mosaic_sentinel2_rgb_preview(first_stacks, grid=grid, max_preview_size=preview_max_size)
+            second_rgb_raw = _mosaic_sentinel2_rgb_preview(second_stacks, grid=grid, max_preview_size=preview_max_size)
+            first_rgb, second_rgb = _stretch_sentinel2_rgb_pair(first_rgb_raw, second_rgb_raw)
+            rgb_comparison_path = comparison_dir / "RGB_comparison.png"
+            fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.8))
+            axes[0].imshow(first_rgb)
+            axes[1].imshow(second_rgb)
+            axes[0].set_title(normalized_first_date)
+            axes[1].set_title(normalized_second_date)
+            for axis in axes:
+                axis.set_axis_off()
+            fig.tight_layout()
+            fig.savefig(rgb_comparison_path, dpi=120, bbox_inches="tight")
+            plt.close(fig)
+        except Exception as exc:
+            print(f"RGB comparison PNG skipped: {exc}")
 
-    stats_csv_path = _write_dict_rows_csv(
-        comparison_dir / "index_change_statistics.csv",
-        statistics,
-    )
-    transitions_csv_path = _write_dict_rows_csv(
-        comparison_dir / "scl_transition_matrix.csv",
-        scl_transitions,
-    )
-    interpreted_csv_path = _write_dict_rows_csv(
-        comparison_dir / "interpreted_change_summary.csv",
-        interpreted_changes,
-    )
+    stats_csv_path = _write_dict_rows_csv(comparison_dir / "index_change_statistics.csv", statistics)
+    transitions_csv_path = _write_dict_rows_csv(comparison_dir / "scl_transition_matrix.csv", scl_transitions)
+    interpreted_csv_path = _write_dict_rows_csv(comparison_dir / "interpreted_change_summary.csv", interpreted_changes)
 
     metadata_path = comparison_dir / "comparison_metadata.json"
     metadata = {
         "first_date": normalized_first_date,
         "second_date": normalized_second_date,
-        "comparison_direction": (
-            f"{normalized_second_date} - {normalized_first_date}"
-        ),
-        "first_source_tifs": [
-            str(path)
-            for path in first_stacks
-        ],
-        "second_source_tifs": [
-            str(path)
-            for path in second_stacks
-        ],
+        "comparison_direction": f"{normalized_second_date} - {normalized_first_date}",
+        "first_source_tifs": [str(path) for path in first_stacks],
+        "second_source_tifs": [str(path) for path in second_stacks],
         "indices": requested_indices,
-        "reference": str(grid["reference"]),
+        "output_format": "PNG",
+        "png_note": "Final derived index/comparison outputs are PNG visualizations; exact float index values are not encoded in PNG.",
         "grid": {
             "crs": str(grid["crs"]),
-            "transform": [
-                float(value)
-                for value in grid["transform"]
-            ],
+            "transform": [float(value) for value in grid["transform"]],
             "width": int(grid["width"]),
             "height": int(grid["height"]),
-            "bounds": [
-                float(value)
-                for value in grid["bounds"]
-            ],
-            "resolution": [
-                float(value)
-                for value in grid["resolution"]
-            ],
+            "bounds": [float(value) for value in grid["bounds"]],
+            "resolution": [float(value) for value in grid["resolution"]],
             "pixel_count": int(grid["pixel_count"]),
-        },
-        "resampling": {
-            "indices": "bilinear",
-            "scl": "nearest",
         },
         "scl_mask": {
             "requested": bool(use_scl_mask),
@@ -4199,53 +4263,27 @@ def compare_sentinel2_dates(
             "invalid_classes": sorted(invalid_classes),
         },
         "outputs": {
-            "first_indices_tif": str(first_indices_path),
-            "second_indices_tif": str(second_indices_path),
-            "change_tif": str(change_path),
-            "valid_comparison_mask_tif": str(valid_mask_path),
-            "first_scl_tif": (
-                str(first_scl_path)
-                if first_scl_path is not None
-                else None
-            ),
-            "second_scl_tif": (
-                str(second_scl_path)
-                if second_scl_path is not None
-                else None
-            ),
-            "scl_changed_tif": (
-                str(scl_changed_path)
-                if scl_changed_path is not None
-                else None
-            ),
+            "first_index_pngs": first_pngs,
+            "second_index_pngs": second_pngs,
+            "change_pngs": change_pngs,
+            "comparison_panel_pngs": panel_pngs,
+            "valid_comparison_mask_png": str(valid_mask_path),
+            "first_scl_png": str(first_scl_path) if first_scl_path else None,
+            "second_scl_png": str(second_scl_path) if second_scl_path else None,
+            "scl_changed_png": str(scl_changed_path) if scl_changed_path else None,
+            "interpreted_change_png": str(interpreted_change_path) if interpreted_change_path else None,
+            "rgb_comparison_png": str(rgb_comparison_path) if rgb_comparison_path else None,
             "index_statistics_csv": str(stats_csv_path),
             "scl_transitions_csv": str(transitions_csv_path),
-            "interpreted_change_tif": (
-                str(interpreted_change_path)
-                if interpreted_change_path is not None
-                else None
-            ),
             "interpreted_change_summary_csv": str(interpreted_csv_path),
         },
+        "png_display_ranges": png_display,
         "index_statistics": statistics,
         "scl_transitions": scl_transitions,
         "interpreted_changes": interpreted_changes,
         "interpretation_thresholds": interpretation_values,
-        "interpretation_caution": (
-            "Possible built-up/road development is an inference from "
-            "SCL and spectral-index changes, not a definitive object "
-            "classification. Buildings, roads, and bare soil require "
-            "additional validation."
-        ),
     }
-    metadata_path.write_text(
-        json.dumps(
-            metadata,
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    metadata_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
 
     result: dict[str, object] = {
         "first_date": normalized_first_date,
@@ -4253,16 +4291,18 @@ def compare_sentinel2_dates(
         "first_source_tifs": first_stacks,
         "second_source_tifs": second_stacks,
         "comparison_dir": comparison_dir,
-        "first_indices_tif": first_indices_path,
-        "second_indices_tif": second_indices_path,
-        "change_tif": change_path,
-        "valid_comparison_mask_tif": valid_mask_path,
-        "first_scl_tif": first_scl_path,
-        "second_scl_tif": second_scl_path,
-        "scl_changed_tif": scl_changed_path,
+        "first_index_pngs": first_pngs,
+        "second_index_pngs": second_pngs,
+        "change_pngs": change_pngs,
+        "comparison_panel_pngs": panel_pngs,
+        "valid_comparison_mask_png": valid_mask_path,
+        "first_scl_png": first_scl_path,
+        "second_scl_png": second_scl_path,
+        "scl_changed_png": scl_changed_path,
+        "interpreted_change_png": interpreted_change_path,
+        "rgb_comparison_png": rgb_comparison_path,
         "index_statistics_csv": stats_csv_path,
         "scl_transitions_csv": transitions_csv_path,
-        "interpreted_change_tif": interpreted_change_path,
         "interpreted_change_summary_csv": interpreted_csv_path,
         "metadata_json": metadata_path,
         "index_statistics": statistics,
@@ -4271,38 +4311,377 @@ def compare_sentinel2_dates(
         "interpretation_thresholds": interpretation_values,
         "grid": grid,
         "scl_mask_applied": scl_mask_applied,
+        # Old TIFF result keys are intentionally empty in PNG-only mode.
+        "first_indices_tif": None,
+        "second_indices_tif": None,
+        "change_tif": None,
+        "first_scl_tif": None,
+        "second_scl_tif": None,
+        "scl_changed_tif": None,
+        "interpreted_change_tif": None,
     }
 
     if not keep_intermediate:
-        shutil.rmtree(
-            intermediate_dir,
-            ignore_errors=True,
-        )
+        shutil.rmtree(intermediate_dir, ignore_errors=True)
 
     print("\nSentinel-2 persistence comparison created")
     print("-----------------------------------------")
     print(f"First date:       {normalized_first_date}")
     print(f"Second date:      {normalized_second_date}")
-    print(
-        "Exact grid:       "
-        f"{grid['width']} x {grid['height']}, "
-        f"CRS {grid['crs']}, "
-        f"resolution {grid['resolution']}"
-    )
-    print(f"Change direction: {normalized_second_date} - {normalized_first_date}")
+    print(f"Exact grid:       {grid['width']} x {grid['height']}, CRS {grid['crs']}, resolution {grid['resolution']}")
     print(f"SCL mask applied: {scl_mask_applied}")
-    print(f"Output directory: {comparison_dir}")
+    print(f"PNG output dir:   {comparison_dir}")
 
     if show_preview:
-        display_sentinel2_comparison(
-            result,
-            columns=preview_columns,
-            max_preview_size=preview_max_size,
-            show_rgb_preview=show_rgb_preview,
-            show_interpreted_changes=show_interpreted_changes,
-        )
+        preview_paths = [Path(value) for value in panel_pngs.values()]
+        if show_rgb_preview and rgb_comparison_path is not None:
+            preview_paths.append(rgb_comparison_path)
+        if show_interpreted_changes and interpreted_change_path is not None:
+            preview_paths.append(interpreted_change_path)
+        _display_png_gallery(preview_paths, columns=preview_columns)
 
     return result
+
+def _event_code_token(value: str) -> str:
+    token = re.sub(r"[^A-Za-z0-9_-]+", "_", str(value).strip()).strip("_")
+    return token.upper()
+
+
+def _event_aoi_token(value: str | None) -> str:
+    token = re.sub(
+        r"[^A-Za-z0-9_-]+",
+        "_",
+        str(value or "AOI01").strip(),
+    ).strip("_")
+    return token.upper() or "AOI01"
+
+
+def _event_sort_key(value: str) -> tuple[int, str]:
+    token = _event_code_token(value)
+    match = re.search(r"(\\d+)", token)
+    return (int(match.group(1)) if match else 10**9, token)
+
+
+def _aoi_sort_key(value: str) -> tuple[int, str]:
+    token = _event_aoi_token(value)
+    match = re.search(r"(\\d+)", token)
+    return (int(match.group(1)) if match else 10**9, token)
+
+
+def _iter_event_aoi_dirs(
+    events_root: str | Path,
+    *,
+    event_codes: Sequence[str] | None = None,
+    aoi_codes: Sequence[str] | None = None,
+    max_events: int | None = None,
+) -> list[tuple[str, str, Path]]:
+    root = Path(events_root).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Events package directory not found: {root}")
+
+    wanted_events = (
+        {_event_code_token(value) for value in event_codes}
+        if event_codes is not None
+        else None
+    )
+    wanted_aois = (
+        {_event_aoi_token(value) for value in aoi_codes}
+        if aoi_codes is not None
+        else None
+    )
+
+    event_dirs = sorted(
+        [path for path in root.iterdir() if path.is_dir() and path.name.upper().startswith("EMSR")],
+        key=lambda path: _event_sort_key(path.name),
+    )
+
+    if wanted_events is not None:
+        event_dirs = [
+            path for path in event_dirs
+            if _event_code_token(path.name) in wanted_events
+        ]
+
+    if max_events is not None:
+        limit = int(max_events)
+        if limit < 1:
+            raise ValueError("max_events must be at least 1 or None.")
+        event_dirs = event_dirs[:limit]
+
+    outputs: list[tuple[str, str, Path]] = []
+    for event_dir in event_dirs:
+        event_code = _event_code_token(event_dir.name)
+        aoi_dirs = sorted(
+            [
+                path for path in event_dir.iterdir()
+                if path.is_dir() and path.name.upper().startswith("AOI")
+            ],
+            key=lambda path: _aoi_sort_key(path.name),
+        )
+
+        # Compatibility with older single-AOI event outputs that placed date
+        # directories directly below EMSRxxxx.
+        if not aoi_dirs:
+            aoi_dirs = [event_dir]
+
+        for aoi_dir in aoi_dirs:
+            aoi_code = (
+                _event_aoi_token(aoi_dir.name)
+                if aoi_dir != event_dir
+                else "AOI01"
+            )
+            if wanted_aois is not None and aoi_code not in wanted_aois:
+                continue
+            outputs.append((event_code, aoi_code, aoi_dir))
+
+    return outputs
+
+
+def _event_date_dirs(aoi_dir: Path) -> list[Path]:
+    output: list[Path] = []
+    for path in aoi_dir.iterdir():
+        if not path.is_dir():
+            continue
+        try:
+            date_type.fromisoformat(path.name)
+        except ValueError:
+            continue
+        output.append(path)
+    return sorted(output, key=lambda path: path.name)
+
+
+def _event_stack_paths(aoi_dir: Path, date_value: DateValue) -> list[Path]:
+    normalized_date = _normalize_date(date_value)
+    date_dir = aoi_dir / normalized_date
+    if not date_dir.is_dir():
+        raise FileNotFoundError(
+            f"Event date directory not found: {date_dir}"
+        )
+
+    candidates = sorted(
+        {
+            path.resolve()
+            for path in date_dir.rglob("*.tif")
+            if path.is_file()
+            and "stack" in path.stem.lower()
+            and "spectral_indices" not in path.stem.lower()
+        },
+        key=lambda path: str(path).lower(),
+    )
+
+    if not candidates:
+        raise FileNotFoundError(
+            f"No packaged Sentinel-2 stack TIFF was found under: {date_dir}"
+        )
+
+    combined = [path for path in candidates if "combined" in path.name.lower()]
+    return combined or candidates
+
+
+def list_event_sentinel2_dates(
+    events_root: str | Path,
+    *,
+    event_code: str,
+    aoi_code: str = "AOI01",
+) -> list[str]:
+    """List packaged Sentinel-2 acquisition dates for one EMSR/AOI."""
+    matches = _iter_event_aoi_dirs(
+        events_root,
+        event_codes=[event_code],
+        aoi_codes=[aoi_code],
+    )
+    if not matches:
+        raise FileNotFoundError(
+            f"Could not resolve {event_code}/{aoi_code} under {events_root}."
+        )
+    _, _, aoi_dir = matches[0]
+    return [path.name for path in _event_date_dirs(aoi_dir)]
+
+
+def create_event_sentinel2_indices(
+    events_root: str | Path = "output/packages/events",
+    *,
+    indices_root: str | Path = "output/indexes",
+    event_codes: Sequence[str] | None = None,
+    aoi_codes: Sequence[str] | None = None,
+    dates: Sequence[DateValue] | None = None,
+    max_events: int | None = None,
+    indices: Sequence[str] = DEFAULT_SENTINEL2_INDICES,
+    reflectance_scale: float | str = "auto",
+    nodata: float = -9999.0,
+    overwrite: bool = False,
+    show_preview: bool = False,
+    show_scl_preview: bool = True,
+    preview_columns: int = 4,
+    preview_max_size: int = 800,
+) -> dict[str, object]:
+    """
+    Generate PNG-only spectral-index products for downloaded EMSR events.
+
+    Output layout:
+        output/indexes/events/<EMSR>/<AOI>/<YYYY-MM-DD>/NDVI.png
+        output/indexes/events/<EMSR>/<AOI>/<YYYY-MM-DD>/NBR.png
+        ...
+    """
+    selected_dates = ({_normalize_date(value) for value in dates} if dates is not None else None)
+    requested = _normalize_sentinel2_indices(indices)
+    output_root = Path(indices_root).expanduser().resolve() / "events"
+    records: list[dict[str, object]] = []
+
+    event_aois = _iter_event_aoi_dirs(
+        events_root, event_codes=event_codes, aoi_codes=aoi_codes, max_events=max_events,
+    )
+    for event_code, aoi_code, aoi_dir in event_aois:
+        for date_dir in _event_date_dirs(aoi_dir):
+            date_value = date_dir.name
+            if selected_dates is not None and date_value not in selected_dates:
+                continue
+
+            stacks = _event_stack_paths(aoi_dir, date_value)
+            for stack_index, stack_path in enumerate(stacks):
+                prefix = f"{stack_index:02d}" if len(stacks) > 1 else ""
+                date_output_dir = output_root / event_code / aoi_code / date_value
+                safe_prefix = _sanitize_png_prefix(prefix)
+                expected_pngs = [date_output_dir / f"{safe_prefix}{name}.png" for name in requested]
+                metadata_json = date_output_dir / f"{safe_prefix}spectral_indices_metadata.json"
+
+                if all(path.is_file() for path in expected_pngs) and metadata_json.is_file() and not overwrite:
+                    print(f"Skip existing PNG indices: {event_code}/{aoi_code}/{date_value}")
+                    records.append({
+                        "status": "skipped_existing",
+                        "event_code": event_code,
+                        "aoi_code": aoi_code,
+                        "date": date_value,
+                        "source_tif": stack_path,
+                        "output_dir": date_output_dir,
+                        "output_pngs": {name: path for name, path in zip(requested, expected_pngs)},
+                        "metadata_json": metadata_json,
+                    })
+                    continue
+
+                result = calculate_sentinel2_indices(
+                    stack_path,
+                    indices=requested,
+                    output_dir=date_output_dir,
+                    filename_prefix=prefix,
+                    reflectance_scale=reflectance_scale,
+                    nodata=nodata,
+                    show_preview=show_preview,
+                    show_scl_preview=show_scl_preview,
+                    preview_columns=preview_columns,
+                    preview_max_size=preview_max_size,
+                    export_png=True,
+                    write_tiff=False,
+                )
+                records.append({
+                    "status": "created",
+                    "event_code": event_code,
+                    "aoi_code": aoi_code,
+                    "date": date_value,
+                    **result,
+                })
+
+    created = sum(row["status"] == "created" for row in records)
+    skipped = sum(row["status"] == "skipped_existing" for row in records)
+    print("\nEvent spectral indices (PNG only)")
+    print("---------------------------------")
+    print(f"Output root: {output_root}")
+    print(f"Created:     {created}")
+    print(f"Existing:    {skipped}")
+    return {
+        "events_root": Path(events_root).expanduser().resolve(),
+        "indices_root": output_root,
+        "created": created,
+        "skipped_existing": skipped,
+        "records": records,
+    }
+
+def compare_event_sentinel2_dates(
+    events_root: str | Path = "output/packages/events",
+    *,
+    event_code: str,
+    aoi_code: str = "AOI01",
+    first_date: DateValue,
+    second_date: DateValue,
+    indices_root: str | Path = "output/indexes",
+    indices: Sequence[str] = DEFAULT_SENTINEL2_INDICES,
+    reference: str = "first",
+    target_resolution: float | Sequence[float] | None = None,
+    reflectance_scale: float | str = "auto",
+    nodata: float = -9999.0,
+    use_scl_mask: bool = True,
+    invalid_scl_classes: Sequence[int] = (0, 1, 3, 8, 9, 10, 11),
+    change_thresholds: dict[str, float] | None = None,
+    show_preview: bool = True,
+    show_rgb_preview: bool = True,
+    show_interpreted_changes: bool = True,
+    interpret_changes: bool = True,
+    interpretation_thresholds: dict[str, float] | None = None,
+    preview_columns: int = 1,
+    preview_max_size: int = 700,
+    keep_intermediate: bool = False,
+    max_pixels: int = 40_000_000,
+) -> dict[str, object]:
+    """
+    Compare two dates from one downloaded EMSR/AOI and write all comparison
+    products under output/indexes/events/<EMSR>/<AOI>/comparisons/.
+    """
+    matches = _iter_event_aoi_dirs(
+        events_root,
+        event_codes=[event_code],
+        aoi_codes=[aoi_code],
+    )
+    if not matches:
+        raise FileNotFoundError(
+            f"Could not resolve {event_code}/{aoi_code} under {events_root}."
+        )
+
+    normalized_event = _event_code_token(event_code)
+    normalized_aoi = _event_aoi_token(aoi_code)
+    _, _, aoi_dir = matches[0]
+    first = _normalize_date(first_date)
+    second = _normalize_date(second_date)
+
+    first_tifs = _event_stack_paths(aoi_dir, first)
+    second_tifs = _event_stack_paths(aoi_dir, second)
+    comparison_dir = (
+        Path(indices_root).expanduser().resolve()
+        / "events"
+        / normalized_event
+        / normalized_aoi
+        / "comparisons"
+        / f"{first}_to_{second}"
+    )
+
+    result = compare_sentinel2_dates(
+        root_dir="output/downloads",
+        first_date=first,
+        second_date=second,
+        first_tifs=first_tifs,
+        second_tifs=second_tifs,
+        indices=indices,
+        output_dir=comparison_dir,
+        reference=reference,
+        target_resolution=target_resolution,
+        reflectance_scale=reflectance_scale,
+        nodata=nodata,
+        use_scl_mask=use_scl_mask,
+        invalid_scl_classes=invalid_scl_classes,
+        change_thresholds=change_thresholds,
+        show_preview=show_preview,
+        show_rgb_preview=show_rgb_preview,
+        show_interpreted_changes=show_interpreted_changes,
+        interpret_changes=interpret_changes,
+        interpretation_thresholds=interpretation_thresholds,
+        preview_columns=preview_columns,
+        preview_max_size=preview_max_size,
+        keep_intermediate=keep_intermediate,
+        max_pixels=max_pixels,
+    )
+    result["event_code"] = normalized_event
+    result["aoi_code"] = normalized_aoi
+    result["event_indices_root"] = comparison_dir.parent.parent
+    return result
+
 
 def get_s1(
     bbox: BBox,
@@ -4378,6 +4757,9 @@ def get_s2(
     overwrite: bool = False,
     dry_run: bool = False,
     verbose: bool = True,
+    preferred_l2a_item_id: str | None = None,
+    single_largest_item: bool = False,
+    target_grid: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Download Sentinel-2 data.
@@ -4413,6 +4795,16 @@ def get_s2(
 
     combined = mission_key in {"COMBINED", "VIRTUAL"}
 
+    if not combined and preferred_l2a_item_id is not None:
+        raise ValueError(
+            "preferred_l2a_item_id is only supported with mission='COMBINED'."
+        )
+
+    if not combined and target_grid is not None:
+        raise ValueError(
+            "target_grid is only supported with mission='COMBINED'."
+        )
+
     if combined and _normalize_assets(assets) is not None:
         raise ValueError(
             "Custom assets are not supported with mission='COMBINED'. "
@@ -4440,6 +4832,9 @@ def get_s2(
         overwrite=overwrite,
         dry_run=dry_run,
         verbose=verbose,
+        preferred_l2a_item_id=preferred_l2a_item_id if combined else None,
+        single_largest_item=single_largest_item if combined else False,
+        sentinel2_target_grid=target_grid if combined else None,
     )
 
 
@@ -4632,9 +5027,12 @@ __all__ = [
     "display_sentinel2_indices",
     "calculate_sentinel2_indices",
     "create_sentinel2_indices",
+    "create_event_sentinel2_indices",
+    "list_event_sentinel2_dates",
     "find_sentinel2_stacks",
     "display_sentinel2_comparison",
     "compare_sentinel2_dates",
+    "compare_event_sentinel2_dates",
     "search_available_dates",
     "check_downloaded",
     "get_s1",

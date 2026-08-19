@@ -1,0 +1,2561 @@
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import tempfile
+from datetime import date as date_type
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+import rasterio
+from rasterio.windows import from_bounds
+from rasterio.warp import Resampling, reproject, transform_bounds
+from pyproj import CRS, Transformer
+from shapely.geometry import box as shapely_box, shape as shapely_shape
+from shapely.ops import transform as shapely_transform
+
+from stac.client import search_stac_items
+from stac.config import (
+    SENTINEL_2_CLOUD_PROBABILITY_TOKEN,
+    SENTINEL_2_COMBINED_L2A_ASSETS,
+)
+from stac.notebook_api import get_s2, search_available_dates
+from stac.s3_client import get_cdse_bucket_name
+from stac.s3_downloader import (
+    download_s3_object,
+    find_product_prefixes_for_item,
+    list_s3_objects_under_prefix,
+)
+from stac.service import estimate_stac_item_download_sizes
+from stac.sentinel2_packager import (
+    build_target_grid,
+    normalize_target_grid,
+    target_grid_fingerprint,
+    target_grid_to_jsonable,
+    target_grids_equal,
+)
+
+
+BBox = Sequence[float]
+DateValue = str | date_type
+
+DEFAULT_CURRENT_START = "2026-08-01"
+DEFAULT_CURRENT_END = "2026-08-14"
+DEFAULT_MAX_CLOUD_COVER = 20.0
+DEFAULT_CLOUD_PROBABILITY_THRESHOLD = 40.0
+DEFAULT_CLOUD_DETAIL_CANDIDATES = 5
+DEFAULT_EXCELLENT_AOI_COVERAGE = 98.0
+DEFAULT_PREFERRED_AOI_COVERAGE = 95.0
+DEFAULT_MINIMUM_AOI_COVERAGE = 80.0
+DEFAULT_AOI_EDGE_BUFFER_METERS = 500.0
+DEFAULT_TARGET_RESOLUTION_M = 10.0
+REFERENCE_GRID_FILENAME = "reference_grid.json"
+
+
+class EventDatasetError(RuntimeError):
+    """Raised when an EMSR/AOI event dataset cannot be planned or built."""
+
+
+def _normalize_date(value: DateValue) -> date_type:
+    if isinstance(value, date_type):
+        return value
+
+    try:
+        return date_type.fromisoformat(str(value).strip())
+    except ValueError as exc:
+        raise EventDatasetError(
+            f"Invalid date {value!r}; expected YYYY-MM-DD."
+        ) from exc
+
+
+def _normalize_bbox(value: BBox) -> list[float]:
+    try:
+        bbox = [float(item) for item in value]
+    except (TypeError, ValueError) as exc:
+        raise EventDatasetError(
+            "Event bbox must contain four numeric values."
+        ) from exc
+
+    if len(bbox) != 4:
+        raise EventDatasetError(
+            "Event bbox must be [min_lon, min_lat, max_lon, max_lat]."
+        )
+
+    min_lon, min_lat, max_lon, max_lat = bbox
+
+    if min_lon >= max_lon or min_lat >= max_lat:
+        raise EventDatasetError(f"Invalid bbox order: {bbox}")
+
+    return bbox
+
+
+def _sanitize_token(value: str, fallback: str) -> str:
+    token = re.sub(r"[^A-Za-z0-9_-]+", "_", str(value).strip()).strip("_")
+    return token.upper() if token else fallback
+
+
+def _sanitize_event_code(value: str) -> str:
+    return _sanitize_token(value, "UNKNOWN_EVENT")
+
+
+def _sanitize_aoi_code(value: str | None) -> str:
+    return _sanitize_token(value or "AOI01", "AOI01")
+
+
+def _event_code_sort_key(value: str) -> tuple[int, str]:
+    normalized = _sanitize_event_code(value)
+    match = re.search(r"(\d+)", normalized)
+    return (int(match.group(1)) if match else 10**9, normalized)
+
+
+def _aoi_code_sort_key(value: str) -> tuple[int, str]:
+    normalized = _sanitize_aoi_code(value)
+    match = re.search(r"(\d+)", normalized)
+    return (int(match.group(1)) if match else 10**9, normalized)
+
+
+def resolve_event_json(event_path: str | Path) -> Path:
+    """Resolve a direct JSON path or a folder containing one bbox JSON."""
+    path = Path(event_path).expanduser()
+
+    if path.is_file():
+        if path.suffix.lower() != ".json":
+            raise EventDatasetError(f"Expected a JSON event file, got: {path}")
+        return path.resolve()
+
+    if not path.is_dir():
+        raise FileNotFoundError(f"Event/AOI path does not exist: {path}")
+
+    bbox_json = path / "bbox.json"
+    if bbox_json.is_file():
+        return bbox_json.resolve()
+
+    json_files = sorted(path.glob("*.json"))
+    if len(json_files) == 1:
+        return json_files[0].resolve()
+
+    if not json_files:
+        raise EventDatasetError(f"No JSON file was found inside: {path}")
+
+    raise EventDatasetError(
+        "More than one JSON file exists in the supplied folder. "
+        "Pass the desired bbox JSON explicitly.\n  - "
+        + "\n  - ".join(str(item) for item in json_files)
+    )
+
+
+def load_emsr_event(event_path: str | Path) -> dict[str, Any]:
+    """Load one EMSR AOI bbox JSON."""
+    json_path = resolve_event_json(event_path)
+
+    try:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise EventDatasetError(f"Invalid JSON in {json_path}: {exc}") from exc
+
+    event = payload.get("event")
+    spatial = payload.get("spatial")
+    aoi = payload.get("aoi")
+
+    if not isinstance(event, dict):
+        raise EventDatasetError("Missing JSON object: event")
+    if not isinstance(spatial, dict):
+        raise EventDatasetError("Missing JSON object: spatial")
+    if not isinstance(aoi, dict):
+        aoi = {}
+
+    raw_code = event.get("code")
+    raw_event_time = event.get("event_time")
+    raw_bbox = spatial.get("bbox")
+
+    if not raw_code:
+        raise EventDatasetError("Missing event.code in EMSR JSON.")
+    if not raw_event_time:
+        raise EventDatasetError("Missing event.event_time in EMSR JSON.")
+    if raw_bbox is None:
+        raise EventDatasetError("Missing spatial.bbox in EMSR JSON.")
+
+    try:
+        event_datetime = datetime.fromisoformat(str(raw_event_time))
+    except ValueError as exc:
+        raise EventDatasetError(
+            f"Invalid event.event_time: {raw_event_time!r}"
+        ) from exc
+
+    path_aoi = json_path.parent.name if json_path.parent.name.upper().startswith("AOI") else None
+    aoi_code = _sanitize_aoi_code(str(aoi.get("code") or path_aoi or "AOI01"))
+
+    return {
+        "source_json": json_path,
+        "event_code": _sanitize_event_code(str(raw_code)),
+        "event_name": str(event.get("name") or ""),
+        "category": str(event.get("category") or ""),
+        "subcategory": str(event.get("subcategory") or ""),
+        "event_time": event_datetime.isoformat(),
+        "event_date": event_datetime.date(),
+        "aoi_code": aoi_code,
+        "aoi_name": str(aoi.get("name") or aoi_code),
+        "bbox": _normalize_bbox(raw_bbox),
+        "payload": payload,
+    }
+
+
+def _search_combined_dates(
+    bbox: list[float],
+    start_date: date_type,
+    end_date: date_type,
+) -> list[date_type]:
+    if start_date > end_date:
+        return []
+
+    result = search_available_dates(
+        bbox,
+        start_date.isoformat(),
+        end_date.isoformat(),
+        mission="S2",
+        product="COMBINED",
+        assets=None,
+    )
+
+    dates: list[date_type] = []
+    for value in result:
+        try:
+            dates.append(date_type.fromisoformat(str(value)))
+        except ValueError:
+            continue
+
+    return sorted(set(dates))
+
+
+def _extract_item_date(item: dict[str, Any]) -> date_type | None:
+    properties = item.get("properties")
+    if not isinstance(properties, dict):
+        return None
+
+    for key in ("datetime", "start_datetime", "end_datetime"):
+        raw_value = properties.get(key)
+        if not raw_value:
+            continue
+        try:
+            return datetime.fromisoformat(
+                str(raw_value).replace("Z", "+00:00")
+            ).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _extract_cloud_cover(item: dict[str, Any]) -> float | None:
+    properties = item.get("properties")
+    if not isinstance(properties, dict):
+        return None
+
+    for key in ("eo:cloud_cover", "cloudCover", "cloud_cover", "s2:cloud_cover"):
+        value = properties.get(key)
+        if value is None:
+            continue
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _date_preference_key(
+    candidate_date: date_type,
+    target: date_type,
+    *,
+    prefer: str,
+) -> tuple[int, int]:
+    mode = str(prefer).strip().lower()
+    if mode == "latest":
+        return (-candidate_date.toordinal(), 0)
+    if mode == "earliest":
+        return (candidate_date.toordinal(), 0)
+    if mode != "nearest":
+        raise ValueError("prefer must be 'nearest', 'latest', or 'earliest'.")
+    return (abs((candidate_date - target).days), candidate_date.toordinal())
+
+
+def _search_combined_candidates(
+    bbox: list[float],
+    start_date: date_type,
+    end_date: date_type,
+) -> list[dict[str, Any]]:
+    dates = _search_combined_dates(bbox, start_date, end_date)
+    allowed_dates = set(dates)
+
+    items = search_stac_items(
+        bbox=bbox,
+        start_date=start_date.isoformat(),
+        end_date=end_date.isoformat(),
+        collections=["sentinel-2-l2a"],
+        limit=100,
+        verbose=False,
+    )
+
+    grouped: dict[date_type, list[dict[str, Any]]] = {}
+    for item in items:
+        item_date = _extract_item_date(item)
+        if item_date is None or item_date not in allowed_dates:
+            continue
+        grouped.setdefault(item_date, []).append(item)
+
+    candidates: list[dict[str, Any]] = []
+    for candidate_date in dates:
+        date_items = grouped.get(candidate_date, [])
+        clouds = [
+            value
+            for item in date_items
+            if (value := _extract_cloud_cover(item)) is not None
+        ]
+        candidates.append(
+            {
+                "date": candidate_date,
+                "items": date_items,
+                "item_count": len(date_items),
+                "stac_mean_cloud_cover": (
+                    sum(clouds) / len(clouds) if clouds else None
+                ),
+                "stac_min_cloud_cover": min(clouds) if clouds else None,
+                "stac_max_cloud_cover": max(clouds) if clouds else None,
+            }
+        )
+
+    return candidates
+
+
+def _shortlist_candidates(
+    candidates: Sequence[dict[str, Any]],
+    bbox: list[float],
+    target: date_type,
+    *,
+    prefer: str,
+    detail_limit: int,
+    excellent_aoi_coverage: float,
+    preferred_aoi_coverage: float,
+    minimum_aoi_coverage: float,
+    aoi_edge_buffer_meters: float,
+) -> list[dict[str, Any]]:
+    candidate_list = [dict(row) for row in candidates]
+
+    # Geometry is cheap compared with downloading cloud masks. Annotate every
+    # available date with its best raw-item footprint so the detailed shortlist
+    # cannot accidentally omit the only full-coverage acquisition.
+    for row in candidate_list:
+        coverage_metrics = [
+            _item_aoi_coverage_metrics(
+                item,
+                bbox,
+                excellent_aoi_coverage=excellent_aoi_coverage,
+                preferred_aoi_coverage=preferred_aoi_coverage,
+                minimum_aoi_coverage=minimum_aoi_coverage,
+                aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+            )
+            for item in row.get("items", [])
+        ]
+        measured = [
+            metric for metric in coverage_metrics
+            if isinstance(metric.get("aoi_coverage_percent"), (int, float))
+        ]
+        if measured:
+            best = max(
+                measured,
+                key=lambda metric: (
+                    int(metric.get("coverage_tier_rank", -1)),
+                    float(metric.get("aoi_coverage_percent") or 0.0),
+                    float(metric.get("buffered_aoi_coverage_percent") or 0.0),
+                ),
+            )
+            row["max_item_aoi_coverage_percent"] = best.get("aoi_coverage_percent")
+            row["max_item_buffered_aoi_coverage_percent"] = best.get("buffered_aoi_coverage_percent")
+            row["max_item_coverage_tier_rank"] = best.get("coverage_tier_rank", -1)
+        else:
+            row["max_item_aoi_coverage_percent"] = None
+            row["max_item_buffered_aoi_coverage_percent"] = None
+            row["max_item_coverage_tier_rank"] = -1
+
+    if len(candidate_list) <= detail_limit:
+        return candidate_list
+
+    temporal_count = max(1, detail_limit // 2)
+    coverage_count = 1 if detail_limit >= 3 else 0
+    cloud_count = max(0, detail_limit - temporal_count - coverage_count)
+
+    temporal = sorted(
+        candidate_list,
+        key=lambda row: _date_preference_key(row["date"], target, prefer=prefer),
+    )[:temporal_count]
+
+    coverage = sorted(
+        candidate_list,
+        key=lambda row: (
+            -int(row.get("max_item_coverage_tier_rank", -1)),
+            -float(row.get("max_item_aoi_coverage_percent") or -1.0),
+            -float(row.get("max_item_buffered_aoi_coverage_percent") or -1.0),
+            _date_preference_key(row["date"], target, prefer=prefer),
+        ),
+    )[:coverage_count]
+
+    cloudy = sorted(
+        candidate_list,
+        key=lambda row: (
+            float(row["stac_min_cloud_cover"])
+            if row.get("stac_min_cloud_cover") is not None
+            else 1e9,
+            -int(row.get("max_item_coverage_tier_rank", -1)),
+            _date_preference_key(row["date"], target, prefer=prefer),
+        ),
+    )[:cloud_count]
+
+    selected: dict[date_type, dict[str, Any]] = {}
+    for row in [*temporal, *coverage, *cloudy]:
+        selected[row["date"]] = row
+
+    if len(selected) < detail_limit:
+        for row in sorted(
+            candidate_list,
+            key=lambda row: (
+                -int(row.get("max_item_coverage_tier_rank", -1)),
+                _date_preference_key(row["date"], target, prefer=prefer),
+            ),
+        ):
+            selected.setdefault(row["date"], row)
+            if len(selected) >= detail_limit:
+                break
+
+    return list(selected.values())
+
+
+def _local_projected_crs(bbox: list[float]) -> CRS:
+    """Return a local UTM CRS suitable for AOI area/buffer calculations."""
+    min_lon, min_lat, max_lon, max_lat = bbox
+    center_lon = (min_lon + max_lon) / 2.0
+    center_lat = (min_lat + max_lat) / 2.0
+    zone = int((center_lon + 180.0) // 6.0) + 1
+    zone = max(1, min(60, zone))
+    epsg = (32600 if center_lat >= 0.0 else 32700) + zone
+    return CRS.from_epsg(epsg)
+
+
+def _item_geometry_wgs84(item: dict[str, Any]):
+    """Return a valid Shapely geometry for a STAC item when possible."""
+    geometry = item.get("geometry")
+    geom = None
+
+    if isinstance(geometry, dict):
+        try:
+            geom = shapely_shape(geometry)
+        except Exception:
+            geom = None
+
+    if geom is None or geom.is_empty:
+        raw_bbox = item.get("bbox")
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4:
+            try:
+                geom = shapely_box(
+                    float(raw_bbox[0]),
+                    float(raw_bbox[1]),
+                    float(raw_bbox[2]),
+                    float(raw_bbox[3]),
+                )
+            except (TypeError, ValueError):
+                geom = None
+
+    if geom is None or geom.is_empty:
+        return None
+
+    if not geom.is_valid:
+        try:
+            geom = geom.buffer(0)
+        except Exception:
+            return None
+
+    return None if geom.is_empty else geom
+
+
+def _coverage_tier(
+    coverage_percent: float,
+    *,
+    excellent_aoi_coverage: float,
+    preferred_aoi_coverage: float,
+    minimum_aoi_coverage: float,
+) -> tuple[str, int]:
+    if coverage_percent >= float(excellent_aoi_coverage):
+        return "excellent", 3
+    if coverage_percent >= float(preferred_aoi_coverage):
+        return "preferred", 2
+    if coverage_percent >= float(minimum_aoi_coverage):
+        return "partial", 1
+    if coverage_percent > 0.0:
+        return "poor_fallback", 0
+    return "no_intersection", -1
+
+
+def _item_aoi_coverage_metrics(
+    item: dict[str, Any],
+    bbox: list[float],
+    *,
+    excellent_aoi_coverage: float,
+    preferred_aoi_coverage: float,
+    minimum_aoi_coverage: float,
+    aoi_edge_buffer_meters: float,
+) -> dict[str, Any]:
+    """Measure real polygon overlap rather than only STAC bbox overlap."""
+    item_id = str(item.get("id") or "")
+    output: dict[str, Any] = {
+        "item": item,
+        "item_id": item_id,
+        "aoi_coverage_percent": None,
+        "buffered_aoi_coverage_percent": None,
+        "coverage_tier": "unknown",
+        "coverage_tier_rank": -1,
+        "geometry_intersects_aoi": False,
+    }
+
+    item_geom = _item_geometry_wgs84(item)
+    if item_geom is None:
+        return output
+
+    aoi_geom = shapely_box(*bbox)
+    if not item_geom.intersects(aoi_geom):
+        output["coverage_tier"] = "no_intersection"
+        return output
+
+    output["geometry_intersects_aoi"] = True
+
+    try:
+        local_crs = _local_projected_crs(bbox)
+        transformer = Transformer.from_crs(
+            "EPSG:4326",
+            local_crs,
+            always_xy=True,
+        )
+        project = transformer.transform
+        aoi_projected = shapely_transform(project, aoi_geom)
+        item_projected = shapely_transform(project, item_geom)
+
+        aoi_area = float(aoi_projected.area)
+        if aoi_area <= 0.0:
+            return output
+
+        overlap_area = float(aoi_projected.intersection(item_projected).area)
+        coverage_percent = max(0.0, min(100.0, 100.0 * overlap_area / aoi_area))
+
+        buffer_m = max(0.0, float(aoi_edge_buffer_meters))
+        if buffer_m > 0.0:
+            buffered_aoi = aoi_projected.buffer(buffer_m)
+            buffered_area = float(buffered_aoi.area)
+            buffered_overlap = float(buffered_aoi.intersection(item_projected).area)
+            buffered_percent = (
+                max(0.0, min(100.0, 100.0 * buffered_overlap / buffered_area))
+                if buffered_area > 0.0
+                else coverage_percent
+            )
+        else:
+            buffered_percent = coverage_percent
+
+        tier, rank = _coverage_tier(
+            coverage_percent,
+            excellent_aoi_coverage=excellent_aoi_coverage,
+            preferred_aoi_coverage=preferred_aoi_coverage,
+            minimum_aoi_coverage=minimum_aoi_coverage,
+        )
+        output.update(
+            {
+                "aoi_coverage_percent": coverage_percent,
+                "buffered_aoi_coverage_percent": buffered_percent,
+                "coverage_tier": tier,
+                "coverage_tier_rank": rank,
+            }
+        )
+    except Exception as exc:
+        output["coverage_evaluation_error"] = str(exc)
+
+    return output
+
+
+def _extract_mgrs_tile(item: dict[str, Any] | None) -> str | None:
+    if not isinstance(item, dict):
+        return None
+
+    properties = item.get("properties")
+    if isinstance(properties, dict):
+        for key in ("s2:mgrs_tile", "mgrs:tile", "mgrs_tile"):
+            value = properties.get(key)
+            if value:
+                token = str(value).upper().strip()
+                if re.fullmatch(r"T?[0-9]{2}[A-Z]{3}", token):
+                    return token if token.startswith("T") else f"T{token}"
+
+    match = re.search(r"T[0-9]{2}[A-Z]{3}", str(item.get("id") or "").upper())
+    return match.group(0) if match else None
+
+
+def _estimate_item_sizes(items: Sequence[dict[str, Any]]) -> dict[str, int]:
+    if not items:
+        return {}
+    return estimate_stac_item_download_sizes(
+        list(items),
+        requested_assets=list(SENTINEL_2_COMBINED_L2A_ASSETS),
+        output_dir="output/_cloud_eval_size_probe",
+    )
+
+
+def _find_cloud_probability_object(
+    item: dict[str, Any],
+) -> dict[str, Any] | None:
+    bucket = get_cdse_bucket_name()
+    token = SENTINEL_2_CLOUD_PROBABILITY_TOKEN.upper()
+    candidates: list[dict[str, Any]] = []
+
+    for prefix in find_product_prefixes_for_item(item):
+        for obj in list_s3_objects_under_prefix(bucket=bucket, prefix=prefix):
+            key = str(obj.get("key") or "")
+            filename = Path(key).name.upper()
+            if token not in filename:
+                continue
+            if not key.lower().endswith((".jp2", ".tif", ".tiff")):
+                continue
+            candidates.append(obj)
+
+    if not candidates:
+        return None
+
+    return max(
+        candidates,
+        key=lambda row: int(row.get("size_bytes") or 0),
+    )
+
+
+def _read_aoi_cloud_probability(
+    raster_path: Path,
+    bbox: list[float],
+    *,
+    cloud_probability_threshold: float,
+) -> dict[str, float] | None:
+    with rasterio.open(raster_path) as src:
+        if src.crs is None:
+            return None
+
+        left, bottom, right, top = transform_bounds(
+            "EPSG:4326",
+            src.crs,
+            *bbox,
+            densify_pts=21,
+        )
+
+        raster_left = max(left, src.bounds.left)
+        raster_bottom = max(bottom, src.bounds.bottom)
+        raster_right = min(right, src.bounds.right)
+        raster_top = min(top, src.bounds.top)
+
+        if raster_left >= raster_right or raster_bottom >= raster_top:
+            return None
+
+        window = from_bounds(
+            raster_left,
+            raster_bottom,
+            raster_right,
+            raster_top,
+            transform=src.transform,
+        ).round_offsets().round_lengths()
+
+        array = src.read(1, window=window, masked=True)
+        values = np.asarray(array.filled(np.nan), dtype=np.float32)
+        valid = np.isfinite(values) & (values >= 0.0) & (values <= 100.0)
+
+        if not np.any(valid):
+            return None
+
+        valid_values = values[valid]
+        cloudy = valid_values >= float(cloud_probability_threshold)
+
+        return {
+            "aoi_cloud_fraction": 100.0 * float(np.mean(cloudy)),
+            "aoi_mean_cloud_probability": float(np.mean(valid_values)),
+            "aoi_p90_cloud_probability": float(np.percentile(valid_values, 90)),
+            "aoi_valid_cloud_pixels": int(valid_values.size),
+        }
+
+
+def _evaluate_item_cloud_mask(
+    item: dict[str, Any],
+    bbox: list[float],
+    *,
+    cloud_probability_threshold: float,
+) -> dict[str, Any]:
+    output: dict[str, Any] = {
+        "aoi_cloud_fraction": None,
+        "aoi_mean_cloud_probability": None,
+        "aoi_p90_cloud_probability": None,
+        "aoi_valid_cloud_pixels": 0,
+        "cloud_evaluation_source": "STAC metadata fallback",
+    }
+
+    cloud_object = _find_cloud_probability_object(item)
+    if cloud_object is None:
+        return output
+
+    key = str(cloud_object.get("key") or "")
+    if not key:
+        return output
+
+    bucket = get_cdse_bucket_name()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="emsr_cloud_eval_") as temp_dir:
+            temp_path = Path(temp_dir) / Path(key).name
+            result = download_s3_object(
+                bucket=bucket,
+                key=key,
+                output_path=temp_path,
+                overwrite=True,
+                total_size=(
+                    int(cloud_object.get("size_bytes"))
+                    if cloud_object.get("size_bytes") is not None
+                    else None
+                ),
+                verbose=False,
+            )
+
+            downloaded_path = Path(str(result.get("output_path") or temp_path))
+            if not downloaded_path.is_file():
+                return output
+
+            stats = _read_aoi_cloud_probability(
+                downloaded_path,
+                bbox,
+                cloud_probability_threshold=cloud_probability_threshold,
+            )
+            if stats:
+                output.update(stats)
+                output["cloud_evaluation_source"] = "AOI MSK_CLDPRB_20m"
+    except Exception as exc:
+        output["cloud_evaluation_error"] = str(exc)
+
+    return output
+
+
+def _product_selection_sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    """Tie-break within an already-selected coverage tier."""
+    cloud = row.get("aoi_cloud_fraction")
+    stac_cloud = row.get("selected_item_stac_cloud_cover")
+    buffered = row.get("buffered_aoi_coverage_percent")
+    coverage = row.get("aoi_coverage_percent")
+    raw_size_value = int(row.get("selected_raw_size_bytes") or 0)
+    raw_size = raw_size_value if raw_size_value > 0 else 10**30
+
+    if isinstance(cloud, (int, float)):
+        cloud_key = float(cloud)
+        source_rank = 0
+    elif isinstance(stac_cloud, (int, float)):
+        cloud_key = float(stac_cloud)
+        source_rank = 1
+    else:
+        cloud_key = 1e9
+        source_rank = 2
+
+    return (
+        source_rank,
+        cloud_key,
+        -float(buffered if isinstance(buffered, (int, float)) else -1.0),
+        -float(coverage if isinstance(coverage, (int, float)) else -1.0),
+        raw_size,
+        str(row.get("selected_l2a_item_id") or ""),
+    )
+
+
+def _evaluate_candidate_aoi_cloud(
+    candidate: dict[str, Any],
+    bbox: list[float],
+    *,
+    max_cloud_cover: float | None,
+    cloud_probability_threshold: float,
+    excellent_aoi_coverage: float,
+    preferred_aoi_coverage: float,
+    minimum_aoi_coverage: float,
+    aoi_edge_buffer_meters: float,
+) -> dict[str, Any]:
+    """Choose the best single L2A product for one acquisition date."""
+    output = dict(candidate)
+    items = list(candidate.get("items", []))
+    output["product_candidate_count"] = len(items)
+
+    geometry_rows = [
+        _item_aoi_coverage_metrics(
+            item,
+            bbox,
+            excellent_aoi_coverage=excellent_aoi_coverage,
+            preferred_aoi_coverage=preferred_aoi_coverage,
+            minimum_aoi_coverage=minimum_aoi_coverage,
+            aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+        )
+        for item in items
+    ]
+
+    measurable = [
+        row
+        for row in geometry_rows
+        if row.get("geometry_intersects_aoi")
+        and isinstance(row.get("aoi_coverage_percent"), (int, float))
+        and float(row["aoi_coverage_percent"]) > 0.0
+    ]
+
+    if measurable:
+        best_tier_rank = max(int(row.get("coverage_tier_rank", -1)) for row in measurable)
+        tier_pool = [
+            row for row in measurable
+            if int(row.get("coverage_tier_rank", -1)) == best_tier_rank
+        ]
+
+        # Prefer products that not only cover the AOI itself, but also cover a
+        # 500 m (configurable) safety envelope around it. This is what avoids
+        # edge/corner/tilted granules when an equally complete central granule
+        # exists. If no candidate has a safe margin, fall back to the whole tier.
+        buffered_safe = [
+            row for row in tier_pool
+            if isinstance(row.get("buffered_aoi_coverage_percent"), (int, float))
+            and float(row["buffered_aoi_coverage_percent"]) >= float(preferred_aoi_coverage)
+        ]
+        coverage_pool = buffered_safe or tier_pool
+        buffered_margin_preferred = bool(buffered_safe)
+        tier_pool_count = len(tier_pool)
+    else:
+        # STAC search itself is spatially filtered. If a provider item lacks a
+        # usable geometry, retain it only as a last-resort metadata fallback.
+        coverage_pool = [
+            {
+                **row,
+                "coverage_tier": "geometry_unavailable_fallback",
+                "coverage_tier_rank": -1,
+            }
+            for row in geometry_rows
+        ]
+        buffered_margin_preferred = False
+        tier_pool_count = len(coverage_pool)
+
+    if not coverage_pool:
+        output.update(
+            {
+                "selected_l2a_item_id": None,
+                "selected_raw_size_bytes": 0,
+                "selected_mgrs_tile": None,
+                "aoi_coverage_percent": None,
+                "buffered_aoi_coverage_percent": None,
+                "coverage_tier": "no_candidate",
+                "coverage_tier_rank": -1,
+                "aoi_cloud_fraction": None,
+                "aoi_mean_cloud_probability": None,
+                "aoi_p90_cloud_probability": None,
+                "aoi_valid_cloud_pixels": 0,
+                "clear_aoi_percent": None,
+                "selected_item_stac_cloud_cover": None,
+                "cloud_evaluation_source": "none",
+                "product_selection_reason": "no intersecting Sentinel-2 L2A product",
+                "coverage_tier_pool_count": 0,
+                "coverage_pool_count": 0,
+                "buffered_margin_preferred": False,
+            }
+        )
+        return output
+
+    size_map = _estimate_item_sizes([row["item"] for row in coverage_pool])
+    evaluated_products: list[dict[str, Any]] = []
+
+    for product_index, row in enumerate(
+        sorted(
+            coverage_pool,
+            key=lambda value: (
+                -float(value.get("aoi_coverage_percent") or -1.0),
+                -float(value.get("buffered_aoi_coverage_percent") or -1.0),
+                str(value.get("item_id") or ""),
+            ),
+        ),
+        start=1,
+    ):
+        item = row["item"]
+        item_id = str(item.get("id") or "")
+        coverage_value = row.get("aoi_coverage_percent")
+        coverage_text = (
+            f"{float(coverage_value):.2f}%"
+            if isinstance(coverage_value, (int, float))
+            else "unknown"
+        )
+        print(
+            f"      product {product_index}/{len(coverage_pool)}: "
+            f"{item_id} | AOI coverage {coverage_text}"
+        )
+
+        product = {
+            **row,
+            "selected_l2a_item_id": item_id,
+            "selected_raw_size_bytes": int(size_map.get(item_id, 0)),
+            "selected_mgrs_tile": _extract_mgrs_tile(item),
+            "selected_item_stac_cloud_cover": _extract_cloud_cover(item),
+        }
+        product.update(
+            _evaluate_item_cloud_mask(
+                item,
+                bbox,
+                cloud_probability_threshold=cloud_probability_threshold,
+            )
+        )
+
+        cloud_fraction = product.get("aoi_cloud_fraction")
+        coverage_percent = product.get("aoi_coverage_percent")
+        if isinstance(cloud_fraction, (int, float)) and isinstance(coverage_percent, (int, float)):
+            product["clear_aoi_percent"] = (
+                float(coverage_percent) * (1.0 - float(cloud_fraction) / 100.0)
+            )
+        else:
+            product["clear_aoi_percent"] = None
+
+        evaluated_products.append(product)
+
+    local_measured = [
+        row for row in evaluated_products
+        if isinstance(row.get("aoi_cloud_fraction"), (int, float))
+    ]
+    metadata_measured = [
+        row for row in evaluated_products
+        if isinstance(row.get("selected_item_stac_cloud_cover"), (int, float))
+    ]
+
+    if local_measured:
+        if max_cloud_cover is not None:
+            acceptable = [
+                row for row in local_measured
+                if float(row["aoi_cloud_fraction"]) <= float(max_cloud_cover)
+            ]
+        else:
+            acceptable = local_measured
+
+        if acceptable:
+            selected = min(acceptable, key=_product_selection_sort_key)
+            product_reason = (
+                f"highest available AOI-coverage tier ({selected.get('coverage_tier')}); "
+                f"AOI cloud fraction <= {float(max_cloud_cover):.1f}% and lowest cloud "
+                "among equivalent-coverage products"
+                if max_cloud_cover is not None
+                else "highest available AOI-coverage tier; lowest AOI cloud fraction"
+            )
+        else:
+            selected = min(local_measured, key=_product_selection_sort_key)
+            product_reason = (
+                f"highest available AOI-coverage tier ({selected.get('coverage_tier')}); "
+                "no product passed the AOI cloud threshold, so the least-cloudy "
+                "product in that tier was selected"
+            )
+    elif metadata_measured:
+        if max_cloud_cover is not None:
+            metadata_acceptable = [
+                row for row in metadata_measured
+                if float(row["selected_item_stac_cloud_cover"]) <= float(max_cloud_cover)
+            ]
+        else:
+            metadata_acceptable = metadata_measured
+
+        selected = min(
+            metadata_acceptable or metadata_measured,
+            key=_product_selection_sort_key,
+        )
+        product_reason = (
+            f"highest available AOI-coverage tier ({selected.get('coverage_tier')}); "
+            "AOI cloud mask unavailable, so selected-item STAC cloud metadata was used"
+        )
+    else:
+        selected = min(
+            evaluated_products,
+            key=lambda row: (
+                -float(row.get("buffered_aoi_coverage_percent") or -1.0),
+                -float(row.get("aoi_coverage_percent") or -1.0),
+                (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
+                str(row.get("selected_l2a_item_id") or ""),
+            ),
+        )
+        product_reason = (
+            f"highest available AOI-coverage tier ({selected.get('coverage_tier')}); "
+            "cloud information unavailable; preferred safer buffered coverage and "
+            "then the smaller retained raw product"
+        )
+
+    compact_product_candidates: list[dict[str, Any]] = []
+    for row in evaluated_products:
+        compact_product_candidates.append(
+            {
+                "item_id": row.get("selected_l2a_item_id"),
+                "mgrs_tile": row.get("selected_mgrs_tile"),
+                "coverage_tier": row.get("coverage_tier"),
+                "aoi_coverage_percent": row.get("aoi_coverage_percent"),
+                "buffered_aoi_coverage_percent": row.get("buffered_aoi_coverage_percent"),
+                "aoi_cloud_fraction": row.get("aoi_cloud_fraction"),
+                "stac_cloud_cover": row.get("selected_item_stac_cloud_cover"),
+                "clear_aoi_percent": row.get("clear_aoi_percent"),
+                "estimated_download_bytes": row.get("selected_raw_size_bytes", 0),
+            }
+        )
+
+    output.update(selected)
+    output.pop("item", None)
+    if buffered_margin_preferred:
+        product_reason = (
+            product_reason
+            + f"; preferred products with >= {float(preferred_aoi_coverage):.1f}% "
+              "coverage of the buffered AOI safety envelope"
+        )
+
+    output["product_selection_reason"] = product_reason
+    output["coverage_tier_pool_count"] = tier_pool_count
+    output["coverage_pool_count"] = len(coverage_pool)
+    output["buffered_margin_preferred"] = buffered_margin_preferred
+    output["product_candidates"] = compact_product_candidates
+    return output
+
+
+def _select_best_candidate(
+    candidates: Sequence[dict[str, Any]],
+    bbox: list[float],
+    target: date_type,
+    *,
+    prefer: str,
+    max_cloud_cover: float | None,
+    label: str,
+    cloud_probability_threshold: float,
+    cloud_detail_candidates: int,
+    excellent_aoi_coverage: float,
+    preferred_aoi_coverage: float,
+    minimum_aoi_coverage: float,
+    aoi_edge_buffer_meters: float,
+) -> dict[str, Any]:
+    if not candidates:
+        raise EventDatasetError(
+            f"No Sentinel-2 COMBINED acquisition was found for {label}."
+        )
+
+    shortlist = _shortlist_candidates(
+        candidates,
+        bbox,
+        target,
+        prefer=prefer,
+        detail_limit=max(1, int(cloud_detail_candidates)),
+        excellent_aoi_coverage=excellent_aoi_coverage,
+        preferred_aoi_coverage=preferred_aoi_coverage,
+        minimum_aoi_coverage=minimum_aoi_coverage,
+        aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+    )
+
+    evaluated: list[dict[str, Any]] = []
+    for index, candidate in enumerate(
+        sorted(
+            shortlist,
+            key=lambda row: _date_preference_key(row["date"], target, prefer=prefer),
+        ),
+        start=1,
+    ):
+        print(
+            f"    detail {index}/{len(shortlist)}: "
+            f"{candidate['date'].isoformat()}"
+        )
+        evaluated.append(
+            _evaluate_candidate_aoi_cloud(
+                candidate,
+                bbox,
+                max_cloud_cover=max_cloud_cover,
+                cloud_probability_threshold=cloud_probability_threshold,
+                excellent_aoi_coverage=excellent_aoi_coverage,
+                preferred_aoi_coverage=preferred_aoi_coverage,
+                minimum_aoi_coverage=minimum_aoi_coverage,
+                aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+            )
+        )
+
+    viable = [row for row in evaluated if row.get("selected_l2a_item_id")]
+    if not viable:
+        raise EventDatasetError(
+            f"Sentinel-2 dates were found for {label}, but no intersecting L2A "
+            "product could be selected."
+        )
+
+    # Spatial coverage is the first date-quality gate. A full/near-full AOI
+    # candidate is never displaced by a corner/triangle acquisition merely
+    # because the latter is temporally closer.
+    best_coverage_rank = max(int(row.get("coverage_tier_rank", -1)) for row in viable)
+    coverage_best = [
+        row for row in viable
+        if int(row.get("coverage_tier_rank", -1)) == best_coverage_rank
+    ]
+
+    local_measured = [
+        row for row in coverage_best
+        if isinstance(row.get("aoi_cloud_fraction"), (int, float))
+    ]
+
+    if max_cloud_cover is not None and local_measured:
+        acceptable = [
+            row
+            for row in local_measured
+            if float(row["aoi_cloud_fraction"]) <= float(max_cloud_cover)
+        ]
+    elif local_measured:
+        acceptable = local_measured
+    else:
+        acceptable = []
+
+    if acceptable:
+        selected = min(
+            acceptable,
+            key=lambda row: (
+                _date_preference_key(row["date"], target, prefer=prefer),
+                float(row["aoi_cloud_fraction"]),
+                -float(row.get("buffered_aoi_coverage_percent") or -1.0),
+                (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
+            ),
+        )
+        reason = (
+            f"highest AOI-coverage tier ({selected.get('coverage_tier')}); "
+            + (
+                f"AOI cloud fraction <= {float(max_cloud_cover):.1f}%; "
+                if max_cloud_cover is not None
+                else "AOI cloud measured; "
+            )
+            + "temporal preference retained"
+        )
+    elif local_measured:
+        selected = min(
+            local_measured,
+            key=lambda row: (
+                float(row["aoi_cloud_fraction"]),
+                _date_preference_key(row["date"], target, prefer=prefer),
+                -float(row.get("buffered_aoi_coverage_percent") or -1.0),
+                (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
+            ),
+        )
+        reason = (
+            f"highest AOI-coverage tier ({selected.get('coverage_tier')}); "
+            "no detailed date satisfied the AOI cloud threshold, so the "
+            "least-cloudy date in that spatial-quality tier was selected"
+        )
+    else:
+        metadata_measured = [
+            row
+            for row in coverage_best
+            if isinstance(row.get("selected_item_stac_cloud_cover"), (int, float))
+        ]
+        if max_cloud_cover is not None and metadata_measured:
+            metadata_acceptable = [
+                row
+                for row in metadata_measured
+                if float(row["selected_item_stac_cloud_cover"]) <= float(max_cloud_cover)
+            ]
+        elif metadata_measured:
+            metadata_acceptable = metadata_measured
+        else:
+            metadata_acceptable = []
+
+        if metadata_acceptable:
+            selected = min(
+                metadata_acceptable,
+                key=lambda row: (
+                    _date_preference_key(row["date"], target, prefer=prefer),
+                    float(row["selected_item_stac_cloud_cover"]),
+                    -float(row.get("buffered_aoi_coverage_percent") or -1.0),
+                    (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
+                ),
+            )
+            reason = (
+                f"highest AOI-coverage tier ({selected.get('coverage_tier')}); "
+                "AOI cloud mask unavailable; used selected-item STAC cloud metadata"
+            )
+        elif metadata_measured:
+            selected = min(
+                metadata_measured,
+                key=lambda row: (
+                    float(row["selected_item_stac_cloud_cover"]),
+                    _date_preference_key(row["date"], target, prefer=prefer),
+                    -float(row.get("buffered_aoi_coverage_percent") or -1.0),
+                    (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
+                ),
+            )
+            reason = (
+                f"highest AOI-coverage tier ({selected.get('coverage_tier')}); "
+                "AOI cloud mask unavailable; selected least-cloudy STAC item/date"
+            )
+        else:
+            selected = min(
+                coverage_best,
+                key=lambda row: (
+                    _date_preference_key(row["date"], target, prefer=prefer),
+                    -float(row.get("buffered_aoi_coverage_percent") or -1.0),
+                    -float(row.get("aoi_coverage_percent") or -1.0),
+                    (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
+                ),
+            )
+            reason = (
+                f"highest AOI-coverage tier ({selected.get('coverage_tier')}); "
+                "cloud information unavailable; selected by temporal preference, "
+                "buffered coverage, then smaller retained product"
+            )
+
+    output = dict(selected)
+    output["selection_reason"] = reason
+    output["detailed_candidate_count"] = len(evaluated)
+    output["best_date_coverage_tier_rank"] = best_coverage_rank
+    return output
+
+
+def _selection_record(
+    selected: dict[str, Any],
+    *,
+    event_date: date_type,
+    search_start: date_type,
+    search_end: date_type,
+    candidate_count: int,
+    target_date: date_type | None = None,
+) -> dict[str, Any]:
+    selected_date = selected["date"]
+    record = {
+        "date": selected_date.isoformat(),
+        "days_from_event": (selected_date - event_date).days,
+        "search_start": search_start.isoformat(),
+        "search_end": search_end.isoformat(),
+        "candidate_count": candidate_count,
+        "detailed_candidate_count": selected.get("detailed_candidate_count", 0),
+        "selected_l2a_item_id": selected.get("selected_l2a_item_id"),
+        "selected_mgrs_tile": selected.get("selected_mgrs_tile"),
+        "selected_raw_size_bytes": selected.get("selected_raw_size_bytes", 0),
+        "coverage_tier": selected.get("coverage_tier"),
+        "coverage_tier_rank": selected.get("coverage_tier_rank", -1),
+        "aoi_coverage_percent": selected.get("aoi_coverage_percent"),
+        "buffered_aoi_coverage_percent": selected.get("buffered_aoi_coverage_percent"),
+        "aoi_cloud_fraction": selected.get("aoi_cloud_fraction"),
+        "aoi_mean_cloud_probability": selected.get("aoi_mean_cloud_probability"),
+        "aoi_p90_cloud_probability": selected.get("aoi_p90_cloud_probability"),
+        "clear_aoi_percent": selected.get("clear_aoi_percent"),
+        "selected_item_stac_cloud_cover": selected.get("selected_item_stac_cloud_cover"),
+        "cloud_evaluation_source": selected.get("cloud_evaluation_source"),
+        "product_candidate_count": selected.get("product_candidate_count", 0),
+        "coverage_tier_pool_count": selected.get("coverage_tier_pool_count", 0),
+        "coverage_pool_count": selected.get("coverage_pool_count", 0),
+        "buffered_margin_preferred": selected.get("buffered_margin_preferred", False),
+        "product_selection_reason": selected.get("product_selection_reason"),
+        "product_candidates": selected.get("product_candidates", []),
+        "selection_reason": selected.get("selection_reason"),
+    }
+    if target_date is not None:
+        record["target_date"] = target_date.isoformat()
+    return record
+
+
+def plan_event_dataset(
+    event_path: str | Path,
+    *,
+    baseline_days_before: int = 180,
+    baseline_search_days: int = 45,
+    pre_event_search_days: int = 15,
+    post_event_search_days: int = 15,
+    current_start: DateValue = DEFAULT_CURRENT_START,
+    current_end: DateValue = DEFAULT_CURRENT_END,
+    max_cloud_cover: float | None = DEFAULT_MAX_CLOUD_COVER,
+    cloud_probability_threshold: float = DEFAULT_CLOUD_PROBABILITY_THRESHOLD,
+    cloud_detail_candidates: int = DEFAULT_CLOUD_DETAIL_CANDIDATES,
+    excellent_aoi_coverage: float = DEFAULT_EXCELLENT_AOI_COVERAGE,
+    preferred_aoi_coverage: float = DEFAULT_PREFERRED_AOI_COVERAGE,
+    minimum_aoi_coverage: float = DEFAULT_MINIMUM_AOI_COVERAGE,
+    aoi_edge_buffer_meters: float = DEFAULT_AOI_EDGE_BUFFER_METERS,
+) -> dict[str, Any]:
+    """Select four cloud-aware dates for one EMSR AOI."""
+    event = load_emsr_event(event_path)
+    event_date = event["event_date"]
+    bbox = event["bbox"]
+
+    normalized_current_start = _normalize_date(current_start)
+    normalized_current_end = _normalize_date(current_end)
+    if normalized_current_start > normalized_current_end:
+        raise ValueError("current_start must not be after current_end.")
+
+    coverage_values = (
+        float(minimum_aoi_coverage),
+        float(preferred_aoi_coverage),
+        float(excellent_aoi_coverage),
+    )
+    if not (0.0 <= coverage_values[0] <= coverage_values[1] <= coverage_values[2] <= 100.0):
+        raise ValueError(
+            "Coverage thresholds must satisfy 0 <= minimum <= preferred <= excellent <= 100."
+        )
+    if float(aoi_edge_buffer_meters) < 0.0:
+        raise ValueError("aoi_edge_buffer_meters must be >= 0.")
+
+    baseline_target = event_date - timedelta(days=int(baseline_days_before))
+    baseline_start = baseline_target - timedelta(days=int(baseline_search_days))
+    baseline_end = baseline_target + timedelta(days=int(baseline_search_days))
+    pre_start = event_date - timedelta(days=int(pre_event_search_days))
+    pre_end = event_date - timedelta(days=1)
+    post_start = event_date + timedelta(days=1)
+    post_end = event_date + timedelta(days=int(post_event_search_days))
+
+    print("\nPlanning EMSR Sentinel-2 AOI dataset")
+    print("------------------------------------")
+    print(f"Event:       {event['event_code']} - {event['event_name']}")
+    print(f"AOI:         {event['aoi_code']} - {event['aoi_name']}")
+    print(f"Event date:  {event_date.isoformat()}")
+    print(f"BBox:        {bbox}")
+
+    role_specs = {
+        "baseline": (baseline_start, baseline_end, baseline_target, "nearest"),
+        "pre_event": (pre_start, pre_end, pre_end, "latest"),
+        "post_event": (post_start, post_end, post_start, "earliest"),
+        "current": (
+            normalized_current_start,
+            normalized_current_end,
+            normalized_current_end,
+            "latest",
+        ),
+    }
+
+    selections: dict[str, dict[str, Any]] = {}
+    for index, (role, spec) in enumerate(role_specs.items(), start=1):
+        search_start, search_end, target, prefer = spec
+        print(f"\n{index}/4 Searching {role}...")
+        candidates = _search_combined_candidates(bbox, search_start, search_end)
+        selected = _select_best_candidate(
+            candidates,
+            bbox,
+            target,
+            prefer=prefer,
+            max_cloud_cover=max_cloud_cover,
+            label=role,
+            cloud_probability_threshold=cloud_probability_threshold,
+            cloud_detail_candidates=cloud_detail_candidates,
+            excellent_aoi_coverage=excellent_aoi_coverage,
+            preferred_aoi_coverage=preferred_aoi_coverage,
+            minimum_aoi_coverage=minimum_aoi_coverage,
+            aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+        )
+        selections[role] = _selection_record(
+            selected,
+            event_date=event_date,
+            search_start=search_start,
+            search_end=search_end,
+            candidate_count=len(candidates),
+            target_date=baseline_target if role == "baseline" else None,
+        )
+
+    print("\nSelected dates")
+    print("--------------")
+    for role, row in selections.items():
+        offset = int(row["days_from_event"])
+        sign = "+" if offset > 0 else ""
+        cloud_value = row.get("aoi_cloud_fraction")
+        if isinstance(cloud_value, (int, float)):
+            cloud_text = f"AOI cloudy pixels {cloud_value:.2f}%"
+        else:
+            fallback = row.get("selected_item_stac_cloud_cover")
+            cloud_text = (
+                f"STAC cloud {fallback:.2f}%"
+                if isinstance(fallback, (int, float))
+                else "cloud unavailable"
+            )
+        coverage_value = row.get("aoi_coverage_percent")
+        coverage_text = (
+            f"AOI coverage {float(coverage_value):.2f}% [{row.get('coverage_tier')}]"
+            if isinstance(coverage_value, (int, float))
+            else "AOI coverage unavailable"
+        )
+        size_gb = float(row.get("selected_raw_size_bytes") or 0) / (1024**3)
+        print(
+            f"{role:>10}: {row['date']} ({sign}{offset} days, "
+            f"{coverage_text}, {cloud_text}, retained raw ~{size_gb:.2f} GB)"
+        )
+
+    return {
+        "event_code": event["event_code"],
+        "event_name": event["event_name"],
+        "category": event["category"],
+        "subcategory": event["subcategory"],
+        "event_time": event["event_time"],
+        "event_date": event_date.isoformat(),
+        "aoi_code": event["aoi_code"],
+        "aoi_name": event["aoi_name"],
+        "bbox": bbox,
+        "source_json": str(event["source_json"]),
+        "selections": selections,
+        "selection_policy": {
+            "baseline_days_before": int(baseline_days_before),
+            "baseline_search_days": int(baseline_search_days),
+            "pre_event_search_days": int(pre_event_search_days),
+            "post_event_search_days": int(post_event_search_days),
+            "current_start": normalized_current_start.isoformat(),
+            "current_end": normalized_current_end.isoformat(),
+            "max_cloud_cover": max_cloud_cover,
+            "cloud_probability_threshold": float(cloud_probability_threshold),
+            "cloud_detail_candidates": int(cloud_detail_candidates),
+            "excellent_aoi_coverage": float(excellent_aoi_coverage),
+            "preferred_aoi_coverage": float(preferred_aoi_coverage),
+            "minimum_aoi_coverage": float(minimum_aoi_coverage),
+            "aoi_edge_buffer_meters": float(aoi_edge_buffer_meters),
+            "quality_policy": (
+                "Rank real Sentinel-2 footprint overlap with the AOI before cloud quality. "
+                "Use coverage tiers so full/near-full granules beat corner/triangle overlaps; "
+                "within the best coverage tier first prefer products that also cover the "
+                "buffered AOI safety envelope, then inspect AOI-specific MSK_CLDPRB_20m cloud "
+                "probability, prefer products/dates below the cloudy-pixel threshold, and use "
+                "retained download size only as the final tie-breaker."
+            ),
+            "raw_item_policy": (
+                "Download exactly one selected L2A raw product for the date. Selection order: "
+                "intersect AOI, highest AOI-coverage tier, safe buffered-AOI coverage when "
+                "available, AOI cloud quality, then smaller retained raw download. Download only matching L1C B10 "
+                "from the same MGRS tile for the COMBINED stack."
+            ),
+        },
+    }
+
+
+
+def _combined_stack_paths(root: Path) -> list[Path]:
+    if not root.exists():
+        return []
+    return sorted(
+        path
+        for path in root.rglob("*_stack.tif")
+        if path.is_file()
+        and "combined" in path.name.lower()
+        and "spectral_indices" not in path.name.lower()
+    )
+
+
+def _target_grid_from_stack(stack_path: Path) -> dict[str, Any]:
+    with rasterio.open(stack_path) as src:
+        if src.crs is None:
+            raise EventDatasetError(
+                f"Packaged Sentinel-2 stack has no CRS: {stack_path}"
+            )
+        return normalize_target_grid(
+            {
+                "crs": src.crs,
+                "transform": src.transform,
+                "width": src.width,
+                "height": src.height,
+                "resolution_m": abs(float(src.transform.a)),
+            }
+        )
+
+
+def _write_reference_grid(
+    reference_path: Path,
+    *,
+    grid: dict[str, Any],
+    bbox: list[float],
+    source: str,
+) -> Path:
+    reference_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "purpose": (
+            "Frozen Sentinel-2 pixel grid for this EMSR AOI. Every date must "
+            "have exactly the same CRS, affine transform, width and height."
+        ),
+        "bbox_epsg4326": [float(value) for value in bbox],
+        "grid_fingerprint": target_grid_fingerprint(grid),
+        "grid": target_grid_to_jsonable(grid),
+        "source": source,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    reference_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return reference_path
+
+
+def _load_or_create_reference_grid(
+    aoi_root: Path,
+    bbox: list[float],
+    *,
+    resolution_m: float = DEFAULT_TARGET_RESOLUTION_M,
+) -> tuple[dict[str, Any], Path, str]:
+    """
+    Freeze one exact grid per EMSR/AOI.
+
+    If older packages already exist, their first stack becomes the reference
+    so new dates line up with the data already on disk.  Otherwise the grid is
+    deterministically derived from the AOI bbox at 10 m in local UTM.
+    """
+    reference_path = aoi_root / REFERENCE_GRID_FILENAME
+
+    if reference_path.is_file():
+        try:
+            payload = json.loads(reference_path.read_text(encoding="utf-8"))
+            grid_payload = payload.get("grid", payload)
+            grid = normalize_target_grid(grid_payload)
+        except Exception as exc:
+            raise EventDatasetError(
+                f"Invalid {REFERENCE_GRID_FILENAME}: {reference_path}: {exc}"
+            ) from exc
+
+        stored_bbox = payload.get("bbox_epsg4326")
+        if isinstance(stored_bbox, list) and len(stored_bbox) == 4:
+            if any(
+                abs(float(a) - float(b)) > 1e-10
+                for a, b in zip(stored_bbox, bbox)
+            ):
+                raise EventDatasetError(
+                    f"Existing {REFERENCE_GRID_FILENAME} belongs to a different bbox: "
+                    f"{stored_bbox} != {bbox}"
+                )
+        return grid, reference_path, "existing_reference_grid"
+
+    existing_stacks = _combined_stack_paths(aoi_root)
+    if existing_stacks:
+        grid = _target_grid_from_stack(existing_stacks[0])
+        source = f"existing_stack:{existing_stacks[0]}"
+    else:
+        grid = build_target_grid(
+            bbox=bbox,
+            resolution_m=float(resolution_m),
+            target_epsg=None,
+        )
+        source = "bbox_derived_local_utm"
+
+    _write_reference_grid(
+        reference_path,
+        grid=grid,
+        bbox=bbox,
+        source=source,
+    )
+    return grid, reference_path, source
+
+
+def _stack_alignment_record(
+    stack_path: Path,
+    reference_grid: dict[str, Any],
+) -> dict[str, Any]:
+    actual = _target_grid_from_stack(stack_path)
+    reference = normalize_target_grid(reference_grid)
+    aligned = target_grids_equal(actual, reference)
+    return {
+        "stack": str(stack_path),
+        "aligned": bool(aligned),
+        "actual_grid_fingerprint": target_grid_fingerprint(actual),
+        "reference_grid_fingerprint": target_grid_fingerprint(reference),
+        "crs_matches": actual["crs"] == reference["crs"],
+        "transform_matches": actual["transform"] == reference["transform"],
+        "width_matches": actual["width"] == reference["width"],
+        "height_matches": actual["height"] == reference["height"],
+    }
+
+
+def _rewrite_stack_to_reference_grid(
+    stack_path: Path,
+    reference_grid: dict[str, Any],
+) -> None:
+    """Reproject an already-packaged stack to the frozen AOI grid in-place."""
+    grid = normalize_target_grid(reference_grid)
+    temp_path = stack_path.with_name(stack_path.stem + ".aligning.tmp.tif")
+
+    try:
+        with rasterio.open(stack_path) as src:
+            if src.crs is None:
+                raise EventDatasetError(
+                    f"Cannot align stack without CRS: {stack_path}"
+                )
+
+            profile = src.profile.copy()
+            profile.update(
+                driver="GTiff",
+                crs=grid["crs"],
+                transform=grid["transform"],
+                width=grid["width"],
+                height=grid["height"],
+                compress=profile.get("compress") or "deflate",
+                tiled=True,
+                BIGTIFF="IF_SAFER",
+            )
+
+            dataset_tags = src.tags()
+            descriptions = list(src.descriptions)
+            band_tags = [src.tags(index) for index in range(1, src.count + 1)]
+
+            with rasterio.open(temp_path, "w", **profile) as dst:
+                for band_index in range(1, src.count + 1):
+                    reproject(
+                        source=rasterio.band(src, band_index),
+                        destination=rasterio.band(dst, band_index),
+                        src_transform=src.transform,
+                        src_crs=src.crs,
+                        src_nodata=src.nodata,
+                        dst_transform=grid["transform"],
+                        dst_crs=grid["crs"],
+                        dst_nodata=src.nodata,
+                        resampling=Resampling.nearest,
+                    )
+                    if descriptions[band_index - 1]:
+                        dst.set_band_description(
+                            band_index, descriptions[band_index - 1]
+                        )
+                    if band_tags[band_index - 1]:
+                        dst.update_tags(
+                            band_index,
+                            **band_tags[band_index - 1],
+                        )
+
+                if dataset_tags:
+                    dst.update_tags(**dataset_tags)
+                dst.update_tags(
+                    pixel_grid_alignment="emsr_reference_grid",
+                    target_grid_fingerprint=target_grid_fingerprint(grid),
+                )
+
+        temp_path.replace(stack_path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def _ensure_root_alignment(
+    root: Path,
+    reference_grid: dict[str, Any],
+    *,
+    repair: bool,
+) -> dict[str, Any]:
+    records: list[dict[str, Any]] = []
+    repaired: list[str] = []
+
+    for stack_path in _combined_stack_paths(root):
+        record = _stack_alignment_record(stack_path, reference_grid)
+        if not record["aligned"] and repair:
+            _rewrite_stack_to_reference_grid(stack_path, reference_grid)
+            repaired.append(str(stack_path))
+            record = _stack_alignment_record(stack_path, reference_grid)
+            record["repaired"] = True
+        else:
+            record["repaired"] = False
+        records.append(record)
+
+    misaligned = [row for row in records if not row["aligned"]]
+    return {
+        "aligned": not misaligned,
+        "stack_count": len(records),
+        "repaired_count": len(repaired),
+        "repaired_stacks": repaired,
+        "misaligned_count": len(misaligned),
+        "records": records,
+        "grid_fingerprint": target_grid_fingerprint(reference_grid),
+    }
+
+
+def _update_stack_metadata_grid_fields(
+    root: Path,
+    reference_grid: dict[str, Any],
+) -> None:
+    grid = normalize_target_grid(reference_grid)
+    fingerprint = target_grid_fingerprint(grid)
+    for metadata_path in root.rglob("*_stack_metadata.json"):
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        metadata.update(
+            {
+                "target_crs": str(grid["crs"]),
+                "target_resolution_m": float(grid["resolution_m"]),
+                "target_width": int(grid["width"]),
+                "target_height": int(grid["height"]),
+                "target_transform": [
+                    float(value) for value in list(grid["transform"])[:6]
+                ],
+                "target_bounds": grid["bounds"],
+                "target_grid_fingerprint": fingerprint,
+                "pixel_grid_policy": "emsr_frozen_reference_grid",
+            }
+        )
+        metadata_path.write_text(
+            json.dumps(metadata, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+
+def _contains_combined_stack(date_dir: Path) -> bool:
+    if not date_dir.is_dir():
+        return False
+    return any(
+        "combined" in path.name.lower()
+        and path.suffix.lower() in {".tif", ".tiff"}
+        for path in date_dir.rglob("*")
+        if path.is_file()
+    )
+
+
+def _find_workspace_package_date_dir(workspace: Path, acquisition_date: str) -> Path:
+    expected = workspace / "packages" / "sentinel-2" / acquisition_date
+    if expected.is_dir():
+        return expected
+
+    matches = sorted(
+        path
+        for path in workspace.rglob(acquisition_date)
+        if path.is_dir()
+        and path.parent.name.lower() in {"sentinel-2", "sentinel_2"}
+        and path.parent.parent.name.lower() == "packages"
+    )
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise EventDatasetError(
+            "Sentinel-2 download completed but the packaged date directory "
+            f"could not be found for {acquisition_date} under {workspace}."
+        )
+    raise EventDatasetError(
+        f"More than one package directory was found for {acquisition_date}:\n  - "
+        + "\n  - ".join(str(path) for path in matches)
+    )
+
+
+def _merge_package_date_into_aoi(
+    source_date_dir: Path,
+    target_date_dir: Path,
+    *,
+    overwrite: bool,
+) -> list[Path]:
+    target_date_dir.mkdir(parents=True, exist_ok=True)
+    moved: list[Path] = []
+
+    for source in sorted(source_date_dir.iterdir()):
+        target = target_date_dir / source.name
+        if target.exists():
+            if not overwrite:
+                raise FileExistsError(f"Target package already exists: {target}")
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        shutil.move(str(source), str(target))
+        moved.append(target)
+
+    try:
+        source_date_dir.rmdir()
+    except OSError:
+        pass
+    return moved
+
+
+def _refresh_moved_package_metadata(target_date_dir: Path) -> None:
+    for metadata_path in target_date_dir.rglob("*_stack_metadata.json"):
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+
+        stack_candidates = sorted(
+            path
+            for path in metadata_path.parent.glob("*_stack.tif")
+            if "spectral_indices" not in path.name.lower()
+        )
+        if len(stack_candidates) == 1:
+            metadata["output_tif"] = str(stack_candidates[0].resolve())
+        metadata["event_dataset_location"] = str(metadata_path.parent.resolve())
+        metadata_path.write_text(
+            json.dumps(metadata, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+
+def _aoi_output_root(
+    events_output_dir: str | Path,
+    event_code: str,
+    aoi_code: str,
+) -> Path:
+    return (
+        Path(events_output_dir).expanduser().resolve()
+        / _sanitize_event_code(event_code)
+        / _sanitize_aoi_code(aoi_code)
+    )
+
+
+def download_event_dataset(
+    plan: dict[str, Any],
+    *,
+    events_output_dir: str | Path = "output/packages/events",
+    work_dir: str | Path = "output/_event_work",
+    threads: int = 4,
+    overwrite: bool = False,
+    verbose: bool = True,
+    keep_work_dir: bool = False,
+    repair_misaligned_existing: bool = True,
+) -> dict[str, Any]:
+    """Download the four planned acquisitions for one EMSR AOI."""
+    event_code = _sanitize_event_code(str(plan["event_code"]))
+    aoi_code = _sanitize_aoi_code(str(plan.get("aoi_code") or "AOI01"))
+    bbox = _normalize_bbox(plan["bbox"])
+
+    aoi_root = _aoi_output_root(events_output_dir, event_code, aoi_code)
+    aoi_root.mkdir(parents=True, exist_ok=True)
+
+    reference_grid, reference_grid_path, reference_grid_source = (
+        _load_or_create_reference_grid(
+            aoi_root,
+            bbox,
+            resolution_m=DEFAULT_TARGET_RESOLUTION_M,
+        )
+    )
+    initial_alignment = _ensure_root_alignment(
+        aoi_root,
+        reference_grid,
+        repair=bool(repair_misaligned_existing),
+    )
+    if not initial_alignment["aligned"]:
+        raise EventDatasetError(
+            "Existing Sentinel-2 packages are not aligned to the AOI reference "
+            f"grid. See {reference_grid_path}."
+        )
+    if initial_alignment["repaired_count"]:
+        _update_stack_metadata_grid_fields(aoi_root, reference_grid)
+
+    print(
+        f"Reference grid: {reference_grid_path} | "
+        f"{reference_grid["crs"]} | "
+        f"{reference_grid["width"]}x{reference_grid["height"]} @ "
+        f"{reference_grid["resolution_m"]:.1f} m | "
+        f"id={target_grid_fingerprint(reference_grid)}"
+    )
+
+    workspace = (
+        Path(work_dir).expanduser().resolve() / event_code / aoi_code
+    )
+    download_root = workspace / "downloads"
+    results: dict[str, Any] = {}
+
+    for role in ("baseline", "pre_event", "post_event", "current"):
+        selection = plan["selections"][role]
+        acquisition_date = str(selection["date"])
+        target_date_dir = aoi_root / acquisition_date
+
+        print("\n" + "=" * 78)
+        print(f"{event_code} | {aoi_code} | {role} | {acquisition_date}")
+        print("=" * 78)
+
+        if _contains_combined_stack(target_date_dir) and not overwrite:
+            date_alignment = _ensure_root_alignment(
+                target_date_dir,
+                reference_grid,
+                repair=bool(repair_misaligned_existing),
+            )
+            if date_alignment["repaired_count"]:
+                _update_stack_metadata_grid_fields(
+                    target_date_dir, reference_grid
+                )
+            if not date_alignment["aligned"]:
+                raise EventDatasetError(
+                    f"Existing package is not aligned to the AOI reference grid: "
+                    f"{target_date_dir}"
+                )
+            print("Package already exists and matches reference grid; skipping download.")
+            results[role] = {
+                "status": "skipped_existing",
+                "date": acquisition_date,
+                "output_dir": str(target_date_dir),
+                "grid_alignment": date_alignment,
+            }
+            continue
+
+        preferred_item_id = selection.get("selected_l2a_item_id")
+        download_result = get_s2(
+            bbox,
+            acquisition_date,
+            mission="COMBINED",
+            assets=None,
+            package=True,
+            output_dir=str(download_root),
+            clip=True,
+            threads=int(threads),
+            overwrite=overwrite,
+            dry_run=False,
+            verbose=verbose,
+            preferred_l2a_item_id=(
+                str(preferred_item_id) if preferred_item_id else None
+            ),
+            single_largest_item=False,
+            target_grid=reference_grid,
+        )
+
+        source_date_dir = _find_workspace_package_date_dir(
+            workspace,
+            acquisition_date,
+        )
+
+        if target_date_dir.exists() and overwrite:
+            shutil.rmtree(target_date_dir)
+
+        moved = _merge_package_date_into_aoi(
+            source_date_dir,
+            target_date_dir,
+            overwrite=overwrite,
+        )
+        _refresh_moved_package_metadata(target_date_dir)
+
+        if not _contains_combined_stack(target_date_dir):
+            raise EventDatasetError(
+                "The final AOI date directory does not contain a "
+                f"Sentinel-2 COMBINED stack: {target_date_dir}"
+            )
+
+        date_alignment = _ensure_root_alignment(
+            target_date_dir,
+            reference_grid,
+            repair=True,
+        )
+        _update_stack_metadata_grid_fields(target_date_dir, reference_grid)
+        if not date_alignment["aligned"]:
+            raise EventDatasetError(
+                "New Sentinel-2 package could not be aligned to the frozen AOI "
+                f"reference grid: {target_date_dir}"
+            )
+
+        results[role] = {
+            "status": "downloaded",
+            "date": acquisition_date,
+            "days_from_event": selection["days_from_event"],
+            "selected_l2a_item_id": preferred_item_id,
+            "selected_mgrs_tile": selection.get("selected_mgrs_tile"),
+            "coverage_tier": selection.get("coverage_tier"),
+            "aoi_coverage_percent": selection.get("aoi_coverage_percent"),
+            "buffered_aoi_coverage_percent": selection.get("buffered_aoi_coverage_percent"),
+            "aoi_cloud_fraction": selection.get("aoi_cloud_fraction"),
+            "clear_aoi_percent": selection.get("clear_aoi_percent"),
+            "output_dir": str(target_date_dir),
+            "moved_entries": [str(path) for path in moved],
+            "grid_alignment": date_alignment,
+            "download_result": download_result,
+        }
+
+    source_json = Path(str(plan["source_json"]))
+    if source_json.is_file():
+        shutil.copy2(source_json, aoi_root / "bbox.json")
+
+    final_alignment = _ensure_root_alignment(
+        aoi_root,
+        reference_grid,
+        repair=bool(repair_misaligned_existing),
+    )
+    _update_stack_metadata_grid_fields(aoi_root, reference_grid)
+    if not final_alignment["aligned"]:
+        raise EventDatasetError(
+            "AOI download finished, but one or more date stacks do not match "
+            f"the frozen reference grid: {reference_grid_path}"
+        )
+
+    manifest = {
+        **plan,
+        "aoi_output_dir": str(aoi_root),
+        "reference_grid_json": str(reference_grid_path),
+        "reference_grid_source": reference_grid_source,
+        "reference_grid_fingerprint": target_grid_fingerprint(reference_grid),
+        "reference_grid": target_grid_to_jsonable(reference_grid),
+        "pixel_alignment_policy": (
+            "All Sentinel-2 COMBINED stacks for this AOI must have exactly "
+            "the same CRS, affine transform, width and height. Existing "
+            "packages are validated and, when enabled, reprojected to the "
+            "frozen AOI reference grid using nearest-neighbour resampling."
+        ),
+        "grid_alignment": final_alignment,
+        "downloads": results,
+    }
+    manifest_path = aoi_root / "event_manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False, default=str),
+        encoding="utf-8",
+    )
+
+    if not keep_work_dir:
+        shutil.rmtree(workspace, ignore_errors=True)
+
+    print("\nAOI dataset complete")
+    print("--------------------")
+    print(f"Event:    {event_code}")
+    print(f"AOI:      {aoi_code}")
+    print(f"Output:   {aoi_root}")
+    print(f"Manifest: {manifest_path}")
+    print(f"Grid:     {reference_grid_path}")
+    print(
+        "Alignment: "
+        f"{final_alignment['stack_count']} stack(s), exact grid match = "
+        f"{final_alignment['aligned']}"
+    )
+
+    return {
+        "event_code": event_code,
+        "aoi_code": aoi_code,
+        "aoi_output_dir": aoi_root,
+        "manifest_json": manifest_path,
+        "reference_grid_json": reference_grid_path,
+        "grid_alignment": final_alignment,
+        "selections": plan["selections"],
+        "downloads": results,
+    }
+
+
+def build_event_dataset(
+    event_path: str | Path,
+    *,
+    download: bool = False,
+    events_output_dir: str | Path = "output/packages/events",
+    work_dir: str | Path = "output/_event_work",
+    baseline_days_before: int = 180,
+    baseline_search_days: int = 45,
+    pre_event_search_days: int = 15,
+    post_event_search_days: int = 15,
+    current_start: DateValue = DEFAULT_CURRENT_START,
+    current_end: DateValue = DEFAULT_CURRENT_END,
+    max_cloud_cover: float | None = DEFAULT_MAX_CLOUD_COVER,
+    cloud_probability_threshold: float = DEFAULT_CLOUD_PROBABILITY_THRESHOLD,
+    cloud_detail_candidates: int = DEFAULT_CLOUD_DETAIL_CANDIDATES,
+    excellent_aoi_coverage: float = DEFAULT_EXCELLENT_AOI_COVERAGE,
+    preferred_aoi_coverage: float = DEFAULT_PREFERRED_AOI_COVERAGE,
+    minimum_aoi_coverage: float = DEFAULT_MINIMUM_AOI_COVERAGE,
+    aoi_edge_buffer_meters: float = DEFAULT_AOI_EDGE_BUFFER_METERS,
+    threads: int = 4,
+    overwrite: bool = False,
+    verbose: bool = True,
+    keep_work_dir: bool = False,
+    repair_misaligned_existing: bool = True,
+) -> dict[str, Any]:
+    plan = plan_event_dataset(
+        event_path,
+        baseline_days_before=baseline_days_before,
+        baseline_search_days=baseline_search_days,
+        pre_event_search_days=pre_event_search_days,
+        post_event_search_days=post_event_search_days,
+        current_start=current_start,
+        current_end=current_end,
+        max_cloud_cover=max_cloud_cover,
+        cloud_probability_threshold=cloud_probability_threshold,
+        cloud_detail_candidates=cloud_detail_candidates,
+        excellent_aoi_coverage=excellent_aoi_coverage,
+        preferred_aoi_coverage=preferred_aoi_coverage,
+        minimum_aoi_coverage=minimum_aoi_coverage,
+        aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+    )
+
+    if not download:
+        print("\nPlan only. No full Sentinel-2 products were downloaded.")
+        return {"status": "planned", **plan}
+
+    download_result = download_event_dataset(
+        plan,
+        events_output_dir=events_output_dir,
+        work_dir=work_dir,
+        threads=threads,
+        overwrite=overwrite,
+        verbose=verbose,
+        keep_work_dir=keep_work_dir,
+        repair_misaligned_existing=repair_misaligned_existing,
+    )
+    return {"status": "completed", **download_result}
+
+
+def _discover_bbox_jsons(event_dir: Path) -> list[Path]:
+    direct_aoi = sorted(
+        path.resolve()
+        for path in event_dir.glob("AOI*/bbox.json")
+        if path.is_file()
+    )
+    if direct_aoi:
+        return direct_aoi
+
+    recursive = sorted(
+        path.resolve()
+        for path in event_dir.rglob("bbox.json")
+        if path.is_file()
+    )
+    if recursive:
+        return recursive
+
+    direct_jsons = sorted(path.resolve() for path in event_dir.glob("*.json"))
+    return direct_jsons
+
+
+def discover_event_inputs(events_root: str | Path) -> list[dict[str, Any]]:
+    """Discover every EMSR/AOI bbox JSON. Multiple AOIs are fully supported."""
+    root = Path(events_root).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Events root directory does not exist: {root}")
+
+    event_dirs = sorted(
+        (
+            path
+            for path in root.iterdir()
+            if path.is_dir() and path.name.upper().startswith("EMSR")
+        ),
+        key=lambda path: _event_code_sort_key(path.name),
+    )
+
+    discovered: list[dict[str, Any]] = []
+    for event_dir in event_dirs:
+        bbox_jsons = _discover_bbox_jsons(event_dir)
+        if not bbox_jsons:
+            discovered.append(
+                {
+                    "folder_code": event_dir.name.upper(),
+                    "event_dir": event_dir,
+                    "status": "missing_bbox_json",
+                    "bbox_json": None,
+                }
+            )
+            continue
+
+        for json_path in bbox_jsons:
+            try:
+                event = load_emsr_event(json_path)
+            except Exception as exc:
+                discovered.append(
+                    {
+                        "folder_code": event_dir.name.upper(),
+                        "event_dir": event_dir,
+                        "status": "invalid_event_json",
+                        "bbox_json": json_path,
+                        "error": str(exc),
+                    }
+                )
+                continue
+
+            discovered.append(
+                {
+                    "folder_code": event_dir.name.upper(),
+                    "event_code": event["event_code"],
+                    "event_name": event["event_name"],
+                    "event_date": event["event_date"].isoformat(),
+                    "aoi_code": event["aoi_code"],
+                    "aoi_name": event["aoi_name"],
+                    "event_dir": event_dir,
+                    "bbox_json": json_path,
+                    "status": "ready",
+                }
+            )
+
+    return sorted(
+        discovered,
+        key=lambda row: (
+            _event_code_sort_key(str(row.get("event_code") or row.get("folder_code") or "")),
+            _aoi_code_sort_key(str(row.get("aoi_code") or "AOI9999")),
+        ),
+    )
+
+
+def _manifest_root_is_complete(root: Path) -> bool:
+    manifest_path = root / "event_manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+        selections = manifest.get("selections")
+        if isinstance(selections, dict):
+            complete = True
+            for role in ("baseline", "pre_event", "post_event", "current"):
+                role_data = selections.get(role)
+                if not isinstance(role_data, dict) or not role_data.get("date"):
+                    complete = False
+                    break
+                if not _contains_combined_stack(root / str(role_data["date"])):
+                    complete = False
+                    break
+            if complete:
+                return True
+
+    packaged_dates = (
+        [
+            path
+            for path in root.iterdir()
+            if path.is_dir()
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", path.name)
+            and _contains_combined_stack(path)
+        ]
+        if root.is_dir()
+        else []
+    )
+    return len(packaged_dates) >= 4
+
+
+def _aoi_dataset_is_complete(
+    events_output_dir: str | Path,
+    event_code: str,
+    aoi_code: str,
+    *,
+    allow_legacy_event_root: bool,
+) -> bool:
+    aoi_root = _aoi_output_root(events_output_dir, event_code, aoi_code)
+    if _manifest_root_is_complete(aoi_root):
+        return True
+
+    if allow_legacy_event_root:
+        legacy_root = (
+            Path(events_output_dir).expanduser().resolve()
+            / _sanitize_event_code(event_code)
+        )
+        if _manifest_root_is_complete(legacy_root):
+            return True
+
+    return False
+
+
+
+def audit_existing_event_alignment(
+    events_output_dir: str | Path = "output/packages/events",
+    *,
+    repair: bool = True,
+) -> dict[str, Any]:
+    """
+    Audit already-downloaded EMSR/AOI packages without doing any STAC search.
+
+    For each output root that has an ``event_manifest.json`` and at least one
+    Sentinel-2 COMBINED stack, create/reuse ``reference_grid.json`` and verify
+    exact CRS/transform/width/height equality.  When ``repair=True``, any
+    mismatching stack is reprojected in-place to that frozen reference grid.
+    """
+    root = Path(events_output_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Events output directory does not exist: {root}")
+
+    manifest_paths = sorted(root.rglob("event_manifest.json"))
+    results: list[dict[str, Any]] = []
+
+    for manifest_path in manifest_paths:
+        aoi_root = manifest_path.parent
+        stacks = _combined_stack_paths(aoi_root)
+        if not stacks:
+            continue
+
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            bbox = _normalize_bbox(manifest.get("bbox"))
+            event_code = str(manifest.get("event_code") or aoi_root.parent.name)
+            aoi_code = str(manifest.get("aoi_code") or aoi_root.name)
+
+            reference_grid, reference_path, source = _load_or_create_reference_grid(
+                aoi_root,
+                bbox,
+                resolution_m=DEFAULT_TARGET_RESOLUTION_M,
+            )
+            alignment = _ensure_root_alignment(
+                aoi_root,
+                reference_grid,
+                repair=bool(repair),
+            )
+            _update_stack_metadata_grid_fields(aoi_root, reference_grid)
+
+            manifest["reference_grid_json"] = str(reference_path)
+            manifest["reference_grid_source"] = source
+            manifest["reference_grid_fingerprint"] = target_grid_fingerprint(
+                reference_grid
+            )
+            manifest["reference_grid"] = target_grid_to_jsonable(reference_grid)
+            manifest["grid_alignment"] = alignment
+            manifest["pixel_alignment_policy"] = (
+                "All Sentinel-2 COMBINED stacks for this AOI must have exactly "
+                "the same CRS, affine transform, width and height."
+            )
+            manifest_path.write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False, default=str),
+                encoding="utf-8",
+            )
+
+            results.append(
+                {
+                    "event_code": event_code,
+                    "aoi_code": aoi_code,
+                    "aoi_output_dir": str(aoi_root),
+                    "status": "aligned" if alignment["aligned"] else "misaligned",
+                    "stack_count": alignment["stack_count"],
+                    "repaired_count": alignment["repaired_count"],
+                    "reference_grid_json": str(reference_path),
+                    "grid_fingerprint": alignment["grid_fingerprint"],
+                }
+            )
+        except Exception as exc:
+            results.append(
+                {
+                    "aoi_output_dir": str(aoi_root),
+                    "status": "failed",
+                    "error": str(exc),
+                }
+            )
+
+    aligned_count = sum(row.get("status") == "aligned" for row in results)
+    failed_count = sum(row.get("status") == "failed" for row in results)
+    repaired_count = sum(int(row.get("repaired_count") or 0) for row in results)
+
+    print("\nExisting EMSR pixel-grid audit")
+    print("------------------------------")
+    print(f"AOI roots checked: {len(results)}")
+    print(f"Aligned:           {aligned_count}")
+    print(f"Stacks repaired:   {repaired_count}")
+    print(f"Failures:          {failed_count}")
+
+    return {
+        "status": "completed" if failed_count == 0 else "completed_with_failures",
+        "events_output_dir": str(root),
+        "aoi_count": len(results),
+        "aligned_count": aligned_count,
+        "repaired_stack_count": repaired_count,
+        "failed_count": failed_count,
+        "results": results,
+    }
+
+
+def _normalize_start_after_event(value: str | None) -> tuple[int, str] | None:
+    if value is None or not str(value).strip():
+        return None
+    return _event_code_sort_key(_sanitize_event_code(str(value)))
+
+
+def build_event_batch(
+    events_root: str | Path,
+    *,
+    max_events: int | None = 5,
+    download: bool = False,
+    skip_complete: bool = True,
+    start_after_event: str | None = None,
+    events_output_dir: str | Path = "output/packages/events",
+    work_dir: str | Path = "output/_event_work",
+    baseline_days_before: int = 180,
+    baseline_search_days: int = 45,
+    pre_event_search_days: int = 15,
+    post_event_search_days: int = 15,
+    current_start: DateValue = DEFAULT_CURRENT_START,
+    current_end: DateValue = DEFAULT_CURRENT_END,
+    max_cloud_cover: float | None = DEFAULT_MAX_CLOUD_COVER,
+    cloud_probability_threshold: float = DEFAULT_CLOUD_PROBABILITY_THRESHOLD,
+    cloud_detail_candidates: int = DEFAULT_CLOUD_DETAIL_CANDIDATES,
+    excellent_aoi_coverage: float = DEFAULT_EXCELLENT_AOI_COVERAGE,
+    preferred_aoi_coverage: float = DEFAULT_PREFERRED_AOI_COVERAGE,
+    minimum_aoi_coverage: float = DEFAULT_MINIMUM_AOI_COVERAGE,
+    aoi_edge_buffer_meters: float = DEFAULT_AOI_EDGE_BUFFER_METERS,
+    threads: int = 4,
+    overwrite: bool = False,
+    verbose: bool = True,
+    keep_work_dir: bool = False,
+    repair_misaligned_existing: bool = True,
+    continue_on_error: bool = True,
+) -> dict[str, Any]:
+    """
+    Plan/download up to ``max_events`` EMSR folders.
+
+    Every AOI subfolder of each selected EMSR is processed. ``max_events``
+    counts EMSR folders, not AOIs.
+    """
+    if max_events is not None:
+        max_events = int(max_events)
+        if max_events < 1:
+            raise ValueError("max_events must be at least 1 or None.")
+
+    discovered = discover_event_inputs(events_root)
+    ready = [row for row in discovered if row.get("status") == "ready"]
+    invalid = [row for row in discovered if row.get("status") != "ready"]
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in ready:
+        grouped.setdefault(str(row["event_code"]), []).append(row)
+
+    start_after_key = _normalize_start_after_event(start_after_event)
+    selected_events: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = list(invalid)
+
+    for event_code in sorted(grouped, key=_event_code_sort_key):
+        if start_after_key is not None and _event_code_sort_key(event_code) <= start_after_key:
+            skipped.append(
+                {"event_code": event_code, "skip_reason": "before_or_equal_to_start_after_event"}
+            )
+            continue
+
+        aois = sorted(grouped[event_code], key=lambda row: _aoi_code_sort_key(row["aoi_code"]))
+        allow_legacy = len(aois) == 1
+        pending_aois: list[dict[str, Any]] = []
+
+        for row in aois:
+            complete = skip_complete and _aoi_dataset_is_complete(
+                events_output_dir,
+                event_code,
+                str(row["aoi_code"]),
+                allow_legacy_event_root=allow_legacy,
+            )
+            if complete:
+                skipped.append({**row, "skip_reason": "already_complete"})
+            else:
+                pending_aois.append(row)
+
+        if not pending_aois:
+            continue
+
+        selected_events.append(
+            {
+                "event_code": event_code,
+                "event_name": pending_aois[0].get("event_name", ""),
+                "event_date": pending_aois[0].get("event_date", ""),
+                "aois": pending_aois,
+            }
+        )
+        if max_events is not None and len(selected_events) >= max_events:
+            break
+
+    mode_label = "DOWNLOAD" if download else "PLAN ONLY"
+    print("\nEMSR multi-AOI batch")
+    print("====================")
+    print(f"Mode:                    {mode_label}")
+    print(f"Events root:             {Path(events_root).expanduser().resolve()}")
+    print(f"Max EMSR events:         {max_events if max_events is not None else 'ALL'}")
+    print(f"Cloudy-pixel threshold:  {max_cloud_cover}%")
+    print(f"Cloud probability cut:   >= {cloud_probability_threshold}%")
+    print(f"Detailed dates/role:     {cloud_detail_candidates}")
+    print(
+        "AOI coverage tiers:      "
+        f">={excellent_aoi_coverage:.1f}% excellent | "
+        f">={preferred_aoi_coverage:.1f}% preferred | "
+        f">={minimum_aoi_coverage:.1f}% partial"
+    )
+    print(f"AOI edge buffer:         {aoi_edge_buffer_meters:.0f} m")
+    print("Raw products/date:       1 selected L2A product + matching L1C B10")
+    print(
+        "Pixel grid/date:         frozen per AOI; exact CRS/transform/shape match "
+        f"({DEFAULT_TARGET_RESOLUTION_M:.0f} m)"
+    )
+
+    if start_after_event:
+        print(f"Start after:              {_sanitize_event_code(start_after_event)}")
+
+    if not selected_events:
+        print("\nNo incomplete EMSR/AOI datasets were selected.")
+        return {
+            "status": "nothing_to_process",
+            "mode": "download" if download else "plan",
+            "selected_events": [],
+            "results": [],
+            "skipped": skipped,
+        }
+
+    print("\nSelected EMSR events")
+    print("--------------------")
+    for index, group in enumerate(selected_events, start=1):
+        aoi_text = ", ".join(str(row["aoi_code"]) for row in group["aois"])
+        print(
+            f"{index:>2}/{len(selected_events)}  {group['event_code']}  "
+            f"{group['event_date']}  AOIs: {aoi_text}"
+        )
+
+    results: list[dict[str, Any]] = []
+    for event_index, group in enumerate(selected_events, start=1):
+        event_code = str(group["event_code"])
+        print("\n" + "#" * 82)
+        print(
+            f"BATCH EVENT {event_index}/{len(selected_events)} | "
+            f"{event_code} | {group['event_name']}"
+        )
+        print("#" * 82)
+
+        for aoi_index, record in enumerate(group["aois"], start=1):
+            json_path = Path(record["bbox_json"])
+            aoi_code = str(record["aoi_code"])
+            print(
+                f"\n--- AOI {aoi_index}/{len(group['aois'])}: "
+                f"{event_code}/{aoi_code} ---"
+            )
+            try:
+                result = build_event_dataset(
+                    event_path=json_path,
+                    download=download,
+                    events_output_dir=events_output_dir,
+                    work_dir=work_dir,
+                    baseline_days_before=baseline_days_before,
+                    baseline_search_days=baseline_search_days,
+                    pre_event_search_days=pre_event_search_days,
+                    post_event_search_days=post_event_search_days,
+                    current_start=current_start,
+                    current_end=current_end,
+                    max_cloud_cover=max_cloud_cover,
+                    cloud_probability_threshold=cloud_probability_threshold,
+                    cloud_detail_candidates=cloud_detail_candidates,
+                    excellent_aoi_coverage=excellent_aoi_coverage,
+                    preferred_aoi_coverage=preferred_aoi_coverage,
+                    minimum_aoi_coverage=minimum_aoi_coverage,
+                    aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+                    threads=threads,
+                    overwrite=overwrite,
+                    verbose=verbose,
+                    keep_work_dir=keep_work_dir,
+                    repair_misaligned_existing=repair_misaligned_existing,
+                )
+                results.append(
+                    {
+                        "event_code": event_code,
+                        "aoi_code": aoi_code,
+                        "event_name": record.get("event_name", ""),
+                        "event_date": record.get("event_date", ""),
+                        "bbox_json": str(json_path),
+                        "status": str(result.get("status", "success")),
+                        "result": result,
+                    }
+                )
+            except Exception as exc:
+                failure = {
+                    "event_code": event_code,
+                    "aoi_code": aoi_code,
+                    "bbox_json": str(json_path),
+                    "status": "failed",
+                    "error": str(exc),
+                }
+                results.append(failure)
+                print(f"\n{event_code}/{aoi_code} failed: {exc}")
+                if not continue_on_error:
+                    raise
+
+    failed_count = sum(1 for row in results if row.get("status") == "failed")
+    success_count = len(results) - failed_count
+
+    print("\nBatch summary")
+    print("-------------")
+    print(f"EMSR events selected: {len(selected_events)}")
+    print(f"AOIs attempted:       {len(results)}")
+    print(f"AOIs succeeded:       {success_count}")
+    print(f"AOIs failed:          {failed_count}")
+    print(f"Skipped records:      {len(skipped)}")
+
+    return {
+        "status": "completed" if failed_count == 0 else "completed_with_failures",
+        "mode": "download" if download else "plan",
+        "events_root": str(Path(events_root).expanduser().resolve()),
+        "max_events": max_events,
+        "selected_events": [group["event_code"] for group in selected_events],
+        "selected_event_count": len(selected_events),
+        "attempted_aoi_count": len(results),
+        "success_count": success_count,
+        "failed_count": failed_count,
+        "results": results,
+        "skipped": skipped,
+    }
+
+
+__all__ = [
+    "EventDatasetError",
+    "DEFAULT_CURRENT_START",
+    "DEFAULT_CURRENT_END",
+    "DEFAULT_MAX_CLOUD_COVER",
+    "DEFAULT_CLOUD_PROBABILITY_THRESHOLD",
+    "DEFAULT_CLOUD_DETAIL_CANDIDATES",
+    "DEFAULT_EXCELLENT_AOI_COVERAGE",
+    "DEFAULT_PREFERRED_AOI_COVERAGE",
+    "DEFAULT_MINIMUM_AOI_COVERAGE",
+    "DEFAULT_AOI_EDGE_BUFFER_METERS",
+    "DEFAULT_TARGET_RESOLUTION_M",
+    "REFERENCE_GRID_FILENAME",
+    "resolve_event_json",
+    "load_emsr_event",
+    "plan_event_dataset",
+    "download_event_dataset",
+    "build_event_dataset",
+    "discover_event_inputs",
+    "audit_existing_event_alignment",
+    "build_event_batch",
+]

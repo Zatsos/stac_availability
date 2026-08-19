@@ -7,3 +7,6 @@ __pycache__/
 *.md
 !PROJECT_LOG.md
 !CLAUDE.md
+# Ignore output directories
+tests/bbox_output/
+stac/bbox_output/

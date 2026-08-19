@@ -17,7 +17,17 @@ from rasterio.warp import Resampling, reproject, transform_bounds
 from tqdm import tqdm
 
 
+# Legacy floating-point nodata retained for backward compatibility with
+# older packages and downstream code that may still open them.
 NODATA_FLOAT32 = -9999.0
+
+# Sentinel-2 packaged stacks are stored losslessly as uint16. Official
+# Sentinel-2 L1C/L2A radiometric DNs use 0 for NO_DATA and valid radiometric
+# DNs are within 1..32767. SCL (0..11), cloud probability (0..100), and the
+# derived valid-data mask (0/1) also fit safely in uint16. 65535 is therefore
+# reserved only for target-grid pixels that have no source coverage.
+NODATA_UINT16 = 65535
+SENTINEL2_PACKAGE_DTYPE = "uint16"
 
 
 SENTINEL2_L1C_BANDS = [
@@ -222,6 +232,146 @@ def build_target_grid(
     }
 
 
+
+def normalize_target_grid(target_grid: dict[str, Any]) -> dict[str, Any]:
+    """
+    Normalize/validate an explicit raster grid.
+
+    This is used by the EMSR event workflow to freeze one exact grid for an
+    AOI and reuse it for every acquisition date.  The returned ``crs`` and
+    ``transform`` values are Rasterio objects, while width/height are ints.
+    """
+    if not isinstance(target_grid, dict):
+        raise Sentinel2PackagingError("target_grid must be a dictionary.")
+
+    required = {"crs", "transform", "width", "height"}
+    missing = sorted(required - set(target_grid))
+    if missing:
+        raise Sentinel2PackagingError(
+            "target_grid is missing required field(s): " + ", ".join(missing)
+        )
+
+    try:
+        crs = CRS.from_user_input(target_grid["crs"])
+    except Exception as exc:
+        raise Sentinel2PackagingError(
+            f"Invalid target_grid CRS: {target_grid.get('crs')!r}"
+        ) from exc
+
+    raw_transform = target_grid["transform"]
+    if isinstance(raw_transform, Affine):
+        transform = raw_transform
+    else:
+        try:
+            values = [float(value) for value in raw_transform]
+        except (TypeError, ValueError) as exc:
+            raise Sentinel2PackagingError(
+                "target_grid transform must contain six numeric affine values."
+            ) from exc
+        if len(values) < 6:
+            raise Sentinel2PackagingError(
+                "target_grid transform must contain six affine values."
+            )
+        transform = Affine(*values[:6])
+
+    try:
+        width = int(target_grid["width"])
+        height = int(target_grid["height"])
+    except (TypeError, ValueError) as exc:
+        raise Sentinel2PackagingError(
+            "target_grid width/height must be positive integers."
+        ) from exc
+
+    if width <= 0 or height <= 0:
+        raise Sentinel2PackagingError(
+            f"Invalid target_grid dimensions: width={width}, height={height}"
+        )
+
+    # The event workflow uses north-up projected grids.  Refuse a rotated or
+    # sheared grid instead of silently producing hard-to-audit alignment.
+    if not math.isclose(float(transform.b), 0.0, abs_tol=1e-12) or not math.isclose(
+        float(transform.d), 0.0, abs_tol=1e-12
+    ):
+        raise Sentinel2PackagingError(
+            "target_grid must be north-up (no affine rotation/shear)."
+        )
+
+    resolution_x = abs(float(transform.a))
+    resolution_y = abs(float(transform.e))
+    if resolution_x <= 0.0 or resolution_y <= 0.0:
+        raise Sentinel2PackagingError("target_grid pixel size must be positive.")
+    if not math.isclose(resolution_x, resolution_y, rel_tol=0.0, abs_tol=1e-9):
+        raise Sentinel2PackagingError(
+            "target_grid must use square pixels for Sentinel-2 packaging."
+        )
+
+    left = float(transform.c)
+    top = float(transform.f)
+    right = left + width * float(transform.a)
+    bottom = top + height * float(transform.e)
+
+    normalized = {
+        "crs": crs,
+        "transform": transform,
+        "width": width,
+        "height": height,
+        "bounds": {
+            "left": float(min(left, right)),
+            "bottom": float(min(bottom, top)),
+            "right": float(max(left, right)),
+            "top": float(max(bottom, top)),
+        },
+        "resolution_m": float(target_grid.get("resolution_m") or resolution_x),
+    }
+
+    if not math.isclose(
+        normalized["resolution_m"], resolution_x, rel_tol=0.0, abs_tol=1e-9
+    ):
+        raise Sentinel2PackagingError(
+            "target_grid resolution_m disagrees with its affine transform."
+        )
+
+    return normalized
+
+
+def target_grid_to_jsonable(target_grid: dict[str, Any]) -> dict[str, Any]:
+    """Return a stable JSON-safe representation of a target grid."""
+    grid = normalize_target_grid(target_grid)
+    return {
+        "crs": grid["crs"].to_string(),
+        "transform": [float(value) for value in list(grid["transform"])[:6]],
+        "width": int(grid["width"]),
+        "height": int(grid["height"]),
+        "bounds": {
+            key: float(value)
+            for key, value in grid["bounds"].items()
+        },
+        "resolution_m": float(grid["resolution_m"]),
+    }
+
+
+def target_grid_fingerprint(target_grid: dict[str, Any]) -> str:
+    """Return a compact deterministic ID for CRS/transform/shape."""
+    payload = target_grid_to_jsonable(target_grid)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def target_grids_equal(
+    first: dict[str, Any],
+    second: dict[str, Any],
+) -> bool:
+    """Exact pixel-grid equality: CRS, affine transform and array shape."""
+    a = normalize_target_grid(first)
+    b = normalize_target_grid(second)
+    return (
+        a["crs"] == b["crs"]
+        and a["transform"] == b["transform"]
+        and a["width"] == b["width"]
+        and a["height"] == b["height"]
+    )
+
+
 def resolve_date_dir(
     input_dir: str | Path,
     collection: str,
@@ -363,15 +513,44 @@ def default_source_nodata_for_band(
     return 0
 
 
+def _validate_source_dtype_for_uint16(
+    src: rasterio.io.DatasetReader,
+    source_path: Path,
+    band: str,
+) -> None:
+    """
+    Refuse a silent lossy cast when building uint16 Sentinel-2 packages.
+
+    The CDSE Sentinel-2 JP2 rasters used by this workflow are integer rasters
+    (typically uint16 for spectral bands and uint8/uint16 for quality layers).
+    If a future input is floating-point, stop with a clear error instead of
+    truncating or rounding values.
+    """
+    dtype = np.dtype(src.dtypes[0])
+    if not np.issubdtype(dtype, np.integer):
+        raise Sentinel2PackagingError(
+            f"Cannot losslessly package non-integer Sentinel-2 source {source_path} "
+            f"({band}, dtype={dtype}) as uint16."
+        )
+
+    info = np.iinfo(dtype)
+    if info.min < 0 or info.max > np.iinfo(np.uint16).max:
+        raise Sentinel2PackagingError(
+            f"Source dtype {dtype} for {source_path} cannot be represented "
+            "losslessly as uint16."
+        )
+
+
 def reproject_one_source_to_target(
     source_path: Path,
     band: str,
     target_grid: dict[str, Any],
 ) -> np.ndarray:
+    """Reproject one integer Sentinel-2 layer without changing its DN values."""
     destination = np.full(
         (target_grid["height"], target_grid["width"]),
-        NODATA_FLOAT32,
-        dtype=np.float32,
+        NODATA_UINT16,
+        dtype=np.uint16,
     )
 
     with rasterio.open(source_path) as src:
@@ -379,6 +558,12 @@ def reproject_one_source_to_target(
             raise Sentinel2PackagingError(
                 f"Source raster has no CRS and cannot be packaged: {source_path}"
             )
+
+        _validate_source_dtype_for_uint16(
+            src=src,
+            source_path=source_path,
+            band=band,
+        )
 
         source_nodata = default_source_nodata_for_band(
             src=src,
@@ -393,7 +578,7 @@ def reproject_one_source_to_target(
             src_nodata=source_nodata,
             dst_transform=target_grid["transform"],
             dst_crs=target_grid["crs"],
-            dst_nodata=NODATA_FLOAT32,
+            dst_nodata=NODATA_UINT16,
             resampling=resampling_for_band(band),
         )
 
@@ -401,7 +586,11 @@ def reproject_one_source_to_target(
 
 
 def valid_pixels(array: np.ndarray) -> np.ndarray:
-    return np.isfinite(array) & (array != NODATA_FLOAT32)
+    """Return valid pixels for both new uint16 and legacy float32 packages."""
+    valid = np.isfinite(array)
+    valid &= array != NODATA_UINT16
+    valid &= array != NODATA_FLOAT32
+    return valid
 
 
 def mosaic_band_to_target(
@@ -417,8 +606,8 @@ def mosaic_band_to_target(
     """
     mosaic = np.full(
         (target_grid["height"], target_grid["width"]),
-        NODATA_FLOAT32,
-        dtype=np.float32,
+        NODATA_UINT16,
+        dtype=np.uint16,
     )
     mosaic_valid = np.zeros(
         (target_grid["height"], target_grid["width"]),
@@ -458,6 +647,49 @@ def output_base_name(
     )
 
 
+def _as_uint16_lossless(array: np.ndarray, band_name: str) -> np.ndarray:
+    """Convert an in-memory package layer to uint16 without rounding values."""
+    if array.dtype == np.uint16:
+        return array
+
+    work = np.asarray(array)
+
+    if np.issubdtype(work.dtype, np.floating):
+        # Support legacy internal arrays only when every non-nodata value is
+        # already an exact integer. This prevents accidental precision loss.
+        legacy_nodata = np.isclose(work, NODATA_FLOAT32)
+        finite = np.isfinite(work)
+        valid = finite & ~legacy_nodata
+        valid_values = work[valid]
+        if valid_values.size:
+            if np.any(valid_values < 0) or np.any(valid_values >= NODATA_UINT16):
+                raise Sentinel2PackagingError(
+                    f"Band {band_name} contains values outside the lossless uint16 range."
+                )
+            if np.any(valid_values != np.floor(valid_values)):
+                raise Sentinel2PackagingError(
+                    f"Band {band_name} contains non-integer values; refusing a lossy uint16 cast."
+                )
+        out = np.full(work.shape, NODATA_UINT16, dtype=np.uint16)
+        out[valid] = valid_values.astype(np.uint16, copy=False)
+        return out
+
+    if np.issubdtype(work.dtype, np.integer):
+        if work.size:
+            minimum = int(work.min())
+            maximum = int(work.max())
+            if minimum < 0 or maximum > np.iinfo(np.uint16).max:
+                raise Sentinel2PackagingError(
+                    f"Band {band_name} cannot be represented losslessly as uint16 "
+                    f"(range {minimum}..{maximum})."
+                )
+        return work.astype(np.uint16, copy=False)
+
+    raise Sentinel2PackagingError(
+        f"Unsupported dtype {work.dtype} for Sentinel-2 package band {band_name}."
+    )
+
+
 def write_multiband_geotiff(
     output_path: Path,
     arrays: list[np.ndarray],
@@ -476,25 +708,29 @@ def write_multiband_geotiff(
         "height": target_grid["height"],
         "width": target_grid["width"],
         "count": len(arrays),
-        "dtype": "float32",
+        "dtype": SENTINEL2_PACKAGE_DTYPE,
         "crs": target_grid["crs"],
         "transform": target_grid["transform"],
-        "nodata": NODATA_FLOAT32,
+        "nodata": NODATA_UINT16,
         "compress": "deflate",
+        "predictor": 2,
         "tiled": True,
         "BIGTIFF": "IF_SAFER",
     }
 
     with rasterio.open(output_path, "w", **profile) as dst:
-        for index, array in enumerate(arrays, start=1):
-            dst.write(array.astype(np.float32), index)
-            dst.set_band_description(index, band_names[index - 1])
+        for index, (array, band_name) in enumerate(zip(arrays, band_names), start=1):
+            dst.write(_as_uint16_lossless(array, band_name), index)
+            dst.set_band_description(index, band_name)
 
         dst.update_tags(
             collection=str(metadata.get("collection", "")),
             date=str(metadata.get("date", "")),
             target_resolution_m=str(metadata.get("target_resolution_m", "")),
             band_names=",".join(band_names),
+            package_dtype=SENTINEL2_PACKAGE_DTYPE,
+            package_nodata=str(NODATA_UINT16),
+            value_storage="raw_integer_DN_no_float_conversion",
             bbox_epsg4326=json.dumps(metadata.get("bbox_epsg4326", [])),
         )
 
@@ -607,9 +843,9 @@ def package_sentinel2_date(
     if add_valid_data_mask:
         valid_mask_array = np.where(
             valid_data_union,
-            1.0,
-            0.0,
-        ).astype(np.float32)
+            1,
+            0,
+        ).astype(np.uint16)
 
         arrays.append(valid_mask_array)
         output_band_names.append("VALID_DATA_MASK")
@@ -645,12 +881,16 @@ def package_sentinel2_date(
         "target_height": target_grid["height"],
         "target_transform": list(target_grid["transform"])[:6],
         "target_bounds": target_grid["bounds"],
-        "nodata": NODATA_FLOAT32,
+        "nodata": NODATA_UINT16,
+        "dtype": SENTINEL2_PACKAGE_DTYPE,
+        "value_storage": "raw_integer_DN_no_float_conversion",
         "bands": band_records,
         "band_names": output_band_names,
         "missing_bands": missing_bands,
         "notes": [
             "All Sentinel-2 layers are resampled with nearest-neighbour.",
+            "Packaged raster values are stored as uint16; raw Sentinel-2 integer DNs are not converted to float32.",
+            "The uint16 value 65535 is reserved as package NoData; Sentinel-2 radiometric DNs are 0..32767, while SCL/cloud-probability/valid-mask values are much smaller.",
             "Nearest-neighbour is used to avoid creating interpolated/fake values.",
             "Upsampling lower-resolution bands aligns them to the target grid but does not create real higher-resolution information.",
             "A 20 m pixel becomes repeated over the 10 m grid; a 60 m pixel becomes repeated over the 10 m grid.",
@@ -685,6 +925,8 @@ def package_sentinel2_date(
         "target_width": target_grid["width"],
         "target_height": target_grid["height"],
         "target_resolution_m": target_resolution_m,
+        "dtype": SENTINEL2_PACKAGE_DTYPE,
+        "nodata": NODATA_UINT16,
     }
 
 SENTINEL2_COMBINED_BAND_SOURCES = [
@@ -1014,6 +1256,7 @@ def package_sentinel2_combined_product(
     output_dir: str | Path = "output/packages",
     target_resolution_m: float = 10.0,
     target_epsg: int | None = None,
+    target_grid: dict[str, Any] | None = None,
     add_valid_data_mask: bool = True,
     overwrite: bool = False,
 ) -> dict[str, Any]:
@@ -1026,11 +1269,22 @@ def package_sentinel2_combined_product(
     """
     tile = extract_sentinel2_tile_from_name(l2a_product_dir.name)
 
-    target_grid = build_target_grid(
-        bbox=bbox,
-        resolution_m=target_resolution_m,
-        target_epsg=target_epsg,
-    )
+    explicit_target_grid = target_grid is not None
+    if target_grid is None:
+        target_grid = build_target_grid(
+            bbox=bbox,
+            resolution_m=target_resolution_m,
+            target_epsg=target_epsg,
+        )
+    else:
+        target_grid = normalize_target_grid(target_grid)
+        target_resolution_m = float(target_grid["resolution_m"])
+        if target_epsg is not None and target_grid["crs"] != CRS.from_epsg(target_epsg):
+            raise Sentinel2PackagingError(
+                "Explicit target_grid CRS does not match target_epsg."
+            )
+
+    grid_fingerprint = target_grid_fingerprint(target_grid)
 
     output_root = (
         Path(output_dir)
@@ -1113,9 +1367,9 @@ def package_sentinel2_combined_product(
     if add_valid_data_mask:
         valid_mask_array = np.where(
             valid_data_union,
-            1.0,
-            0.0,
-        ).astype(np.float32)
+            1,
+            0,
+        ).astype(np.uint16)
 
         arrays.append(valid_mask_array)
         output_band_names.append("VALID_DATA_MASK")
@@ -1155,7 +1409,11 @@ def package_sentinel2_combined_product(
         "target_height": target_grid["height"],
         "target_transform": list(target_grid["transform"])[:6],
         "target_bounds": target_grid["bounds"],
-        "nodata": NODATA_FLOAT32,
+        "target_grid_fingerprint": grid_fingerprint,
+        "pixel_grid_policy": "explicit_reference_grid" if explicit_target_grid else "bbox_derived_grid",
+        "nodata": NODATA_UINT16,
+        "dtype": SENTINEL2_PACKAGE_DTYPE,
+        "value_storage": "raw_integer_DN_no_float_conversion",
         "bands": band_records,
         "band_names": output_band_names,
         "missing_bands": missing_bands,
@@ -1165,8 +1423,11 @@ def package_sentinel2_combined_product(
 "CLOUD_PROBABILITY comes from the retained L2A MSK_CLDPRB_20m per-pixel mask.",
 "AOT and WVP are not retained in the minimal COMBINED package because the current downstream workflows do not consume them.",
             "All layers are resampled with nearest-neighbour to avoid interpolated/fake values.",
+            "The COMBINED stack is stored as uint16; source integer DN/class/probability values are preserved exactly and are not converted to float32.",
+            "The uint16 value 65535 is reserved as package NoData; valid Sentinel-2 radiometric DNs are <=32767 and the quality layers use much smaller ranges.",
             "Lower-resolution bands are aligned to the target 10 m grid, but no real higher-resolution information is created.",
             "No cross-tile mosaicking is performed here; mosaicking is left to the later PostGIS stage.",
+            "The package is written onto an explicit fixed target grid when supplied by the EMSR event workflow, so row/column coordinates are identical across dates for the same AOI.",
         ],
     }
 
@@ -1226,6 +1487,10 @@ def package_sentinel2_combined_product(
         "target_width": target_grid["width"],
         "target_height": target_grid["height"],
         "target_resolution_m": target_resolution_m,
+        "target_transform": [float(value) for value in list(target_grid["transform"])[:6]],
+        "target_grid_fingerprint": grid_fingerprint,
+        "dtype": SENTINEL2_PACKAGE_DTYPE,
+        "nodata": NODATA_UINT16,
     }
 
 
@@ -1236,6 +1501,7 @@ def package_sentinel2_combined_date(
     output_dir: str | Path = "output/packages",
     target_resolution_m: float = 10.0,
     target_epsg: int | None = None,
+    target_grid: dict[str, Any] | None = None,
     add_valid_data_mask: bool = True,
     overwrite: bool = False,
     verbose: bool = False,
@@ -1293,6 +1559,7 @@ def package_sentinel2_combined_date(
                 output_dir=output_dir,
                 target_resolution_m=target_resolution_m,
                 target_epsg=target_epsg,
+                target_grid=target_grid,
                 add_valid_data_mask=add_valid_data_mask,
                 overwrite=overwrite,
             )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 import queue
+import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -568,6 +569,164 @@ def _cleanup_packaged_sentinel2_sources(
         "cleanup_failures": failures,
     }
 
+
+def _sentinel2_tile_from_item_id(item_id: str | None) -> str | None:
+    if not item_id:
+        return None
+
+    match = re.search(r"T[0-9]{2}[A-Z]{3}", str(item_id).upper())
+    return match.group(0) if match else None
+
+
+def _item_ids_from_manifest(result: dict[str, Any]) -> list[str]:
+    return sorted(
+        {
+            str(row.get("item_id"))
+            for row in result.get("manifest", [])
+            if row.get("item_id")
+        }
+    )
+
+
+def estimate_stac_item_download_sizes(
+    raw_items: list[dict[str, Any]],
+    *,
+    requested_assets: list[str] | None = None,
+    output_dir: str = "output/downloads",
+) -> dict[str, int]:
+    """
+    Estimate the bytes the current downloader would retain for each STAC item.
+
+    This uses the same S3 product-prefix listing and mission-specific object
+    filtering as the real download manifest. No files are downloaded.
+    """
+    if not raw_items:
+        return {}
+
+    manifest = build_s3_download_manifest(
+        raw_items=raw_items,
+        requested_assets=requested_assets,
+        output_dir=output_dir,
+    )
+
+    totals: dict[str, int] = {}
+    for row in manifest:
+        item_id = str(row.get("item_id") or "")
+        if not item_id:
+            continue
+        size = row.get("size_bytes")
+        try:
+            size_value = int(size) if size is not None else 0
+        except (TypeError, ValueError):
+            size_value = 0
+        totals[item_id] = totals.get(item_id, 0) + max(0, size_value)
+
+    return totals
+
+
+def select_largest_stac_item(
+    raw_items: list[dict[str, Any]],
+    *,
+    requested_assets: list[str] | None = None,
+    output_dir: str = "output/downloads",
+) -> dict[str, Any] | None:
+    """
+    Select the STAC item whose retained raw download would be largest.
+
+    Ties are resolved deterministically by item ID.
+    """
+    if not raw_items:
+        return None
+
+    sizes = estimate_stac_item_download_sizes(
+        raw_items,
+        requested_assets=requested_assets,
+        output_dir=output_dir,
+    )
+
+    return max(
+        raw_items,
+        key=lambda item: (
+            sizes.get(str(item.get("id") or ""), 0),
+            str(item.get("id") or ""),
+        ),
+    )
+
+
+def select_smallest_stac_item(
+    raw_items: list[dict[str, Any]],
+    *,
+    requested_assets: list[str] | None = None,
+    output_dir: str = "output/downloads",
+) -> dict[str, Any] | None:
+    """Select the item with the smallest positive retained download size."""
+    if not raw_items:
+        return None
+
+    sizes = estimate_stac_item_download_sizes(
+        raw_items,
+        requested_assets=requested_assets,
+        output_dir=output_dir,
+    )
+
+    def _key(item: dict[str, Any]) -> tuple[int, str]:
+        size = int(sizes.get(str(item.get("id") or ""), 0))
+        return (size if size > 0 else 10**30, str(item.get("id") or ""))
+
+    return min(raw_items, key=_key)
+
+
+def _filter_items_by_ids(
+    raw_items: list[dict[str, Any]],
+    selected_item_ids: list[str] | None,
+) -> list[dict[str, Any]]:
+    if not selected_item_ids:
+        return raw_items
+
+    wanted = {str(value) for value in selected_item_ids if str(value).strip()}
+    return [item for item in raw_items if str(item.get("id")) in wanted]
+
+
+def _select_matching_l1c_item_id(
+    *,
+    bbox: list[float],
+    start_date: str,
+    end_date: str,
+    l2a_item_id: str | None,
+    output_dir: str,
+    limit: int,
+    verbose: bool,
+) -> str | None:
+    """Select the smallest retained B10 L1C item matching the chosen L2A MGRS tile."""
+    tile = _sentinel2_tile_from_item_id(l2a_item_id)
+
+    items = search_stac_items(
+        bbox=bbox,
+        start_date=start_date,
+        end_date=end_date,
+        collections=["sentinel-2-l1c"],
+        limit=limit,
+        verbose=verbose,
+    )
+
+    if tile:
+        matching = [
+            item
+            for item in items
+            if _sentinel2_tile_from_item_id(str(item.get("id") or "")) == tile
+        ]
+    else:
+        matching = []
+
+    pool = matching or items
+    selected = select_smallest_stac_item(
+        pool,
+        requested_assets=["B10"],
+        output_dir=output_dir,
+    )
+    return str(selected.get("id")) if selected is not None else None
+
+
 def _download_virtual_sentinel2_package_from_s3(
     bbox: list[float],
     start_date: str,
@@ -583,6 +742,9 @@ def _download_virtual_sentinel2_package_from_s3(
     verbose: bool,
     package_bands: bool,
     max_workers: int = 1,
+    preferred_l2a_item_id: str | None = None,
+    single_largest_item: bool = False,
+    sentinel2_target_grid: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Download the virtual Sentinel-2 product:
@@ -612,9 +774,31 @@ def _download_virtual_sentinel2_package_from_s3(
         verbose=verbose,
         package_bands=False,
         max_workers=max_workers,
+        selected_item_ids=(
+            [preferred_l2a_item_id]
+            if preferred_l2a_item_id
+            else None
+        ),
+        single_largest_item=(single_largest_item and not preferred_l2a_item_id),
     )
 
-    # 2. Download only B10 from L1C.
+    selected_l2a_ids = _item_ids_from_manifest(l2a_result)
+    selected_l2a_item_id = (
+        selected_l2a_ids[0]
+        if len(selected_l2a_ids) == 1
+        else preferred_l2a_item_id
+    )
+    selected_l1c_item_id = _select_matching_l1c_item_id(
+        bbox=bbox,
+        start_date=start_date,
+        end_date=end_date,
+        l2a_item_id=selected_l2a_item_id,
+        output_dir=output_dir,
+        limit=limit,
+        verbose=verbose,
+    ) if (single_largest_item or preferred_l2a_item_id) else None
+
+    # 2. Download only B10 from the matching L1C tile.
     l1c_result = download_available_assets_from_s3(
         bbox=bbox,
         start_date=start_date,
@@ -632,6 +816,12 @@ def _download_virtual_sentinel2_package_from_s3(
         verbose=verbose,
         package_bands=False,
         max_workers=max_workers,
+        selected_item_ids=(
+            [selected_l1c_item_id]
+            if selected_l1c_item_id
+            else None
+        ),
+        single_largest_item=(single_largest_item and not selected_l1c_item_id),
     )
 
     result: dict[str, Any] = {
@@ -651,6 +841,11 @@ def _download_virtual_sentinel2_package_from_s3(
             "clip_to_bbox": clip_to_bbox,
             "delete_full_raster_after_clip": delete_full_raster_after_clip,
             "package": package_bands,
+            "single_largest_item": bool(single_largest_item),
+            "preferred_l2a_item_id": preferred_l2a_item_id,
+            "selected_l2a_item_id": selected_l2a_item_id,
+            "selected_l1c_item_id": selected_l1c_item_id,
+            "uses_explicit_target_grid": sentinel2_target_grid is not None,
         },
         "counts": {
             "raw_items": (
@@ -726,8 +921,13 @@ def _download_virtual_sentinel2_package_from_s3(
                 date=package_date,
                 bbox=bbox,
                 output_dir=package_output_dir,
-                target_resolution_m=10.0,
+                target_resolution_m=(
+                    float(sentinel2_target_grid.get("resolution_m", 10.0))
+                    if sentinel2_target_grid is not None
+                    else 10.0
+                ),
                 target_epsg=None,
+                target_grid=sentinel2_target_grid,
                 add_valid_data_mask=True,
                 overwrite=overwrite,
                 verbose=verbose,
@@ -995,6 +1195,10 @@ def download_available_assets_from_s3(
     verbose: bool = False,
     package_bands: bool = False,
     max_workers: int = 1,
+    selected_item_ids: list[str] | None = None,
+    single_largest_item: bool = False,
+    preferred_l2a_item_id: str | None = None,
+    sentinel2_target_grid: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Search STAC, build an S3 download manifest, convert raster products,
@@ -1024,6 +1228,9 @@ def download_available_assets_from_s3(
             verbose=verbose,
             package_bands=package_bands,
             max_workers=max_workers,
+            preferred_l2a_item_id=preferred_l2a_item_id,
+            single_largest_item=single_largest_item,
+            sentinel2_target_grid=sentinel2_target_grid,
         )
 
     if package_bands:
@@ -1059,7 +1266,15 @@ def download_available_assets_from_s3(
         verbose=verbose,
     )
 
-    raw_items = stac_items
+    raw_items = _filter_items_by_ids(stac_items, selected_item_ids)
+
+    if single_largest_item and not selected_item_ids and raw_items:
+        selected_item = select_largest_stac_item(
+            raw_items,
+            requested_assets=requested_assets,
+            output_dir=output_dir,
+        )
+        raw_items = [selected_item] if selected_item is not None else []
 
     manifest = build_s3_download_manifest(
         raw_items=raw_items,
@@ -1080,6 +1295,8 @@ def download_available_assets_from_s3(
             "end_date": end_date,
             "collections": collections,
             "requested_assets": requested_assets or [],
+            "selected_item_ids": [str(item.get("id")) for item in raw_items],
+            "single_largest_item": bool(single_largest_item),
             "output_dir": output_dir,
             "dry_run": dry_run,
             "overwrite": overwrite,
