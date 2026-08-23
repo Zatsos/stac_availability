@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR897",
+    "name": "Wildfire in Tintwistle, United Kingdom",
+    "reason": "On 16 July at 23:00, a moorland wildfire was reported to have affected Tintwistle Moor, Derbyshire, United Kingdom. The event intensified during its progression, posing a risk of further spread and of merging with other wildfires in the surrounding area, potentially affecting moorland vegetation and nearby infrastructure. Copernicus EMS Rapid Mapping was requested to provide wildfire extent emergency mapping in support of the monitoring and management of the event.",
+    "category": "Wildfire",
+    "subcategory": "Land fire: brush, bush, pasture",
+    "countries": [
+      "United Kingdom"
+    ],
+    "event_time": "2026-07-16T23:00:00",
+    "activation_time": "2026-07-17T14:51:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "United Kingdom|COBR Unit, Cabinet Office",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR897/",
+    "report_link": "https://storymaps.arcgis.com/stories/c8dbfe3c21dc48eb8bfc44869922cea9",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (-1.941467888874516 53.51017111839306)",
+    "extent_wkt": "POLYGON ((-2.12304097611965 53.4489737466762, -2.12304097611965 53.5713107039466, -1.75972712441964 53.5713107039466, -1.75972712441964 53.4489737466762, -2.12304097611965 53.4489737466762))",
+    "aoi_count": 1,
+    "product_count": 3,
+    "downloader_started_at": "2026-07-31T12:27:24.426456+00:00",
+    "downloader_finished_at": "2026-07-31T12:27:52.985158+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Tintwistle Moor"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      -2.12304098,
+      53.44897375,
+      -1.75972712,
+      53.5713107
+    ],
+    "min_lon": -2.12304098,
+    "min_lat": 53.44897375,
+    "max_lon": -1.75972712,
+    "max_lat": 53.5713107
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR897\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

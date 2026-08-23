@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR878",
+    "name": "Wildfire in Mazovia, Poland",
+    "reason": "On 27 May 2026 at 22:00 UTC, a wildfire was reported to have affected the Wołomin district in the Masovian region, Poland. The event was ongoing and spreading. Copernicus EMS Rapid Mapping was requested to provide fire extent and damage assessment emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Poland"
+    ],
+    "event_time": "2026-05-27T22:00:00",
+    "activation_time": "2026-05-28T19:29:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Poland|The National Centre for Coordination of Rescue Operations and Protection of Population/ National HQ of the State Fire Service",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR878/",
+    "report_link": "https://storymaps.arcgis.com/stories/e895e21758bb4b549acfe28a66b49a70",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (20.690457191974083 53.14217770427738)",
+    "extent_wkt": "POLYGON ((21.420295 52.262586, 21.420295 52.425093, 21.65336 52.425093, 21.65336 52.262586, 21.420295 52.262586))",
+    "aoi_count": 1,
+    "product_count": 2,
+    "downloader_started_at": "2026-07-31T12:41:39.264841+00:00",
+    "downloader_finished_at": "2026-07-31T12:41:44.380233+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Miedzyles"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      21.42029498,
+      52.26258619,
+      21.65336038,
+      52.42509345
+    ],
+    "min_lon": 21.42029498,
+    "min_lat": 52.26258619,
+    "max_lon": 21.65336038,
+    "max_lat": 52.42509345
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR878\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

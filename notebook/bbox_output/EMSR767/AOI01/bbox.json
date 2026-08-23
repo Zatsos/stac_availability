@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR767",
+    "name": "Wildfire in Corinthia, Greece",
+    "reason": "On the morning of 29 September 2024 at 08:00 UTC, a serious wildfire started in the Northern Peloponnese, at Corinthia near Rozena village, Greece. The event is on-going and spreading. A large number of firefighters (223), volunteers, fire engines (63), water tankers (4), construction machinery (2), airplanes (7) and helicopters (10) were mobilized to suppress the fire. The residents of Pyrgos and Ellinico villages had to be evacuated, and a 112 cell-broadcasting message was sent for this purpose. Copernicus EMS Rapid Mapping is requested to provide wildfire initial rough estimation, wildfire extent and monitoring emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Greece"
+    ],
+    "event_time": "2024-09-29T08:00:00",
+    "activation_time": "2024-09-29T16:22:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Greece|Disaster Planning and Management Directorate - General secretariat for Civil protection - Ministry of Climate Change and Civil Protection",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR767/",
+    "report_link": "https://storymaps.arcgis.com/stories/02c5669bc18a4d73a12f03299088bff1",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (22.441836 38.11056)",
+    "extent_wkt": "POLYGON ((22.367667 37.998963, 22.367667 38.147491, 22.715244 38.147491, 22.715244 37.998963, 22.367667 37.998963))",
+    "aoi_count": 1,
+    "product_count": 5,
+    "downloader_started_at": "2026-07-31T14:25:26.165314+00:00",
+    "downloader_finished_at": "2026-07-31T14:26:10.686565+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Rozena"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      22.367667167000036,
+      37.99896253000003,
+      22.715243676000057,
+      38.14749109500008
+    ],
+    "min_lon": 22.367667167000036,
+    "min_lat": 37.99896253000003,
+    "max_lon": 22.715243676000057,
+    "max_lat": 38.14749109500008
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR767\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

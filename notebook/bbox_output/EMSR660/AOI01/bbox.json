@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR660",
+    "name": "Forest fire in Ulricehamn region, Sweden",
+    "reason": "On the 10 may 2023 A forest fire started in Nitta, west of Ulricehamn, Sweden.\nThe event is on-going and has already burned a considerable area.\nThe authority for public safety and preparedness has sent about 30 firefighters and two scooping aircraft to the scene.\nFire containment is difficult because of strong winds and severe dry conditions of vegetation and soil.\nCopernicus EMS Rapid Mapping is requested to provide initial rough estimation, fire extent emergency mapping and daily monitoring.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Sweden"
+    ],
+    "event_time": "2023-05-10T16:30:00",
+    "activation_time": "2023-05-10T21:35:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Sweden|Swedish Civil Contingencies Agency (MSB)",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR660/",
+    "report_link": null,
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (13.273636 57.828461)",
+    "extent_wkt": "POLYGON ((13.119841 57.814203, 13.119841 57.868069, 13.220849 57.868069, 13.220849 57.814203, 13.119841 57.814203))",
+    "aoi_count": 1,
+    "product_count": 2,
+    "downloader_started_at": "2026-07-31T15:34:41.749371+00:00",
+    "downloader_finished_at": "2026-07-31T15:34:48.837185+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Nitta"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      13.119841088000044,
+      57.81420283500006,
+      13.220849354000052,
+      57.86806903000007
+    ],
+    "min_lon": 13.119841088000044,
+    "min_lat": 57.81420283500006,
+    "max_lon": 13.220849354000052,
+    "max_lat": 57.86806903000007
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR660\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

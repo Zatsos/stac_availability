@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR719",
+    "name": "Wildfire in Tàrbena, Alicante, Spain",
+    "reason": "The activation is requested due to a forest fire occurred on the 14 April 2024 at 12:18.The event has evolved rapidly and has endangered population centers and scattered homes. Around 200 people have been evacuated, two roads remain closed, and the fire affects a special area of conservation (ZEC). According to the latest data, about 700 hectares have been burned. The fire is still active, although with a favourable evolution.Copernicus EMS Rapid Mapping is requested to provide initial roughestimation, fire extent and damage assessment emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Spain"
+    ],
+    "event_time": "2024-04-14T12:18:00",
+    "activation_time": "2024-04-16T11:43:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Spain|Centro de Coordinacion Operativa (CECOP) de la Direccion General de Proteccion Civil y Emergencias",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR719/",
+    "report_link": "https://storymaps.arcgis.com/stories/b6c7586303ec488fb13d32924f40fc0b",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (-0.096774 38.69491399999999)",
+    "extent_wkt": "POLYGON ((-0.117494 38.662452, -0.117494 38.754124, -0.016075 38.754124, -0.016075 38.662452, -0.117494 38.662452))",
+    "aoi_count": 1,
+    "product_count": 4,
+    "downloader_started_at": "2026-07-31T15:15:59.730710+00:00",
+    "downloader_finished_at": "2026-07-31T15:16:26.580672+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Tàrbena"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      -0.09543373899993,
+      38.69600193000008,
+      -0.044467310999948,
+      38.727288427000076
+    ],
+    "min_lon": -0.09543373899993,
+    "min_lat": 38.69600193000008,
+    "max_lon": -0.044467310999948,
+    "max_lat": 38.727288427000076
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR719\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

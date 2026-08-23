@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR832",
+    "name": "Wildfires in Zakynthos island, Greece.",
+    "reason": "On the 12 August 2025 at 04:00 UTC, a wildfire was reported to have affected Zakynthos island, Greece. The event was is increasing rapidly, threatening the settlements of Keri and Agalas. Residents of those settlements had to be evacuated. 29 vehicles, 1 airplane and 4 helicopters were used for fire suppression assisted by municipality vehicles and volunteer organizations. Copernicus EMS Rapid Mapping is requested to provide initial rough estimation and wildfire extent emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Greece"
+    ],
+    "event_time": "2025-08-12T04:00:00",
+    "activation_time": "2025-08-12T12:24:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Greece|Disaster Planning and Management Directorate - General secretariat for Civil protection - Ministry of Climate Change and Civil Protection",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR832/",
+    "report_link": "https://storymaps.arcgis.com/stories/77cd1bf37c3a427b9048e4697d6de508",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (20.790618 37.72749499999999)",
+    "extent_wkt": "POLYGON ((20.690594 37.64162, 20.690594 37.800529, 20.868836 37.800529, 20.868836 37.64162, 20.690594 37.64162))",
+    "aoi_count": 1,
+    "product_count": 2,
+    "downloader_started_at": "2026-07-31T13:50:42.974028+00:00",
+    "downloader_finished_at": "2026-07-31T13:50:52.488748+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Zakynthos Island"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      20.6905943,
+      37.6416197,
+      20.8688356,
+      37.8005292
+    ],
+    "min_lon": 20.6905943,
+    "min_lat": 37.6416197,
+    "max_lon": 20.8688356,
+    "max_lat": 37.8005292
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR832\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

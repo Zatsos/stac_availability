@@ -488,14 +488,8 @@ def _cleanup_packaged_sentinel2_sources(
     output_dir: str | Path,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    """
-    Delete intermediate L1C/L2A product folders only after a complete package
-    and its metadata sidecars have been verified on disk.
-
-    Incomplete/failed packages intentionally retain their source folders.
-    """
+    """Delete source product folders only after a verified complete package."""
     downloads_root = Path(output_dir).resolve()
-
     deleted_dirs: list[str] = []
     skipped_packages: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
@@ -505,46 +499,54 @@ def _cleanup_packaged_sentinel2_sources(
         output_json = Path(str(package.get("output_metadata") or ""))
         output_xml = Path(str(package.get("output_merged_metadata_xml") or ""))
         missing_bands = list(package.get("missing_bands") or [])
+        missing_tile_sources = list(package.get("missing_tile_sources") or [])
 
         verification_errors: list[str] = []
         if missing_bands:
-            verification_errors.append(
-                "missing package bands: " + ", ".join(missing_bands)
+            verification_errors.append("missing package bands: " + ", ".join(missing_bands))
+        if missing_tile_sources:
+            preview = ", ".join(
+                f"{row.get('tile')}:{row.get('output_name')}"
+                for row in missing_tile_sources[:12]
             )
+            if len(missing_tile_sources) > 12:
+                preview += f" (+{len(missing_tile_sources)-12} more)"
+            verification_errors.append("missing selected-tile sources: " + preview)
 
-        for label, path in (
+        for label, candidate in (
             ("package TIFF", output_tif),
             ("package JSON", output_json),
             ("merged metadata XML", output_xml),
         ):
-            if not path.is_file():
-                verification_errors.append(f"{label} not found: {path}")
+            if not candidate.is_file():
+                verification_errors.append(f"{label} not found: {candidate}")
 
         if verification_errors:
             skipped_packages.append(
                 {
                     "tile": package.get("tile"),
+                    "tiles": package.get("tiles", []),
                     "reasons": verification_errors,
                 }
             )
             continue
 
-        for raw_source_dir in (
-            package.get("l2a_product_dir"),
-            package.get("l1c_product_dir"),
-        ):
-            if not raw_source_dir:
-                continue
+        raw_source_dirs: list[str] = []
+        for value in (package.get("l2a_product_dir"), package.get("l1c_product_dir")):
+            if value:
+                raw_source_dirs.append(str(value))
+        for key in ("l2a_product_dirs", "l1c_product_dirs"):
+            for value in package.get(key, []) or []:
+                if value:
+                    raw_source_dirs.append(str(value))
 
-            source_dir = Path(str(raw_source_dir))
+        for raw_source_dir in dict.fromkeys(raw_source_dirs):
+            source_dir = Path(raw_source_dir)
             try:
                 if source_dir.exists():
                     shutil.rmtree(source_dir)
                     deleted_dirs.append(str(source_dir))
-                    _prune_empty_dirs_up_to(
-                        source_dir.parent,
-                        downloads_root,
-                    )
+                    _prune_empty_dirs_up_to(source_dir.parent, downloads_root)
             except Exception as exc:
                 failures.append(
                     {
@@ -687,18 +689,24 @@ def _filter_items_by_ids(
     return [item for item in raw_items if str(item.get("id")) in wanted]
 
 
-def _select_matching_l1c_item_id(
+def _select_matching_l1c_item_ids(
     *,
     bbox: list[float],
     start_date: str,
     end_date: str,
-    l2a_item_id: str | None,
+    l2a_item_ids: list[str],
     output_dir: str,
     limit: int,
     verbose: bool,
-) -> str | None:
-    """Select the smallest retained B10 L1C item matching the chosen L2A MGRS tile."""
-    tile = _sentinel2_tile_from_item_id(l2a_item_id)
+) -> list[str]:
+    """Return one smallest retained B10 L1C item for every selected L2A MGRS tile."""
+    tiles = []
+    for item_id in l2a_item_ids:
+        tile = _sentinel2_tile_from_item_id(item_id)
+        if tile and tile not in tiles:
+            tiles.append(tile)
+    if not tiles:
+        return []
 
     items = search_stac_items(
         bbox=bbox,
@@ -709,22 +717,99 @@ def _select_matching_l1c_item_id(
         verbose=verbose,
     )
 
-    if tile:
+    selected_ids: list[str] = []
+    missing_tiles: list[str] = []
+    for tile in tiles:
         matching = [
-            item
-            for item in items
+            item for item in items
             if _sentinel2_tile_from_item_id(str(item.get("id") or "")) == tile
         ]
-    else:
-        matching = []
+        selected = select_smallest_stac_item(
+            matching,
+            requested_assets=["B10"],
+            output_dir=output_dir,
+        ) if matching else None
+        if selected is None:
+            missing_tiles.append(tile)
+            continue
+        selected_ids.append(str(selected.get("id")))
 
-    pool = matching or items
-    selected = select_smallest_stac_item(
-        pool,
-        requested_assets=["B10"],
+    if missing_tiles:
+        raise ValueError(
+            "No matching Sentinel-2 L1C B10 product was found for selected L2A tile(s): "
+            + ", ".join(missing_tiles)
+        )
+    return selected_ids
+
+
+def _select_matching_l1c_item_id(
+    *,
+    bbox: list[float],
+    start_date: str,
+    end_date: str,
+    l2a_item_id: str | None,
+    output_dir: str,
+    limit: int,
+    verbose: bool,
+) -> str | None:
+    """Backward-compatible single-tile wrapper."""
+    if not l2a_item_id:
+        return None
+    selected = _select_matching_l1c_item_ids(
+        bbox=bbox,
+        start_date=start_date,
+        end_date=end_date,
+        l2a_item_ids=[str(l2a_item_id)],
         output_dir=output_dir,
+        limit=limit,
+        verbose=verbose,
     )
-    return str(selected.get("id")) if selected is not None else None
+    return selected[0] if selected else None
+
+
+def _normalize_preferred_l2a_item_ids(
+    preferred_l2a_item_id: str | None,
+    preferred_l2a_item_ids: list[str] | None,
+) -> list[str]:
+    values: list[str] = []
+    for value in preferred_l2a_item_ids or []:
+        token = str(value).strip()
+        if token and token not in values:
+            values.append(token)
+    if preferred_l2a_item_id:
+        token = str(preferred_l2a_item_id).strip()
+        if token and token not in values:
+            values.append(token)
+    return values
+
+
+def _product_dirs_from_manifest(
+    result: dict[str, Any],
+    *,
+    collection: str,
+    date: str,
+) -> list[Path]:
+    """Recover exact shortened product folders represented by a manifest."""
+    collection_lower = collection.lower()
+    roots: set[Path] = set()
+    for row in result.get("manifest", []):
+        if str(row.get("collection") or "").lower() != collection_lower:
+            continue
+        if str(row.get("date") or "") != date:
+            continue
+        raw_path = row.get("output_path")
+        if not raw_path:
+            continue
+        path = Path(str(raw_path)).resolve()
+        parts = path.parts
+        for index, part in enumerate(parts):
+            if part.lower() != collection_lower:
+                continue
+            if index + 2 >= len(parts) or parts[index + 1] != date:
+                continue
+            roots.add(Path(*parts[: index + 3]))
+            break
+    return sorted(roots, key=lambda path: path.name.lower())
 
 
 def _download_virtual_sentinel2_package_from_s3(
@@ -743,20 +828,19 @@ def _download_virtual_sentinel2_package_from_s3(
     package_bands: bool,
     max_workers: int = 1,
     preferred_l2a_item_id: str | None = None,
+    preferred_l2a_item_ids: list[str] | None = None,
     single_largest_item: bool = False,
     sentinel2_target_grid: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """
-    Download the virtual Sentinel-2 product:
-
-        Sentinel-2 = L2A useful data + B10 from L1C
-
-    Then optionally package one combined product per L2A product folder.
-    """
+    """Download L2A + matching L1C B10, with optional explicit multi-tile selection."""
     if package_bands and not clip_to_bbox:
         raise ValueError("--package requires --clip-to-bbox for Sentinel-2 packaging.")
 
-    # 1. Download L2A normally.
+    preferred_ids = _normalize_preferred_l2a_item_ids(
+        preferred_l2a_item_id,
+        preferred_l2a_item_ids,
+    )
+
     l2a_result = download_available_assets_from_s3(
         bbox=bbox,
         start_date=start_date,
@@ -774,31 +858,35 @@ def _download_virtual_sentinel2_package_from_s3(
         verbose=verbose,
         package_bands=False,
         max_workers=max_workers,
-        selected_item_ids=(
-            [preferred_l2a_item_id]
-            if preferred_l2a_item_id
-            else None
-        ),
-        single_largest_item=(single_largest_item and not preferred_l2a_item_id),
+        selected_item_ids=preferred_ids or None,
+        single_largest_item=(single_largest_item and not preferred_ids),
     )
 
     selected_l2a_ids = _item_ids_from_manifest(l2a_result)
-    selected_l2a_item_id = (
-        selected_l2a_ids[0]
-        if len(selected_l2a_ids) == 1
-        else preferred_l2a_item_id
-    )
-    selected_l1c_item_id = _select_matching_l1c_item_id(
-        bbox=bbox,
-        start_date=start_date,
-        end_date=end_date,
-        l2a_item_id=selected_l2a_item_id,
-        output_dir=output_dir,
-        limit=limit,
-        verbose=verbose,
-    ) if (single_largest_item or preferred_l2a_item_id) else None
+    if preferred_ids:
+        missing = [value for value in preferred_ids if value not in set(selected_l2a_ids)]
+        if missing:
+            raise ValueError(
+                "Explicit selected L2A item(s) produced no retained download manifest: "
+                + ", ".join(missing)
+            )
+        selected_l2a_ids = [value for value in preferred_ids if value in set(selected_l2a_ids)]
 
-    # 2. Download only B10 from the matching L1C tile.
+    explicit_selection = bool(preferred_ids) or bool(single_largest_item)
+    selected_l1c_ids = (
+        _select_matching_l1c_item_ids(
+            bbox=bbox,
+            start_date=start_date,
+            end_date=end_date,
+            l2a_item_ids=selected_l2a_ids,
+            output_dir=output_dir,
+            limit=limit,
+            verbose=verbose,
+        )
+        if explicit_selection and selected_l2a_ids
+        else []
+    )
+
     l1c_result = download_available_assets_from_s3(
         bbox=bbox,
         start_date=start_date,
@@ -816,12 +904,8 @@ def _download_virtual_sentinel2_package_from_s3(
         verbose=verbose,
         package_bands=False,
         max_workers=max_workers,
-        selected_item_ids=(
-            [selected_l1c_item_id]
-            if selected_l1c_item_id
-            else None
-        ),
-        single_largest_item=(single_largest_item and not selected_l1c_item_id),
+        selected_item_ids=selected_l1c_ids or None,
+        single_largest_item=(single_largest_item and not selected_l1c_ids),
     )
 
     result: dict[str, Any] = {
@@ -843,60 +927,31 @@ def _download_virtual_sentinel2_package_from_s3(
             "package": package_bands,
             "single_largest_item": bool(single_largest_item),
             "preferred_l2a_item_id": preferred_l2a_item_id,
-            "selected_l2a_item_id": selected_l2a_item_id,
-            "selected_l1c_item_id": selected_l1c_item_id,
+            "preferred_l2a_item_ids": preferred_ids,
+            "selected_l2a_item_id": selected_l2a_ids[0] if len(selected_l2a_ids) == 1 else None,
+            "selected_l2a_item_ids": selected_l2a_ids,
+            "selected_l1c_item_id": selected_l1c_ids[0] if len(selected_l1c_ids) == 1 else None,
+            "selected_l1c_item_ids": selected_l1c_ids,
+            "multi_tile_selection": len(selected_l2a_ids) > 1,
             "uses_explicit_target_grid": sentinel2_target_grid is not None,
         },
         "counts": {
-            "raw_items": (
-                l2a_result.get("counts", {}).get("raw_items", 0)
-                + l1c_result.get("counts", {}).get("raw_items", 0)
-            ),
-            "manifest_records": (
-                l2a_result.get("counts", {}).get("manifest_records", 0)
-                + l1c_result.get("counts", {}).get("manifest_records", 0)
-            ),
+            "raw_items": l2a_result.get("counts", {}).get("raw_items", 0) + l1c_result.get("counts", {}).get("raw_items", 0),
+            "manifest_records": l2a_result.get("counts", {}).get("manifest_records", 0) + l1c_result.get("counts", {}).get("manifest_records", 0),
         },
         "component_counts": {
             "sentinel-2-l2a": l2a_result.get("counts", {}),
             "sentinel-2-l1c-b10": l1c_result.get("counts", {}),
         },
-        "manifest": (
-            l2a_result.get("manifest", [])
-            + l1c_result.get("manifest", [])
-        ),
-        "download_results": (
-            l2a_result.get("download_results", [])
-            + l1c_result.get("download_results", [])
-        ),
-        "download_counts": _sum_count_dicts(
-            l2a_result.get("download_counts", {}),
-            l1c_result.get("download_counts", {}),
-        ),
-        "conversion_results": (
-            l2a_result.get("conversion_results", [])
-            + l1c_result.get("conversion_results", [])
-        ),
-        "conversion_counts": _sum_count_dicts(
-            l2a_result.get("conversion_counts", {}),
-            l1c_result.get("conversion_counts", {}),
-        ),
-        "failed_conversion_results": (
-            l2a_result.get("failed_conversion_results", [])
-            + l1c_result.get("failed_conversion_results", [])
-        ),
-        "clip_results": (
-            l2a_result.get("clip_results", [])
-            + l1c_result.get("clip_results", [])
-        ),
-        "clip_counts": _sum_count_dicts(
-            l2a_result.get("clip_counts", {}),
-            l1c_result.get("clip_counts", {}),
-        ),
-        "clip_metadata_path": [
-            l2a_result.get("clip_metadata_path"),
-            l1c_result.get("clip_metadata_path"),
-        ],
+        "manifest": l2a_result.get("manifest", []) + l1c_result.get("manifest", []),
+        "download_results": l2a_result.get("download_results", []) + l1c_result.get("download_results", []),
+        "download_counts": _sum_count_dicts(l2a_result.get("download_counts", {}), l1c_result.get("download_counts", {})),
+        "conversion_results": l2a_result.get("conversion_results", []) + l1c_result.get("conversion_results", []),
+        "conversion_counts": _sum_count_dicts(l2a_result.get("conversion_counts", {}), l1c_result.get("conversion_counts", {})),
+        "failed_conversion_results": l2a_result.get("failed_conversion_results", []) + l1c_result.get("failed_conversion_results", []),
+        "clip_results": l2a_result.get("clip_results", []) + l1c_result.get("clip_results", []),
+        "clip_counts": _sum_count_dicts(l2a_result.get("clip_counts", {}), l1c_result.get("clip_counts", {})),
+        "clip_metadata_path": [l2a_result.get("clip_metadata_path"), l1c_result.get("clip_metadata_path")],
         "netcdf_clip_results": [],
         "netcdf_clip_metadata_path": None,
         "netcdf_clip_counts": {},
@@ -912,10 +967,20 @@ def _download_virtual_sentinel2_package_from_s3(
 
     package_output_dir = Path(output_dir).parent / "packages"
     package_results: list[dict[str, Any]] = []
+    mosaic_selected_tiles = explicit_selection and len(selected_l2a_ids) > 1
 
-    # Package every date where L2A products were found.
     for package_date in _dates_from_manifest(l2a_result):
         try:
+            l2a_product_dirs = _product_dirs_from_manifest(
+                l2a_result,
+                collection="sentinel-2-l2a",
+                date=package_date,
+            )
+            l1c_product_dirs = _product_dirs_from_manifest(
+                l1c_result,
+                collection="sentinel-2-l1c",
+                date=package_date,
+            )
             package_result = package_sentinel2_combined_date(
                 input_dir=output_dir,
                 date=package_date,
@@ -931,6 +996,9 @@ def _download_virtual_sentinel2_package_from_s3(
                 add_valid_data_mask=True,
                 overwrite=overwrite,
                 verbose=verbose,
+                l2a_product_dirs=l2a_product_dirs,
+                l1c_product_dirs=l1c_product_dirs,
+                mosaic_products=mosaic_selected_tiles,
             )
             package_results.append(package_result)
 
@@ -939,52 +1007,20 @@ def _download_virtual_sentinel2_package_from_s3(
                 output_dir=output_dir,
                 verbose=verbose,
             )
-            result["source_cleanup"].append(
-                {
-                    "date": package_date,
-                    **cleanup_result,
-                }
-            )
-
+            result["source_cleanup"].append({"date": package_date, **cleanup_result})
         except Exception as exc:
-            package_results.append(
-                {
-                    "status": "failed",
-                    "date": package_date,
-                    "error": str(exc),
-                }
-            )
+            package_results.append({"status": "failed", "date": package_date, "error": str(exc)})
 
     result["package_results"] = package_results
     result["package_counts"] = {
         "dates": len(package_results),
-        "packages": sum(
-            row.get("package_count", 0)
-            for row in package_results
-        ),
-        "failed_dates": sum(
-            1
-            for row in package_results
-            if row.get("status") == "failed"
-        ),
-        "failed_packages": sum(
-            row.get("failed", 0)
-            for row in package_results
-        ),
-        "source_product_dirs_deleted": sum(
-            row.get("deleted_product_dir_count", 0)
-            for row in result.get("source_cleanup", [])
-        ),
-        "source_cleanup_failures": sum(
-            len(row.get("cleanup_failures", []))
-            for row in result.get("source_cleanup", [])
-        ),
-        "source_packages_retained_for_safety": sum(
-            len(row.get("skipped_packages", []))
-            for row in result.get("source_cleanup", [])
-        ),
+        "packages": sum(row.get("package_count", 0) for row in package_results),
+        "failed_dates": sum(1 for row in package_results if row.get("status") == "failed"),
+        "failed_packages": sum(row.get("failed", 0) for row in package_results),
+        "source_product_dirs_deleted": sum(row.get("deleted_product_dir_count", 0) for row in result.get("source_cleanup", [])),
+        "source_cleanup_failures": sum(len(row.get("cleanup_failures", [])) for row in result.get("source_cleanup", [])),
+        "source_packages_retained_for_safety": sum(len(row.get("skipped_packages", [])) for row in result.get("source_cleanup", [])),
     }
-
     return result
 
 
@@ -1198,6 +1234,7 @@ def download_available_assets_from_s3(
     selected_item_ids: list[str] | None = None,
     single_largest_item: bool = False,
     preferred_l2a_item_id: str | None = None,
+    preferred_l2a_item_ids: list[str] | None = None,
     sentinel2_target_grid: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
@@ -1229,6 +1266,7 @@ def download_available_assets_from_s3(
             package_bands=package_bands,
             max_workers=max_workers,
             preferred_l2a_item_id=preferred_l2a_item_id,
+            preferred_l2a_item_ids=preferred_l2a_item_ids,
             single_largest_item=single_largest_item,
             sentinel2_target_grid=sentinel2_target_grid,
         )

@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR729",
+    "name": "Wildfire in Greece",
+    "reason": "On 19 June 2024 at 13:14 local time a wildfire started very close to the urban area of Kotopi town 20 Km southeast from Athens. The fire expanded rapidly due to the strong winds and threatened the settlement of Kitsi and the nearby industrial area. Residents of Kitsi had to be evacuated and a 112 cell broadcasting message was sent for this purpose. 45 vehicles with 145 firefighters and 17 areal means were used for fire suppression, assisted by municipality forces and volunteer organizations. Copernicus EMS Rapid Mapping is requested to provide initial rough estimation, fire extent and damage assessment emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Greece"
+    ],
+    "event_time": "2024-06-19T10:14:00",
+    "activation_time": "2024-06-19T17:29:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Greece|General secretariat for Civil protection - Directorate for Emergency Planning and Response",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR729/",
+    "report_link": "https://storymaps.arcgis.com/stories/c9b53120cfea4b57a353040c0fb86469",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (23.85 37.85)",
+    "extent_wkt": "POLYGON ((23.782081 37.819065, 23.782081 37.915543, 23.925552 37.915543, 23.925552 37.819065, 23.782081 37.819065))",
+    "aoi_count": 1,
+    "product_count": 1,
+    "downloader_started_at": "2026-07-31T15:07:10.738261+00:00",
+    "downloader_finished_at": "2026-07-31T15:07:18.957599+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Koropi"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      23.782080576000055,
+      37.81906514900004,
+      23.925551504000055,
+      37.915543239000044
+    ],
+    "min_lon": 23.782080576000055,
+    "min_lat": 37.81906514900004,
+    "max_lon": 23.925551504000055,
+    "max_lat": 37.915543239000044
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR729\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR859",
+    "name": "Wildfires in the Biobio and Nuble Regions, Chile",
+    "reason": "A major wildfire event occurred in Chile beginning on 16 January 2026, with multiple large fires igniting in the Nuble and Biobio regions amid extreme heat, strong winds, and drought conditions. The fires were subsequently contained. Authorities reported at least 19 deaths and mass evacuations during the emergency. Copernicus EMS Rapid Mapping was requested to provide wildfire extent emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Chile"
+    ],
+    "event_time": "2026-01-16T19:00:00",
+    "activation_time": "2026-01-21T03:02:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "EC Services|DG ECHO",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR859/",
+    "report_link": "https://storymaps.arcgis.com/stories/fe3263bf32fb4089be69f0717fa058a8",
+    "gdacs_id": "WF1027016",
+    "centroid_wkt": "POINT (-72.65780628504181 -37.42899636551011)",
+    "extent_wkt": "POLYGON ((-73.059 -38.072494, -73.059 -36.459, -72.284988 -36.459, -72.284988 -38.072494, -73.059 -38.072494))",
+    "aoi_count": 4,
+    "product_count": 14,
+    "downloader_started_at": "2026-07-31T12:42:13.160733+00:00",
+    "downloader_finished_at": "2026-07-31T13:05:55.638512+00:00"
+  },
+  "aoi": {
+    "code": "AOI03",
+    "name": "Santa Barbara"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      -72.72559783,
+      -36.85967563,
+      -72.37813022,
+      -36.50311938
+    ],
+    "min_lon": -72.72559783,
+    "min_lat": -36.85967563,
+    "max_lon": -72.37813022,
+    "max_lat": -36.50311938
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR859\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

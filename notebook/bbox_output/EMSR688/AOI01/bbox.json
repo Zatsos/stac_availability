@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR688",
+    "name": "Wildfire in Euboea Island, Greece",
+    "reason": "On the 21 August 2023 at 08:11 UTC, a wildfire started in a forest area on Euboea island in Sterea Ellada Region. The fire is still active. According to the Hellenic Fire Service 40 firefighters are currently operating in the area, assisted by 2 ground force groups, 29 vehicles, 8 water aircrafts and 7 helicopters. Copernicus EMS Rapid Mapping is requested to provide fire extent emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Greece"
+    ],
+    "event_time": "2023-08-21T08:11:00",
+    "activation_time": "2023-08-22T08:53:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Greece|General secretariat for Civil protection - Directorate for Emergency Planning and Response",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR688/",
+    "report_link": "https://storymaps.arcgis.com/stories/2cab1e844197483f83f284a74d8fa51c",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (23.732529 38.452917)",
+    "extent_wkt": "POLYGON ((23.600717 38.414094, 23.600717 38.584277, 23.830167 38.584277, 23.830167 38.414094, 23.600717 38.414094))",
+    "aoi_count": 1,
+    "product_count": 1,
+    "downloader_started_at": "2026-07-31T15:28:44.024169+00:00",
+    "downloader_finished_at": "2026-07-31T15:28:57.619468+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Pissonas"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      23.601771686000063,
+      38.49367526800006,
+      23.73100893700007,
+      38.584277463000035
+    ],
+    "min_lon": 23.601771686000063,
+    "min_lat": 38.49367526800006,
+    "max_lon": 23.73100893700007,
+    "max_lat": 38.584277463000035
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR688\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

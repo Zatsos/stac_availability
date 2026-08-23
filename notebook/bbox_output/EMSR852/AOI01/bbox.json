@@ -1,0 +1,58 @@
+{
+  "event": {
+    "code": "EMSR852",
+    "name": "Wildfire in New Caledonia",
+    "reason": "On the 30th of November, a wildfire started on the Isle of Pines in New Caledonia. At the time, it was still active and continued to spread towards Vao at a speed close to 100 metres per hour. Copernicus EMS Rapid Mapping was requested to provide initial rough estimation and wildfire extent emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "France",
+      "New Caledonia"
+    ],
+    "event_time": "2025-11-30T23:00:00",
+    "activation_time": "2025-12-07T15:40:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "France|Centre Operationnel de Gestion Interministeriel de Crises (C.O.G.I.C)",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR852/",
+    "report_link": "https://storymaps.arcgis.com/stories/8a42cbaf3885476b87b57439eb5c995a",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (167.47479667732875 -22.619006142424645)",
+    "extent_wkt": "POLYGON ((167.397716 -22.703286, 167.397716 -22.526442, 167.564571 -22.526442, 167.564571 -22.703286, 167.397716 -22.703286))",
+    "aoi_count": 1,
+    "product_count": 3,
+    "downloader_started_at": "2026-07-31T13:05:56.000200+00:00",
+    "downloader_finished_at": "2026-07-31T13:06:17.662193+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Isle of Pines"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      167.39771608,
+      -22.7032863,
+      167.56457093,
+      -22.52644233
+    ],
+    "min_lon": 167.39771608,
+    "min_lat": -22.7032863,
+    "max_lon": 167.56457093,
+    "max_lat": -22.52644233
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR852\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

@@ -255,6 +255,7 @@ def _run_download(
     dry_run: bool,
     verbose: bool,
     preferred_l2a_item_id: str | None = None,
+    preferred_l2a_item_ids: Sequence[str] | None = None,
     single_largest_item: bool = False,
     sentinel2_target_grid: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -284,6 +285,11 @@ def _run_download(
         package_bands=package,
         max_workers=workers,
         preferred_l2a_item_id=preferred_l2a_item_id,
+        preferred_l2a_item_ids=(
+            [str(value) for value in preferred_l2a_item_ids]
+            if preferred_l2a_item_ids is not None
+            else None
+        ),
         single_largest_item=single_largest_item,
         sentinel2_target_grid=sentinel2_target_grid,
     )
@@ -4758,6 +4764,7 @@ def get_s2(
     dry_run: bool = False,
     verbose: bool = True,
     preferred_l2a_item_id: str | None = None,
+    preferred_l2a_item_ids: Sequence[str] | None = None,
     single_largest_item: bool = False,
     target_grid: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -4795,9 +4802,9 @@ def get_s2(
 
     combined = mission_key in {"COMBINED", "VIRTUAL"}
 
-    if not combined and preferred_l2a_item_id is not None:
+    if not combined and (preferred_l2a_item_id is not None or preferred_l2a_item_ids is not None):
         raise ValueError(
-            "preferred_l2a_item_id is only supported with mission='COMBINED'."
+            "preferred_l2a_item_id(s) are only supported with mission='COMBINED'."
         )
 
     if not combined and target_grid is not None:
@@ -4833,6 +4840,7 @@ def get_s2(
         dry_run=dry_run,
         verbose=verbose,
         preferred_l2a_item_id=preferred_l2a_item_id if combined else None,
+        preferred_l2a_item_ids=preferred_l2a_item_ids if combined else None,
         single_largest_item=single_largest_item if combined else False,
         sentinel2_target_grid=target_grid if combined else None,
     )

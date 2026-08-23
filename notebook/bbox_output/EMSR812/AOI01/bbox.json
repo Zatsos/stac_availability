@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR812",
+    "name": "Wildfire in Pauls, Spain",
+    "reason": "On 07 July 2025 at 12:40, a wildfire was reported to have affected Pauls (Ribera d'Ebre) in Spain. The event was ongoing and spreading through the forests, evolving unfavorably, with possible damage expected to have affected buildings, infrastructure, and forestry. Copernicus EMS Rapid Mapping was requested to provide an initial rough estimation, wildfire extent, and damage assessment emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Spain"
+    ],
+    "event_time": "2025-07-07T12:40:00",
+    "activation_time": "2025-07-08T08:53:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Spain|Ministry of Interior - Centro Nacional de Emergencias (CENEM) de la Direccion General de Proteccion Civil y Emergencias",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR812/",
+    "report_link": "https://storymaps.arcgis.com/stories/fab0365b23b343619f8be10b470ea73d",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (0.517468 40.87613)",
+    "extent_wkt": "POLYGON ((0.359137 40.816165, 0.359137 40.951723, 0.622263 40.951723, 0.622263 40.816165, 0.359137 40.816165))",
+    "aoi_count": 1,
+    "product_count": 1,
+    "downloader_started_at": "2026-07-31T14:09:28.353268+00:00",
+    "downloader_finished_at": "2026-07-31T14:10:11.600301+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Pauls"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      0.359137173000022,
+      40.816164693000076,
+      0.622263074000045,
+      40.95172278100006
+    ],
+    "min_lon": 0.359137173000022,
+    "min_lat": 40.816164693000076,
+    "max_lon": 0.622263074000045,
+    "max_lat": 40.95172278100006
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR812\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR910",
+    "name": "Wildfire in Achaia, Greece",
+    "reason": "A wildfire broke out in the Achaia Regional Unit (Western Greece Region), approximately 20 km east-northeast of Patras, on 31 July 2026 at 17:06 local time. Fueled by strong winds, the fire spread rapidly across the affected area. As a precautionary measure, residents of Aravonitsa, Sinania, Agioi Theodoroi and Lidoriki were evacuated following the issuance of a 112 emergency cell broadcast alert. Firefighting operations involved significant ground and aerial resources, including 74 firefighters operating 32 vehicles, supported by 7 helicopters and 7 fixed-wing aircraft. Additional assistance was provided by municipal services, heavy machinery and volunteer organizations. Copernicus EMS Rapid Mapping has been activated to provide an initial rapid assessment of the affected area, including fire extent delineation and damage assessment mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Greece"
+    ],
+    "event_time": "2026-07-31T14:05:00",
+    "activation_time": "2026-08-01T17:02:00",
+    "last_update": null,
+    "status": "ongoing",
+    "closed": false,
+    "complete": false,
+    "sensitive": false,
+    "activator": "Greece|Disaster Planning and Management Directorate - General secretariat for Civil protection - Ministry of Climate Change and Civil Protection",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR910/",
+    "report_link": "https://storymaps.arcgis.com/stories/972ae57fda054b6697c533d5e0e23829",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (21.958470699810395 38.26311997185178)",
+    "extent_wkt": "POLYGON ((21.860376 38.20462, 21.860376 38.341492, 22.078268 38.341492, 22.078268 38.20462, 21.860376 38.20462))",
+    "aoi_count": 1,
+    "product_count": 2,
+    "downloader_started_at": "2026-08-04T08:22:08.389107+00:00",
+    "downloader_finished_at": "2026-08-04T08:22:21.972033+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Kamares"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      21.933345,
+      38.243979,
+      22.037716,
+      38.305698
+    ],
+    "min_lon": 21.933345,
+    "min_lat": 38.243979,
+    "max_lon": 22.037716,
+    "max_lat": 38.305698
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR910\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

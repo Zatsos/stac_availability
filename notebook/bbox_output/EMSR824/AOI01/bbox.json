@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR824",
+    "name": "Wildfire in Portugal",
+    "reason": "Since 27th July, the number of wildfires in Portugal had continued to increase, with 60 active incidents reported. Three of these fires had been burning for over 24 hours. Due to the persistence of the fires in Arouca, Ponte da Barca and Vila Real, EMS Copernicus activation was requested. Copernicus EMS Rapid Mapping was requested to provide fire extent and monitoring.",
+    "category": "Wildfire",
+    "subcategory": "Land fire: brush, bush, pasture",
+    "countries": [
+      "Portugal"
+    ],
+    "event_time": "2025-07-26T15:16:00",
+    "activation_time": "2025-07-29T18:42:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "EC Services|DG ECHO",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR824/",
+    "report_link": "https://storymaps.arcgis.com/stories/b756a4edfac44a3e88f472cf462cbc23",
+    "gdacs_id": "WF1024363",
+    "centroid_wkt": "POINT (-8.30275 41.456108)",
+    "extent_wkt": "POLYGON ((-8.385167 40.892307, -8.385167 41.897011, -7.768136 41.897011, -7.768136 40.892307, -8.385167 40.892307))",
+    "aoi_count": 3,
+    "product_count": 14,
+    "downloader_started_at": "2026-07-31T14:01:52.108647+00:00",
+    "downloader_finished_at": "2026-07-31T14:04:20.907992+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Arouca"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      -8.3679721,
+      40.8923073,
+      -8.0844451,
+      41.0997002
+    ],
+    "min_lon": -8.3679721,
+    "min_lat": 40.8923073,
+    "max_lon": -8.0844451,
+    "max_lat": 41.0997002
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR824\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

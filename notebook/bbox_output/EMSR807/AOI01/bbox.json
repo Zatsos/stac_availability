@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR807",
+    "name": "Wildfire in Greece",
+    "reason": "On the 26 June 2025 at 09:35, a wildfire started very close to the urban area of Thymari town, 35 km south-southeast from Athens, Greece. The fire expanded rapidly due to the strong winds and threatened the settlements of Thymari and Triandafilia. Residents of these settlements had to be evacuated and a 112 cell-broadcasting message was sent for this purpose. 130 firefighters with 41 vehicles and 5 ground forces groups, along with 12 airplanes and 12 helicopters were used for fire suppression. Copernicus EMS Rapid Mapping was requested to provide initial rough estimation, fire extent monitoring and damage assessment emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Urban fires",
+    "countries": [
+      "Greece"
+    ],
+    "event_time": "2025-06-26T09:35:00",
+    "activation_time": "2025-06-26T18:18:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Greece|Disaster Planning and Management Directorate - General secretariat for Civil protection - Ministry of Climate Change and Civil Protection",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR807/",
+    "report_link": "https://storymaps.arcgis.com/stories/5f04d88c47a344ec99ca25f18a023e0e",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (23.96 37.69)",
+    "extent_wkt": "POLYGON ((23.93293 37.653744, 23.93293 37.721859, 24.020568 37.721859, 24.020568 37.653744, 23.93293 37.653744))",
+    "aoi_count": 1,
+    "product_count": 2,
+    "downloader_started_at": "2026-07-31T14:20:26.807814+00:00",
+    "downloader_finished_at": "2026-07-31T14:20:33.892873+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Thymari"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      23.935506850000024,
+      37.666217,
+      23.971839,
+      37.706333
+    ],
+    "min_lon": 23.935506850000024,
+    "min_lat": 37.666217,
+    "max_lon": 23.971839,
+    "max_lat": 37.706333
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR807\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

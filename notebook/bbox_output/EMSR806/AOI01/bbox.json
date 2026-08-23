@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR806",
+    "name": "Wildfires on Chios Island Greece",
+    "reason": "Late morning the 22 June 2025, three wildfires started on Chios Island, Greece. The event is on going and spreading rapidly which are fanned by strong winds. Many settlements have been evacuated. Copernicus EMS Rapid Mapping is requested to provide initial rough estimation and fire extent monitoring emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Land fire: brush, bush, pasture",
+    "countries": [
+      "Greece"
+    ],
+    "event_time": "2025-06-22T11:00:00",
+    "activation_time": "2025-06-22T15:00:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Greece|Disaster Planning and Management Directorate - General secretariat for Civil protection - Ministry of Climate Change and Civil Protection",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR806/",
+    "report_link": "https://storymaps.arcgis.com/stories/7131d438e6384885be1de70c54b93ac5",
+    "gdacs_id": "WF1024111",
+    "centroid_wkt": "POINT (26.1 38.37)",
+    "extent_wkt": "POLYGON ((25.94041 38.279043, 25.94041 38.579579, 26.148247 38.579579, 26.148247 38.279043, 25.94041 38.279043))",
+    "aoi_count": 2,
+    "product_count": 6,
+    "downloader_started_at": "2026-07-31T14:20:34.010564+00:00",
+    "downloader_finished_at": "2026-07-31T14:22:10.425715+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Chios"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      25.983470572000044,
+      38.27904326500004,
+      26.141034939000065,
+      38.44206567100008
+    ],
+    "min_lon": 25.983470572000044,
+    "min_lat": 38.27904326500004,
+    "max_lon": 26.141034939000065,
+    "max_lat": 38.44206567100008
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR806\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

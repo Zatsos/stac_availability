@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR898",
+    "name": "Wildfire in La Mierla, Spain",
+    "reason": "On 19 July 2026 at 22:00, a wildfire was reported to have affected La Mierla, in the Sierra Norte de Guadalajara area, Spain. The fire was ongoing and posed a significant threat to local communities, critical infrastructure, forests and nearby natural resources. At the time, weather conditions favoured its rapid spread, with possible population displacement and severe environmental damage. Copernicus EMS Rapid Mapping was requested to provide an initial rough estimation, wildfire extent mapping and damage assessment emergency mapping to support emergency planning, tactical management and the strategic deployment of national resources and personnel.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Spain"
+    ],
+    "event_time": "2026-07-19T22:00:00",
+    "activation_time": "2026-07-20T13:26:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Spain|Ministry of Interior - Centro Nacional de Emergencias (CENEM) de la Direccion General de Proteccion Civil y Emergencias",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR898/",
+    "report_link": "https://storymaps.arcgis.com/stories/78ff3e71640746769bc0b6e6738d5669",
+    "gdacs_id": "WF1029540",
+    "centroid_wkt": "POINT (-3.017758737992368 41.228732509866255)",
+    "extent_wkt": "POLYGON ((-3.277908 40.904806, -3.277908 41.358815, -1.934584 41.358815, -1.934584 40.904806, -3.277908 40.904806))",
+    "aoi_count": 2,
+    "product_count": 8,
+    "downloader_started_at": "2026-07-31T12:21:08.235528+00:00",
+    "downloader_finished_at": "2026-07-31T12:27:24.123553+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "La Mierla"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      -3.27790759,
+      40.92554591,
+      -2.82633112,
+      41.35881529
+    ],
+    "min_lon": -3.27790759,
+    "min_lat": 40.92554591,
+    "max_lon": -2.82633112,
+    "max_lat": 41.35881529
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR898\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

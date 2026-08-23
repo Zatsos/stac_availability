@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR769",
+    "name": "Wildfire in Geraki, Greece",
+    "reason": "On the 04-10-2024 at 13:49, a wildfire started 5 Km north-east from Amaliada, Western Greece region, burning mixed vegetation, between the villages Geraki and Havari. The fire is currently out of control, the villages Tsichleika, Krionero, Vreteika and Havari are threatened. Fire suppression operations are still ongoing. The fire expanded rapidly due to the strong winds. 62 vehicles with 124 firefighters, 35 ground forces 5 helicopters and 5 airplanes are being used for fire suppression, assisted by municipality vehicles/machinery and volunteer organizations. Copernicus EMS Rapid Mapping is requested to provide initial rough estimation, delineation, monitoring and damage assessment emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Greece"
+    ],
+    "event_time": "2024-10-04T13:49:00",
+    "activation_time": "2024-10-04T15:52:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Greece|Disaster Planning and Management Directorate - General secretariat for Civil protection - Ministry of Climate Change and Civil Protection",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR769/",
+    "report_link": "https://storymaps.arcgis.com/stories/0a5db75443144df4961a79111a6a936d",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (21.4163 37.83)",
+    "extent_wkt": "POLYGON ((21.31514 37.753955, 21.31514 37.927125, 21.526348 37.927125, 21.526348 37.753955, 21.31514 37.753955))",
+    "aoi_count": 1,
+    "product_count": 2,
+    "downloader_started_at": "2026-07-31T14:25:07.360464+00:00",
+    "downloader_finished_at": "2026-07-31T14:25:26.039193+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Geraki"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      21.315139544000033,
+      37.75395509900005,
+      21.526347583000074,
+      37.92712491900005
+    ],
+    "min_lon": 21.315139544000033,
+    "min_lat": 37.75395509900005,
+    "max_lon": 21.526347583000074,
+    "max_lat": 37.92712491900005
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR769\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

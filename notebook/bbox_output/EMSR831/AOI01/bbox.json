@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR831",
+    "name": "Wildfire in Beiras e Serra da Estrela, Portugal",
+    "reason": "On the 09 August 2025, a wildfire is reported to have affected Fregues, in Beiras e Serra da Estrela, Portugal. On 10 August 2025, after approximately 26 hours of continuous burning, the resources engaged included 500 personnel, 163 ground assets, and 6 aerial means. The estimated affected area have already exceeded 3,000 hectares. Adverse weather conditions and high wildfire activity have further aggravated the situation: on 10 August 105 new fire ignitions have been recorded, with 74% in the Northern region and 11% in the Central region. Copernicus EMS Rapid Mapping is requested to provide fire delineation extent and monitoring emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Portugal"
+    ],
+    "event_time": "2025-08-09T16:21:00",
+    "activation_time": "2025-08-11T06:13:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Portugal|National Command for Relief Operations - National Authority for Civil Protection",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR831/",
+    "report_link": "https://storymaps.arcgis.com/stories/fff25bb11ddc4f4c856274060bbd7bf9",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (-7.36469 40.77632)",
+    "extent_wkt": "POLYGON ((-8.077485 39.966581, -8.077485 41.142165, -7.066699 41.142165, -7.066699 39.966581, -8.077485 39.966581))",
+    "aoi_count": 2,
+    "product_count": 20,
+    "downloader_started_at": "2026-07-31T13:50:52.715992+00:00",
+    "downloader_finished_at": "2026-07-31T13:59:39.254856+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Trancoso"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      -7.7794972,
+      40.5903233,
+      -7.0666989,
+      41.1421651
+    ],
+    "min_lon": -7.7794972,
+    "min_lat": 40.5903233,
+    "max_lon": -7.0666989,
+    "max_lat": 41.1421651
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR831\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR765",
+    "name": "Wildfire in Bolivia",
+    "reason": "Since the beginning of August, wildfires are ongoing in the department of Santa Cruz, in the municipalities of San Javier and Concepcion in the north east of the country. Copernicus EMS Rapid Mapping is requested to provide the First estimate product, Fire extent and damages assessment emergency mapping",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Bolivia"
+    ],
+    "event_time": "2024-08-04T12:00:00",
+    "activation_time": "2024-09-23T09:50:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "EC Services|DG-ECHO, DG DEFIS, DG DEVCO, DG HOME, DG JRC",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR765/",
+    "report_link": "https://storymaps.arcgis.com/stories/54cb72aa4a664396928f5c1678fda2c8",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (-61.153604 -15.600961)",
+    "extent_wkt": "POLYGON ((-65.004198 -19.371598, -65.004198 -12.685242, -58.130001 -12.685242, -58.130001 -19.371598, -65.004198 -19.371598))",
+    "aoi_count": 14,
+    "product_count": 40,
+    "downloader_started_at": "2026-07-31T14:26:10.951943+00:00",
+    "downloader_finished_at": "2026-07-31T14:55:32.873396+00:00"
+  },
+  "aoi": {
+    "code": "AOI05",
+    "name": "Perro Cansado"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      -61.05413211299998,
+      -16.00369040399994,
+      -60.24424743599997,
+      -14.293430153999964
+    ],
+    "min_lon": -61.05413211299998,
+    "min_lat": -16.00369040399994,
+    "max_lon": -60.24424743599997,
+    "max_lat": -14.293430153999964
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR765\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

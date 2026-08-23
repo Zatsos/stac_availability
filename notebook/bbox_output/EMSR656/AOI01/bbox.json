@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR656",
+    "name": "Fire in Castellon and Teruel provinces, Spain",
+    "reason": "On the 23 March 2023 at 12:40 UTC, a forest fire started in the provinces of Castellon and Teruel, Spain. The event is on-going and has already burned a considerable area. The flames are close to urban areas and several villages have been evacuated. Copernicus EMS Rapid Mapping is requested to provide initial rough estimation, fire extent and damage assessment emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Spain"
+    ],
+    "event_time": "2023-03-23T12:40:00",
+    "activation_time": "2023-03-24T12:39:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Spain|Centro de Coordinacion Operativa (CECOP) de la Direccion General de Proteccion Civil y Emergencias",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR656/",
+    "report_link": null,
+    "gdacs_id": "WF1013034",
+    "centroid_wkt": "POINT (-0.600162 40.069301)",
+    "extent_wkt": "POLYGON ((-0.736744 40.000149, -0.736744 40.153556, -0.486362 40.153556, -0.486362 40.000149, -0.736744 40.000149))",
+    "aoi_count": 1,
+    "product_count": 6,
+    "downloader_started_at": "2026-07-31T15:34:49.928555+00:00",
+    "downloader_finished_at": "2026-07-31T15:35:24.415485+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Villanueva de Viver"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      -0.678659441999969,
+      40.016793558000074,
+      -0.496224380999934,
+      40.133056973000066
+    ],
+    "min_lon": -0.678659441999969,
+    "min_lat": 40.016793558000074,
+    "max_lon": -0.496224380999934,
+    "max_lat": 40.133056973000066
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR656\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR816",
+    "name": "Wildfire in Albania",
+    "reason": "On 23 July 2025, two major wildfires occurred in Albania. One was located in the southern part of the country, near the village of Dukat, endangering populated areas. The second one was located int the northern part of the country, near the Lure Natural Park.Copernicus EMS Rapid Mapping was requested to provide an initial rough estimation of the wildfires, wildfire extent monitoring and damage assessment emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Albania"
+    ],
+    "event_time": "2025-07-23T00:00:00",
+    "activation_time": "2025-07-23T09:26:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "EC Services|DG ECHO",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR816/",
+    "report_link": "https://storymaps.arcgis.com/stories/67cb81c269744753b9af2c26364ab2dd",
+    "gdacs_id": "WF1024313",
+    "centroid_wkt": "POINT (19.911667000000005 40.923333)",
+    "extent_wkt": "POLYGON ((19.543368 40.216628, 19.543368 41.806812, 20.290283 41.806812, 20.290283 40.216628, 19.543368 40.216628))",
+    "aoi_count": 2,
+    "product_count": 11,
+    "downloader_started_at": "2026-07-31T14:07:36.422164+00:00",
+    "downloader_finished_at": "2026-07-31T14:09:02.186009+00:00"
+  },
+  "aoi": {
+    "code": "AOI02",
+    "name": "Dukat"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      19.5433678,
+      40.2166279,
+      19.6842436,
+      40.3504855
+    ],
+    "min_lon": 19.5433678,
+    "min_lat": 40.2166279,
+    "max_lon": 19.6842436,
+    "max_lat": 40.3504855
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR816\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

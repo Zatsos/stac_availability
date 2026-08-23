@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR881",
+    "name": "Forest fire in Huelva, Spain",
+    "reason": "On the 08 June 2026 at 11:30 UTC, a forest fire was reported to have affected Villanueva de los Castillejos, in the province of Huelva, Andalusia, Spain. The spread with damage reported to affect forestry and possibly infrastructure. Copernicus EMS Rapid Mapping was requested to provide forest fire extent and damage assessment emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Spain"
+    ],
+    "event_time": "2026-06-08T11:30:00",
+    "activation_time": "2026-06-10T12:32:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Spain|Ministry of Interior - Centro Nacional de Emergencias (CENEM) de la Direccion General de Proteccion Civil y Emergencias",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR881/",
+    "report_link": "https://storymaps.arcgis.com/stories/fdbbdd48482d4292b0c8a9d360f06f69/",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (-7.039483327844973 37.46153506272564)",
+    "extent_wkt": "POLYGON ((-7.168691 37.355475, -7.168691 37.557369, -6.918645 37.557369, -6.918645 37.355475, -7.168691 37.355475))",
+    "aoi_count": 1,
+    "product_count": 3,
+    "downloader_started_at": "2026-07-31T12:40:46.572013+00:00",
+    "downloader_finished_at": "2026-07-31T12:41:39.141959+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Gibraleon"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      -7.16869097,
+      37.35547497,
+      -6.91864493,
+      37.55736916
+    ],
+    "min_lon": -7.16869097,
+    "min_lat": 37.35547497,
+    "max_lon": -6.91864493,
+    "max_lat": 37.55736916
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR881\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

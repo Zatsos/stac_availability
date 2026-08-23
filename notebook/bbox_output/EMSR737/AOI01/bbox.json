@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR737",
+    "name": "Wildfire in Korinthia, Greece",
+    "reason": "On 11 July 2024 at 10:40 UTC, a wildfire near Stimagka village is reported to have affected forest land in Nothern Peloponnese, at Korinthia. The event is ongoing mainly in gorges. A large number of firefighters (200), volunteers, fire engines (53), water tankers (11), construction machinery (2), airplanes (14) and helicopters (15) were mobilized to suppress the fire. Copernicus EMS Rapid Mapping is requested to provide wildfire extent emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Greece"
+    ],
+    "event_time": "2024-07-11T10:30:00",
+    "activation_time": "2024-07-13T09:36:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "Greece|General secretariat for Civil protection - Directorate for Emergency Planning and Response",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR737/",
+    "report_link": "https://storymaps.arcgis.com/stories/eb00d550fb8840e7bbd6be2f79c99930",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (22.67 37.87)",
+    "extent_wkt": "POLYGON ((22.629888 37.846056, 22.629888 37.908492, 22.728278 37.908492, 22.728278 37.846056, 22.629888 37.846056))",
+    "aoi_count": 1,
+    "product_count": 2,
+    "downloader_started_at": "2026-07-31T15:05:37.347230+00:00",
+    "downloader_finished_at": "2026-07-31T15:05:44.830449+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Stimagka"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      22.62988781100006,
+      37.846056057000055,
+      22.728278015000058,
+      37.90849204400007
+    ],
+    "min_lon": 22.62988781100006,
+    "min_lat": 37.846056057000055,
+    "max_lon": 22.728278015000058,
+    "max_lat": 37.90849204400007
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR737\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

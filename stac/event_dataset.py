@@ -6,6 +6,7 @@ import shutil
 import tempfile
 from datetime import date as date_type
 from datetime import datetime, timedelta
+from itertools import combinations
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -15,7 +16,7 @@ from rasterio.windows import from_bounds
 from rasterio.warp import Resampling, reproject, transform_bounds
 from pyproj import CRS, Transformer
 from shapely.geometry import box as shapely_box, shape as shapely_shape
-from shapely.ops import transform as shapely_transform
+from shapely.ops import transform as shapely_transform, unary_union
 
 from stac.client import search_stac_items
 from stac.config import (
@@ -51,6 +52,8 @@ DEFAULT_EXCELLENT_AOI_COVERAGE = 98.0
 DEFAULT_PREFERRED_AOI_COVERAGE = 95.0
 DEFAULT_MINIMUM_AOI_COVERAGE = 80.0
 DEFAULT_AOI_EDGE_BUFFER_METERS = 500.0
+DEFAULT_MULTI_TILE_COVERAGE_TARGET = 98.0
+DEFAULT_EXACT_TILE_COMBINATION_LIMIT = 14
 DEFAULT_TARGET_RESOLUTION_M = 10.0
 REFERENCE_GRID_FILENAME = "reference_grid.json"
 
@@ -342,9 +345,10 @@ def _shortlist_candidates(
 ) -> list[dict[str, Any]]:
     candidate_list = [dict(row) for row in candidates]
 
-    # Geometry is cheap compared with downloading cloud masks. Annotate every
-    # available date with its best raw-item footprint so the detailed shortlist
-    # cannot accidentally omit the only full-coverage acquisition.
+    # Geometry is much cheaper than downloading cloud masks. For each date,
+    # measure BOTH the best single granule and the UNION of every intersecting
+    # granule. The union metric is essential for large AOIs: a date composed of
+    # two 55%-coverage tiles must not be ranked below a date with one 80% tile.
     for row in candidate_list:
         coverage_metrics = [
             _item_aoi_coverage_metrics(
@@ -378,6 +382,16 @@ def _shortlist_candidates(
             row["max_item_buffered_aoi_coverage_percent"] = None
             row["max_item_coverage_tier_rank"] = -1
 
+        union_metrics = _candidate_union_coverage_metrics(
+            row.get("items", []),
+            bbox,
+            excellent_aoi_coverage=excellent_aoi_coverage,
+            preferred_aoi_coverage=preferred_aoi_coverage,
+            minimum_aoi_coverage=minimum_aoi_coverage,
+            aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+        )
+        row.update(union_metrics)
+
     if len(candidate_list) <= detail_limit:
         return candidate_list
 
@@ -393,9 +407,9 @@ def _shortlist_candidates(
     coverage = sorted(
         candidate_list,
         key=lambda row: (
-            -int(row.get("max_item_coverage_tier_rank", -1)),
-            -float(row.get("max_item_aoi_coverage_percent") or -1.0),
-            -float(row.get("max_item_buffered_aoi_coverage_percent") or -1.0),
+            -int(row.get("date_union_coverage_tier_rank", -1)),
+            -float(row.get("date_aoi_union_coverage_percent") or -1.0),
+            -float(row.get("date_buffered_aoi_union_coverage_percent") or -1.0),
             _date_preference_key(row["date"], target, prefer=prefer),
         ),
     )[:coverage_count]
@@ -406,7 +420,7 @@ def _shortlist_candidates(
             float(row["stac_min_cloud_cover"])
             if row.get("stac_min_cloud_cover") is not None
             else 1e9,
-            -int(row.get("max_item_coverage_tier_rank", -1)),
+            -int(row.get("date_union_coverage_tier_rank", -1)),
             _date_preference_key(row["date"], target, prefer=prefer),
         ),
     )[:cloud_count]
@@ -419,7 +433,8 @@ def _shortlist_candidates(
         for row in sorted(
             candidate_list,
             key=lambda row: (
-                -int(row.get("max_item_coverage_tier_rank", -1)),
+                -int(row.get("date_union_coverage_tier_rank", -1)),
+                -float(row.get("date_aoi_union_coverage_percent") or -1.0),
                 _date_preference_key(row["date"], target, prefer=prefer),
             ),
         ):
@@ -740,6 +755,312 @@ def _evaluate_item_cloud_mask(
     return output
 
 
+def _candidate_union_coverage_metrics(
+    items: Sequence[dict[str, Any]],
+    bbox: list[float],
+    *,
+    excellent_aoi_coverage: float,
+    preferred_aoi_coverage: float,
+    minimum_aoi_coverage: float,
+    aoi_edge_buffer_meters: float,
+) -> dict[str, Any]:
+    """Measure the AOI coverage of the UNION of every usable item footprint."""
+    output = {
+        "date_aoi_union_coverage_percent": None,
+        "date_buffered_aoi_union_coverage_percent": None,
+        "date_union_coverage_tier": "unknown",
+        "date_union_coverage_tier_rank": -1,
+    }
+    geometries = [
+        geom
+        for item in items
+        if (geom := _item_geometry_wgs84(item)) is not None
+    ]
+    if not geometries:
+        return output
+
+    aoi_geom = shapely_box(*bbox)
+    intersecting = [geom for geom in geometries if geom.intersects(aoi_geom)]
+    if not intersecting:
+        output["date_union_coverage_tier"] = "no_intersection"
+        return output
+
+    try:
+        local_crs = _local_projected_crs(bbox)
+        transformer = Transformer.from_crs("EPSG:4326", local_crs, always_xy=True)
+        project = transformer.transform
+        aoi_projected = shapely_transform(project, aoi_geom)
+        projected_items = [shapely_transform(project, geom) for geom in intersecting]
+        union_geom = unary_union(projected_items)
+
+        aoi_area = float(aoi_projected.area)
+        if aoi_area <= 0.0:
+            return output
+        coverage = 100.0 * float(aoi_projected.intersection(union_geom).area) / aoi_area
+        coverage = max(0.0, min(100.0, coverage))
+
+        buffer_m = max(0.0, float(aoi_edge_buffer_meters))
+        if buffer_m > 0.0:
+            buffered_aoi = aoi_projected.buffer(buffer_m)
+            buffered_area = float(buffered_aoi.area)
+            buffered_coverage = (
+                100.0 * float(buffered_aoi.intersection(union_geom).area) / buffered_area
+                if buffered_area > 0.0
+                else coverage
+            )
+            buffered_coverage = max(0.0, min(100.0, buffered_coverage))
+        else:
+            buffered_coverage = coverage
+
+        tier, rank = _coverage_tier(
+            coverage,
+            excellent_aoi_coverage=excellent_aoi_coverage,
+            preferred_aoi_coverage=preferred_aoi_coverage,
+            minimum_aoi_coverage=minimum_aoi_coverage,
+        )
+        output.update(
+            {
+                "date_aoi_union_coverage_percent": coverage,
+                "date_buffered_aoi_union_coverage_percent": buffered_coverage,
+                "date_union_coverage_tier": tier,
+                "date_union_coverage_tier_rank": rank,
+            }
+        )
+    except Exception as exc:
+        output["date_union_coverage_error"] = str(exc)
+    return output
+
+
+def _cloud_value_for_product(row: dict[str, Any]) -> tuple[float | None, int]:
+    """Return (cloud %, source rank); AOI mask outranks STAC metadata."""
+    local = row.get("aoi_cloud_fraction")
+    if isinstance(local, (int, float)):
+        return float(local), 0
+    stac = row.get("selected_item_stac_cloud_cover")
+    if isinstance(stac, (int, float)):
+        return float(stac), 1
+    return None, 2
+
+
+def _tile_product_sort_key(
+    row: dict[str, Any],
+    max_cloud_cover: float | None,
+) -> tuple[Any, ...]:
+    cloud, source_rank = _cloud_value_for_product(row)
+    if max_cloud_cover is None:
+        threshold_rank = 0
+    elif cloud is None:
+        threshold_rank = 2
+    else:
+        threshold_rank = 0 if cloud <= float(max_cloud_cover) else 1
+
+    raw_size_value = int(row.get("selected_raw_size_bytes") or 0)
+    return (
+        -int(row.get("coverage_tier_rank", -1)),
+        threshold_rank,
+        source_rank,
+        float(cloud) if cloud is not None else 1e9,
+        -float(row.get("buffered_aoi_coverage_percent") or -1.0),
+        -float(row.get("aoi_coverage_percent") or -1.0),
+        raw_size_value if raw_size_value > 0 else 10**30,
+        str(row.get("selected_l2a_item_id") or ""),
+    )
+
+
+def _weighted_product_cloud(
+    rows: Sequence[dict[str, Any]],
+    *,
+    stac_only: bool = False,
+) -> float | None:
+    weighted_sum = 0.0
+    weight_sum = 0.0
+    for row in rows:
+        if stac_only:
+            value = row.get("selected_item_stac_cloud_cover")
+        else:
+            value, _ = _cloud_value_for_product(row)
+        if not isinstance(value, (int, float)):
+            continue
+        weight = max(float(row.get("aoi_coverage_percent") or 0.0), 1e-9)
+        weighted_sum += float(value) * weight
+        weight_sum += weight
+    return weighted_sum / weight_sum if weight_sum > 0.0 else None
+
+
+def _choose_minimal_tile_combination(
+    tile_rows: Sequence[dict[str, Any]],
+    bbox: list[float],
+    *,
+    target_coverage_percent: float,
+    aoi_edge_buffer_meters: float,
+    max_cloud_cover: float | None,
+) -> dict[str, Any]:
+    """
+    Select the smallest set of distinct MGRS tiles whose footprint UNION
+    reaches the target AOI coverage. Exact subset search is used for normal
+    Sentinel-2 cases; very large candidate sets use a deterministic greedy
+    fallback to avoid combinatorial explosion.
+    """
+    rows = list(tile_rows)
+    if not rows:
+        return {
+            "selected_rows": [],
+            "aoi_union_coverage_percent": 0.0,
+            "buffered_aoi_union_coverage_percent": 0.0,
+            "coverage_target_met": False,
+            "selection_algorithm": "none",
+            "combination_count_evaluated": 0,
+            "all_tiles_pass_cloud_threshold": False,
+            "weighted_cloud_fraction": None,
+            "max_tile_cloud_fraction": None,
+        }
+
+    aoi_geom = shapely_box(*bbox)
+    local_crs = _local_projected_crs(bbox)
+    transformer = Transformer.from_crs("EPSG:4326", local_crs, always_xy=True)
+    project = transformer.transform
+    aoi_projected = shapely_transform(project, aoi_geom)
+    aoi_area = float(aoi_projected.area)
+    buffer_m = max(0.0, float(aoi_edge_buffer_meters))
+    buffered_aoi = aoi_projected.buffer(buffer_m) if buffer_m > 0.0 else aoi_projected
+    buffered_area = float(buffered_aoi.area)
+
+    projected_by_index: dict[int, Any] = {}
+    for index, row in enumerate(rows):
+        geom = _item_geometry_wgs84(row.get("item", {}))
+        if geom is not None:
+            projected_by_index[index] = shapely_transform(project, geom)
+
+    evaluated_count = 0
+
+    def metrics(indices: Sequence[int]) -> dict[str, Any]:
+        nonlocal evaluated_count
+        evaluated_count += 1
+        selected = [rows[index] for index in indices]
+        geoms = [projected_by_index[index] for index in indices if index in projected_by_index]
+        union_geom = unary_union(geoms) if geoms else None
+        if union_geom is None or union_geom.is_empty or aoi_area <= 0.0:
+            coverage = 0.0
+            buffered_coverage = 0.0
+        else:
+            coverage = 100.0 * float(aoi_projected.intersection(union_geom).area) / aoi_area
+            coverage = max(0.0, min(100.0, coverage))
+            buffered_coverage = (
+                100.0 * float(buffered_aoi.intersection(union_geom).area) / buffered_area
+                if buffered_area > 0.0
+                else coverage
+            )
+            buffered_coverage = max(0.0, min(100.0, buffered_coverage))
+
+        cloud_values = []
+        source_ranks = []
+        for row in selected:
+            value, rank = _cloud_value_for_product(row)
+            source_ranks.append(rank)
+            if value is not None:
+                cloud_values.append(value)
+
+        if max_cloud_cover is None:
+            all_pass = True
+        else:
+            all_pass = bool(selected) and all(
+                (_cloud_value_for_product(row)[0] is not None)
+                and (_cloud_value_for_product(row)[0] <= float(max_cloud_cover))
+                for row in selected
+            )
+
+        return {
+            "indices": tuple(indices),
+            "selected_rows": selected,
+            "aoi_union_coverage_percent": coverage,
+            "buffered_aoi_union_coverage_percent": buffered_coverage,
+            "coverage_target_met": coverage >= float(target_coverage_percent),
+            "all_tiles_pass_cloud_threshold": all_pass,
+            "weighted_cloud_fraction": _weighted_product_cloud(selected),
+            "max_tile_cloud_fraction": max(cloud_values) if cloud_values else None,
+            "worst_cloud_source_rank": max(source_ranks) if source_ranks else 2,
+            "total_raw_size_bytes": sum(int(row.get("selected_raw_size_bytes") or 0) for row in selected),
+        }
+
+    def combo_sort_key(record: dict[str, Any]) -> tuple[Any, ...]:
+        max_cloud = record.get("max_tile_cloud_fraction")
+        mean_cloud = record.get("weighted_cloud_fraction")
+        return (
+            0 if record.get("all_tiles_pass_cloud_threshold") else 1,
+            int(record.get("worst_cloud_source_rank", 2)),
+            float(max_cloud) if isinstance(max_cloud, (int, float)) else 1e9,
+            float(mean_cloud) if isinstance(mean_cloud, (int, float)) else 1e9,
+            -float(record.get("buffered_aoi_union_coverage_percent") or 0.0),
+            -float(record.get("aoi_union_coverage_percent") or 0.0),
+            int(record.get("total_raw_size_bytes") or 0),
+            tuple(str(row.get("selected_l2a_item_id") or "") for row in record["selected_rows"]),
+        )
+
+    n = len(rows)
+    selected_record: dict[str, Any] | None = None
+    algorithm = "exact_minimum_set"
+
+    if n <= DEFAULT_EXACT_TILE_COMBINATION_LIMIT:
+        for size in range(1, n + 1):
+            qualifying: list[dict[str, Any]] = []
+            for combo in combinations(range(n), size):
+                record = metrics(combo)
+                if record["coverage_target_met"]:
+                    qualifying.append(record)
+            if qualifying:
+                selected_record = min(qualifying, key=combo_sort_key)
+                break
+    else:
+        algorithm = "greedy_large_candidate_fallback"
+        remaining = set(range(n))
+        selected_indices: list[int] = []
+        current_coverage = 0.0
+        while remaining and current_coverage < float(target_coverage_percent):
+            options = []
+            for candidate_index in sorted(remaining):
+                record = metrics([*selected_indices, candidate_index])
+                gain = float(record["aoi_union_coverage_percent"]) - current_coverage
+                options.append((gain, record, candidate_index))
+            gain, best_record, best_index = max(
+                options,
+                key=lambda value: (
+                    value[0],
+                    -combo_sort_key(value[1])[0],
+                    -float(value[1].get("aoi_union_coverage_percent") or 0.0),
+                    -int(value[1].get("total_raw_size_bytes") or 0),
+                ),
+            )
+            selected_indices.append(best_index)
+            remaining.remove(best_index)
+            current_coverage = float(best_record["aoi_union_coverage_percent"])
+            if gain <= 1e-9:
+                break
+
+        # Remove redundant tiles while keeping the requested target.
+        changed = True
+        while changed and len(selected_indices) > 1:
+            changed = False
+            for candidate_index in list(selected_indices):
+                trial = [index for index in selected_indices if index != candidate_index]
+                record = metrics(trial)
+                if record["coverage_target_met"]:
+                    selected_indices = trial
+                    changed = True
+                    break
+        selected_record = metrics(selected_indices)
+
+    if selected_record is None:
+        # The available date simply cannot reach the requested target. Keep the
+        # union of every distinct tile so date-level selection can still compare
+        # its best achievable coverage against other dates.
+        selected_record = metrics(range(n))
+        algorithm = "all_tiles_target_unreachable"
+
+    selected_record["selection_algorithm"] = algorithm
+    selected_record["combination_count_evaluated"] = evaluated_count
+    return selected_record
+
+
 def _product_selection_sort_key(row: dict[str, Any]) -> tuple[Any, ...]:
     """Tie-break within an already-selected coverage tier."""
     cloud = row.get("aoi_cloud_fraction")
@@ -779,8 +1100,9 @@ def _evaluate_candidate_aoi_cloud(
     preferred_aoi_coverage: float,
     minimum_aoi_coverage: float,
     aoi_edge_buffer_meters: float,
+    multi_tile_coverage_target: float,
 ) -> dict[str, Any]:
-    """Choose the best single L2A product for one acquisition date."""
+    """Select one tile or the minimum multi-tile set for one acquisition date."""
     output = dict(candidate)
     items = list(candidate.get("items", []))
     output["product_candidate_count"] = len(items)
@@ -796,79 +1118,41 @@ def _evaluate_candidate_aoi_cloud(
         )
         for item in items
     ]
-
     measurable = [
-        row
-        for row in geometry_rows
+        row for row in geometry_rows
         if row.get("geometry_intersects_aoi")
         and isinstance(row.get("aoi_coverage_percent"), (int, float))
         and float(row["aoi_coverage_percent"]) > 0.0
     ]
 
-    if measurable:
-        best_tier_rank = max(int(row.get("coverage_tier_rank", -1)) for row in measurable)
-        tier_pool = [
-            row for row in measurable
-            if int(row.get("coverage_tier_rank", -1)) == best_tier_rank
-        ]
-
-        # Prefer products that not only cover the AOI itself, but also cover a
-        # 500 m (configurable) safety envelope around it. This is what avoids
-        # edge/corner/tilted granules when an equally complete central granule
-        # exists. If no candidate has a safe margin, fall back to the whole tier.
-        buffered_safe = [
-            row for row in tier_pool
-            if isinstance(row.get("buffered_aoi_coverage_percent"), (int, float))
-            and float(row["buffered_aoi_coverage_percent"]) >= float(preferred_aoi_coverage)
-        ]
-        coverage_pool = buffered_safe or tier_pool
-        buffered_margin_preferred = bool(buffered_safe)
-        tier_pool_count = len(tier_pool)
-    else:
-        # STAC search itself is spatially filtered. If a provider item lacks a
-        # usable geometry, retain it only as a last-resort metadata fallback.
-        coverage_pool = [
-            {
-                **row,
-                "coverage_tier": "geometry_unavailable_fallback",
-                "coverage_tier_rank": -1,
-            }
-            for row in geometry_rows
-        ]
-        buffered_margin_preferred = False
-        tier_pool_count = len(coverage_pool)
-
-    if not coverage_pool:
+    source_rows = measurable or geometry_rows
+    if not source_rows:
         output.update(
             {
                 "selected_l2a_item_id": None,
-                "selected_raw_size_bytes": 0,
+                "selected_l2a_item_ids": [],
                 "selected_mgrs_tile": None,
+                "selected_mgrs_tiles": [],
+                "selected_tile_count": 0,
+                "selection_mode": "none",
+                "selected_raw_size_bytes": 0,
                 "aoi_coverage_percent": None,
                 "buffered_aoi_coverage_percent": None,
                 "coverage_tier": "no_candidate",
                 "coverage_tier_rank": -1,
                 "aoi_cloud_fraction": None,
-                "aoi_mean_cloud_probability": None,
-                "aoi_p90_cloud_probability": None,
-                "aoi_valid_cloud_pixels": 0,
                 "clear_aoi_percent": None,
-                "selected_item_stac_cloud_cover": None,
-                "cloud_evaluation_source": "none",
                 "product_selection_reason": "no intersecting Sentinel-2 L2A product",
-                "coverage_tier_pool_count": 0,
-                "coverage_pool_count": 0,
-                "buffered_margin_preferred": False,
+                "product_candidates": [],
             }
         )
         return output
 
-    size_map = _estimate_item_sizes([row["item"] for row in coverage_pool])
+    size_map = _estimate_item_sizes([row["item"] for row in source_rows])
     evaluated_products: list[dict[str, Any]] = []
-
     for product_index, row in enumerate(
         sorted(
-            coverage_pool,
+            source_rows,
             key=lambda value: (
                 -float(value.get("aoi_coverage_percent") or -1.0),
                 -float(value.get("buffered_aoi_coverage_percent") or -1.0),
@@ -886,10 +1170,9 @@ def _evaluate_candidate_aoi_cloud(
             else "unknown"
         )
         print(
-            f"      product {product_index}/{len(coverage_pool)}: "
+            f"      product {product_index}/{len(source_rows)}: "
             f"{item_id} | AOI coverage {coverage_text}"
         )
-
         product = {
             **row,
             "selected_l2a_item_id": item_id,
@@ -904,85 +1187,109 @@ def _evaluate_candidate_aoi_cloud(
                 cloud_probability_threshold=cloud_probability_threshold,
             )
         )
-
         cloud_fraction = product.get("aoi_cloud_fraction")
         coverage_percent = product.get("aoi_coverage_percent")
-        if isinstance(cloud_fraction, (int, float)) and isinstance(coverage_percent, (int, float)):
-            product["clear_aoi_percent"] = (
-                float(coverage_percent) * (1.0 - float(cloud_fraction) / 100.0)
-            )
-        else:
-            product["clear_aoi_percent"] = None
-
+        product["clear_aoi_percent"] = (
+            float(coverage_percent) * (1.0 - float(cloud_fraction) / 100.0)
+            if isinstance(cloud_fraction, (int, float))
+            and isinstance(coverage_percent, (int, float))
+            else None
+        )
         evaluated_products.append(product)
 
-    local_measured = [
-        row for row in evaluated_products
-        if isinstance(row.get("aoi_cloud_fraction"), (int, float))
+    # Multiple STAC records can occasionally describe the same MGRS tile.
+    # Such records add no spatial coverage, so keep only the best cloud/size
+    # product for each tile before solving the set-cover problem.
+    by_tile: dict[str, list[dict[str, Any]]] = {}
+    for row in evaluated_products:
+        tile = row.get("selected_mgrs_tile")
+        key = str(tile) if tile else f"ITEM::{row.get('selected_l2a_item_id')}"
+        by_tile.setdefault(key, []).append(row)
+
+    tile_rows = [
+        min(rows, key=lambda row: _tile_product_sort_key(row, max_cloud_cover))
+        for _, rows in sorted(by_tile.items())
     ]
-    metadata_measured = [
-        row for row in evaluated_products
-        if isinstance(row.get("selected_item_stac_cloud_cover"), (int, float))
-    ]
 
-    if local_measured:
-        if max_cloud_cover is not None:
-            acceptable = [
-                row for row in local_measured
-                if float(row["aoi_cloud_fraction"]) <= float(max_cloud_cover)
-            ]
-        else:
-            acceptable = local_measured
-
-        if acceptable:
-            selected = min(acceptable, key=_product_selection_sort_key)
-            product_reason = (
-                f"highest available AOI-coverage tier ({selected.get('coverage_tier')}); "
-                f"AOI cloud fraction <= {float(max_cloud_cover):.1f}% and lowest cloud "
-                "among equivalent-coverage products"
-                if max_cloud_cover is not None
-                else "highest available AOI-coverage tier; lowest AOI cloud fraction"
-            )
-        else:
-            selected = min(local_measured, key=_product_selection_sort_key)
-            product_reason = (
-                f"highest available AOI-coverage tier ({selected.get('coverage_tier')}); "
-                "no product passed the AOI cloud threshold, so the least-cloudy "
-                "product in that tier was selected"
-            )
-    elif metadata_measured:
-        if max_cloud_cover is not None:
-            metadata_acceptable = [
-                row for row in metadata_measured
-                if float(row["selected_item_stac_cloud_cover"]) <= float(max_cloud_cover)
-            ]
-        else:
-            metadata_acceptable = metadata_measured
-
-        selected = min(
-            metadata_acceptable or metadata_measured,
-            key=_product_selection_sort_key,
+    if measurable:
+        combination = _choose_minimal_tile_combination(
+            tile_rows,
+            bbox,
+            target_coverage_percent=float(multi_tile_coverage_target),
+            aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+            max_cloud_cover=max_cloud_cover,
         )
-        product_reason = (
-            f"highest available AOI-coverage tier ({selected.get('coverage_tier')}); "
-            "AOI cloud mask unavailable, so selected-item STAC cloud metadata was used"
-        )
+        selected_rows = list(combination["selected_rows"])
+        union_coverage = float(combination["aoi_union_coverage_percent"])
+        buffered_union = float(combination["buffered_aoi_union_coverage_percent"])
+        coverage_target_met = bool(combination["coverage_target_met"])
+        selection_algorithm = str(combination["selection_algorithm"])
+        weighted_cloud = combination.get("weighted_cloud_fraction")
+        max_tile_cloud = combination.get("max_tile_cloud_fraction")
+        all_tiles_pass = bool(combination.get("all_tiles_pass_cloud_threshold"))
+        combination_count = int(combination.get("combination_count_evaluated", 0))
     else:
-        selected = min(
-            evaluated_products,
-            key=lambda row: (
-                -float(row.get("buffered_aoi_coverage_percent") or -1.0),
-                -float(row.get("aoi_coverage_percent") or -1.0),
-                (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
-                str(row.get("selected_l2a_item_id") or ""),
-            ),
+        # Geometry-unavailable provider fallback: preserve the old safe behavior
+        # and choose exactly one item rather than inventing a multi-tile union.
+        selected_rows = [
+            min(tile_rows, key=lambda row: _tile_product_sort_key(row, max_cloud_cover))
+        ]
+        union_coverage = float(selected_rows[0].get("aoi_coverage_percent") or 0.0)
+        buffered_union = float(selected_rows[0].get("buffered_aoi_coverage_percent") or union_coverage)
+        coverage_target_met = False
+        selection_algorithm = "geometry_unavailable_single_fallback"
+        weighted_cloud = _weighted_product_cloud(selected_rows)
+        max_tile_cloud, _ = _cloud_value_for_product(selected_rows[0])
+        all_tiles_pass = (
+            max_cloud_cover is None
+            or (max_tile_cloud is not None and max_tile_cloud <= float(max_cloud_cover))
         )
-        product_reason = (
-            f"highest available AOI-coverage tier ({selected.get('coverage_tier')}); "
-            "cloud information unavailable; preferred safer buffered coverage and "
-            "then the smaller retained raw product"
-        )
+        combination_count = 1
 
+    selected_ids = [str(row.get("selected_l2a_item_id") or "") for row in selected_rows]
+    selected_ids = [value for value in selected_ids if value]
+    selected_tiles = [str(row.get("selected_mgrs_tile") or "") for row in selected_rows]
+    selected_tiles = [value for value in selected_tiles if value]
+    total_raw_size = sum(int(row.get("selected_raw_size_bytes") or 0) for row in selected_rows)
+    weighted_stac_cloud = _weighted_product_cloud(selected_rows, stac_only=True)
+
+    def _weighted_selected_metric(key: str) -> float | None:
+        weighted_sum = 0.0
+        weight_sum = 0.0
+        for row in selected_rows:
+            value = row.get(key)
+            if not isinstance(value, (int, float)):
+                continue
+            weight = float(row.get("aoi_valid_cloud_pixels") or 0)
+            if weight <= 0.0:
+                weight = max(float(row.get("aoi_coverage_percent") or 0.0), 1e-9)
+            weighted_sum += float(value) * weight
+            weight_sum += weight
+        return weighted_sum / weight_sum if weight_sum > 0.0 else None
+
+    selected_mean_cloud_probability = _weighted_selected_metric("aoi_mean_cloud_probability")
+    selected_p90_cloud_probability = _weighted_selected_metric("aoi_p90_cloud_probability")
+    selected_valid_cloud_pixels = sum(int(row.get("aoi_valid_cloud_pixels") or 0) for row in selected_rows)
+
+    tier, rank = _coverage_tier(
+        union_coverage,
+        excellent_aoi_coverage=excellent_aoi_coverage,
+        preferred_aoi_coverage=preferred_aoi_coverage,
+        minimum_aoi_coverage=minimum_aoi_coverage,
+    )
+
+    local_count = sum(
+        isinstance(row.get("aoi_cloud_fraction"), (int, float))
+        for row in selected_rows
+    )
+    if local_count == len(selected_rows) and selected_rows:
+        cloud_source = "AOI MSK_CLDPRB_20m"
+    elif local_count:
+        cloud_source = "mixed AOI MSK_CLDPRB_20m + STAC metadata"
+    else:
+        cloud_source = "STAC metadata fallback"
+
+    selected_set = set(selected_ids)
     compact_product_candidates: list[dict[str, Any]] = []
     for row in evaluated_products:
         compact_product_candidates.append(
@@ -996,23 +1303,71 @@ def _evaluate_candidate_aoi_cloud(
                 "stac_cloud_cover": row.get("selected_item_stac_cloud_cover"),
                 "clear_aoi_percent": row.get("clear_aoi_percent"),
                 "estimated_download_bytes": row.get("selected_raw_size_bytes", 0),
+                "selected": row.get("selected_l2a_item_id") in selected_set,
             }
         )
 
-    output.update(selected)
-    output.pop("item", None)
-    if buffered_margin_preferred:
-        product_reason = (
-            product_reason
-            + f"; preferred products with >= {float(preferred_aoi_coverage):.1f}% "
-              "coverage of the buffered AOI safety envelope"
-        )
+    selected_products = [
+        {
+            "item_id": row.get("selected_l2a_item_id"),
+            "mgrs_tile": row.get("selected_mgrs_tile"),
+            "aoi_coverage_percent": row.get("aoi_coverage_percent"),
+            "buffered_aoi_coverage_percent": row.get("buffered_aoi_coverage_percent"),
+            "aoi_cloud_fraction": row.get("aoi_cloud_fraction"),
+            "stac_cloud_cover": row.get("selected_item_stac_cloud_cover"),
+            "estimated_download_bytes": row.get("selected_raw_size_bytes", 0),
+        }
+        for row in selected_rows
+    ]
 
-    output["product_selection_reason"] = product_reason
-    output["coverage_tier_pool_count"] = tier_pool_count
-    output["coverage_pool_count"] = len(coverage_pool)
-    output["buffered_margin_preferred"] = buffered_margin_preferred
-    output["product_candidates"] = compact_product_candidates
+    output.update(
+        {
+            "selected_l2a_item_id": selected_ids[0] if len(selected_ids) == 1 else None,
+            "selected_l2a_item_ids": selected_ids,
+            "selected_mgrs_tile": selected_tiles[0] if len(selected_tiles) == 1 else None,
+            "selected_mgrs_tiles": selected_tiles,
+            "selected_tile_count": len(selected_ids),
+            "selection_mode": "single_tile" if len(selected_ids) == 1 else "multi_tile",
+            "selected_raw_size_bytes": total_raw_size,
+            "aoi_coverage_percent": union_coverage,
+            "buffered_aoi_coverage_percent": buffered_union,
+            "coverage_tier": tier,
+            "coverage_tier_rank": rank,
+            "multi_tile_coverage_target": float(multi_tile_coverage_target),
+            "coverage_target_met": coverage_target_met,
+            "combination_selection_algorithm": selection_algorithm,
+            "combination_count_evaluated": combination_count,
+            "aoi_cloud_fraction": weighted_cloud,
+            "aoi_mean_cloud_probability": selected_mean_cloud_probability,
+            "aoi_p90_cloud_probability": selected_p90_cloud_probability,
+            "aoi_valid_cloud_pixels": selected_valid_cloud_pixels,
+            "max_selected_tile_cloud_fraction": max_tile_cloud,
+            "all_selected_tiles_pass_cloud_threshold": all_tiles_pass,
+            "selected_item_stac_cloud_cover": weighted_stac_cloud,
+            "cloud_evaluation_source": cloud_source,
+            "clear_aoi_percent": (
+                union_coverage * (1.0 - float(weighted_cloud) / 100.0)
+                if isinstance(weighted_cloud, (int, float))
+                else None
+            ),
+            "coverage_tier_pool_count": len(tile_rows),
+            "coverage_pool_count": len(tile_rows),
+            "buffered_margin_preferred": buffered_union >= float(preferred_aoi_coverage),
+            "product_candidates": compact_product_candidates,
+            "selected_products": selected_products,
+            "product_selection_reason": (
+                f"selected the minimum distinct-tile set reaching >= "
+                f"{float(multi_tile_coverage_target):.1f}% AOI union coverage; "
+                f"{len(selected_ids)} L2A tile(s), union coverage {union_coverage:.2f}%, "
+                f"algorithm={selection_algorithm}"
+                if coverage_target_met
+                else f"requested {float(multi_tile_coverage_target):.1f}% AOI coverage "
+                     f"was unreachable on this date; retained the best available union "
+                     f"({union_coverage:.2f}%) across {len(selected_ids)} tile(s)"
+            ),
+        }
+    )
+    output.pop("item", None)
     return output
 
 
@@ -1030,6 +1385,7 @@ def _select_best_candidate(
     preferred_aoi_coverage: float,
     minimum_aoi_coverage: float,
     aoi_edge_buffer_meters: float,
+    multi_tile_coverage_target: float,
 ) -> dict[str, Any]:
     if not candidates:
         raise EventDatasetError(
@@ -1050,16 +1406,10 @@ def _select_best_candidate(
 
     evaluated: list[dict[str, Any]] = []
     for index, candidate in enumerate(
-        sorted(
-            shortlist,
-            key=lambda row: _date_preference_key(row["date"], target, prefer=prefer),
-        ),
+        sorted(shortlist, key=lambda row: _date_preference_key(row["date"], target, prefer=prefer)),
         start=1,
     ):
-        print(
-            f"    detail {index}/{len(shortlist)}: "
-            f"{candidate['date'].isoformat()}"
-        )
+        print(f"    detail {index}/{len(shortlist)}: {candidate['date'].isoformat()}")
         evaluated.append(
             _evaluate_candidate_aoi_cloud(
                 candidate,
@@ -1070,135 +1420,87 @@ def _select_best_candidate(
                 preferred_aoi_coverage=preferred_aoi_coverage,
                 minimum_aoi_coverage=minimum_aoi_coverage,
                 aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+                multi_tile_coverage_target=multi_tile_coverage_target,
             )
         )
 
-    viable = [row for row in evaluated if row.get("selected_l2a_item_id")]
+    viable = [row for row in evaluated if row.get("selected_l2a_item_ids")]
     if not viable:
         raise EventDatasetError(
-            f"Sentinel-2 dates were found for {label}, but no intersecting L2A "
-            "product could be selected."
+            f"Sentinel-2 dates were found for {label}, but no intersecting L2A product set could be selected."
         )
 
-    # Spatial coverage is the first date-quality gate. A full/near-full AOI
-    # candidate is never displaced by a corner/triangle acquisition merely
-    # because the latter is temporally closer.
     best_coverage_rank = max(int(row.get("coverage_tier_rank", -1)) for row in viable)
     coverage_best = [
         row for row in viable
         if int(row.get("coverage_tier_rank", -1)) == best_coverage_rank
     ]
 
-    local_measured = [
+    cloud_measured = [
         row for row in coverage_best
         if isinstance(row.get("aoi_cloud_fraction"), (int, float))
     ]
-
-    if max_cloud_cover is not None and local_measured:
-        acceptable = [
-            row
-            for row in local_measured
-            if float(row["aoi_cloud_fraction"]) <= float(max_cloud_cover)
-        ]
-    elif local_measured:
-        acceptable = local_measured
+    if max_cloud_cover is None:
+        acceptable = cloud_measured
     else:
-        acceptable = []
+        acceptable = [
+            row for row in cloud_measured
+            if row.get("all_selected_tiles_pass_cloud_threshold") is True
+        ]
 
     if acceptable:
         selected = min(
             acceptable,
             key=lambda row: (
                 _date_preference_key(row["date"], target, prefer=prefer),
+                float(row.get("max_selected_tile_cloud_fraction") or row["aoi_cloud_fraction"]),
                 float(row["aoi_cloud_fraction"]),
+                int(row.get("selected_tile_count") or 1),
                 -float(row.get("buffered_aoi_coverage_percent") or -1.0),
                 (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
             ),
         )
         reason = (
-            f"highest AOI-coverage tier ({selected.get('coverage_tier')}); "
+            f"highest AOI-union coverage tier ({selected.get('coverage_tier')}); "
             + (
-                f"AOI cloud fraction <= {float(max_cloud_cover):.1f}%; "
+                f"every selected tile passed <= {float(max_cloud_cover):.1f}% cloud; "
                 if max_cloud_cover is not None
-                else "AOI cloud measured; "
+                else "cloud measured; "
             )
             + "temporal preference retained"
         )
-    elif local_measured:
+    elif cloud_measured:
         selected = min(
-            local_measured,
+            cloud_measured,
             key=lambda row: (
+                float(row.get("max_selected_tile_cloud_fraction") or row["aoi_cloud_fraction"]),
                 float(row["aoi_cloud_fraction"]),
                 _date_preference_key(row["date"], target, prefer=prefer),
+                int(row.get("selected_tile_count") or 1),
                 -float(row.get("buffered_aoi_coverage_percent") or -1.0),
+            ),
+        )
+        reason = (
+            f"highest AOI-union coverage tier ({selected.get('coverage_tier')}); "
+            "no detailed date had every required tile below the cloud threshold, "
+            "so the least-cloudy required tile set was selected"
+        )
+    else:
+        selected = min(
+            coverage_best,
+            key=lambda row: (
+                _date_preference_key(row["date"], target, prefer=prefer),
+                int(row.get("selected_tile_count") or 1),
+                -float(row.get("buffered_aoi_coverage_percent") or -1.0),
+                -float(row.get("aoi_coverage_percent") or -1.0),
                 (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
             ),
         )
         reason = (
-            f"highest AOI-coverage tier ({selected.get('coverage_tier')}); "
-            "no detailed date satisfied the AOI cloud threshold, so the "
-            "least-cloudy date in that spatial-quality tier was selected"
+            f"highest AOI-union coverage tier ({selected.get('coverage_tier')}); "
+            "cloud information unavailable; selected by temporal preference, "
+            "tile count, buffered union coverage, then retained download size"
         )
-    else:
-        metadata_measured = [
-            row
-            for row in coverage_best
-            if isinstance(row.get("selected_item_stac_cloud_cover"), (int, float))
-        ]
-        if max_cloud_cover is not None and metadata_measured:
-            metadata_acceptable = [
-                row
-                for row in metadata_measured
-                if float(row["selected_item_stac_cloud_cover"]) <= float(max_cloud_cover)
-            ]
-        elif metadata_measured:
-            metadata_acceptable = metadata_measured
-        else:
-            metadata_acceptable = []
-
-        if metadata_acceptable:
-            selected = min(
-                metadata_acceptable,
-                key=lambda row: (
-                    _date_preference_key(row["date"], target, prefer=prefer),
-                    float(row["selected_item_stac_cloud_cover"]),
-                    -float(row.get("buffered_aoi_coverage_percent") or -1.0),
-                    (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
-                ),
-            )
-            reason = (
-                f"highest AOI-coverage tier ({selected.get('coverage_tier')}); "
-                "AOI cloud mask unavailable; used selected-item STAC cloud metadata"
-            )
-        elif metadata_measured:
-            selected = min(
-                metadata_measured,
-                key=lambda row: (
-                    float(row["selected_item_stac_cloud_cover"]),
-                    _date_preference_key(row["date"], target, prefer=prefer),
-                    -float(row.get("buffered_aoi_coverage_percent") or -1.0),
-                    (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
-                ),
-            )
-            reason = (
-                f"highest AOI-coverage tier ({selected.get('coverage_tier')}); "
-                "AOI cloud mask unavailable; selected least-cloudy STAC item/date"
-            )
-        else:
-            selected = min(
-                coverage_best,
-                key=lambda row: (
-                    _date_preference_key(row["date"], target, prefer=prefer),
-                    -float(row.get("buffered_aoi_coverage_percent") or -1.0),
-                    -float(row.get("aoi_coverage_percent") or -1.0),
-                    (int(row.get("selected_raw_size_bytes") or 0) or 10**30),
-                ),
-            )
-            reason = (
-                f"highest AOI-coverage tier ({selected.get('coverage_tier')}); "
-                "cloud information unavailable; selected by temporal preference, "
-                "buffered coverage, then smaller retained product"
-            )
 
     output = dict(selected)
     output["selection_reason"] = reason
@@ -1225,13 +1527,23 @@ def _selection_record(
         "candidate_count": candidate_count,
         "detailed_candidate_count": selected.get("detailed_candidate_count", 0),
         "selected_l2a_item_id": selected.get("selected_l2a_item_id"),
+        "selected_l2a_item_ids": selected.get("selected_l2a_item_ids", []),
         "selected_mgrs_tile": selected.get("selected_mgrs_tile"),
+        "selected_mgrs_tiles": selected.get("selected_mgrs_tiles", []),
+        "selected_tile_count": selected.get("selected_tile_count", 0),
+        "selection_mode": selected.get("selection_mode"),
         "selected_raw_size_bytes": selected.get("selected_raw_size_bytes", 0),
         "coverage_tier": selected.get("coverage_tier"),
         "coverage_tier_rank": selected.get("coverage_tier_rank", -1),
         "aoi_coverage_percent": selected.get("aoi_coverage_percent"),
         "buffered_aoi_coverage_percent": selected.get("buffered_aoi_coverage_percent"),
+        "multi_tile_coverage_target": selected.get("multi_tile_coverage_target"),
+        "coverage_target_met": selected.get("coverage_target_met"),
+        "combination_selection_algorithm": selected.get("combination_selection_algorithm"),
+        "combination_count_evaluated": selected.get("combination_count_evaluated", 0),
         "aoi_cloud_fraction": selected.get("aoi_cloud_fraction"),
+        "max_selected_tile_cloud_fraction": selected.get("max_selected_tile_cloud_fraction"),
+        "all_selected_tiles_pass_cloud_threshold": selected.get("all_selected_tiles_pass_cloud_threshold"),
         "aoi_mean_cloud_probability": selected.get("aoi_mean_cloud_probability"),
         "aoi_p90_cloud_probability": selected.get("aoi_p90_cloud_probability"),
         "clear_aoi_percent": selected.get("clear_aoi_percent"),
@@ -1243,6 +1555,7 @@ def _selection_record(
         "buffered_margin_preferred": selected.get("buffered_margin_preferred", False),
         "product_selection_reason": selected.get("product_selection_reason"),
         "product_candidates": selected.get("product_candidates", []),
+        "selected_products": selected.get("selected_products", []),
         "selection_reason": selected.get("selection_reason"),
     }
     if target_date is not None:
@@ -1266,6 +1579,7 @@ def plan_event_dataset(
     preferred_aoi_coverage: float = DEFAULT_PREFERRED_AOI_COVERAGE,
     minimum_aoi_coverage: float = DEFAULT_MINIMUM_AOI_COVERAGE,
     aoi_edge_buffer_meters: float = DEFAULT_AOI_EDGE_BUFFER_METERS,
+    multi_tile_coverage_target: float = DEFAULT_MULTI_TILE_COVERAGE_TARGET,
 ) -> dict[str, Any]:
     """Select four cloud-aware dates for one EMSR AOI."""
     event = load_emsr_event(event_path)
@@ -1288,6 +1602,8 @@ def plan_event_dataset(
         )
     if float(aoi_edge_buffer_meters) < 0.0:
         raise ValueError("aoi_edge_buffer_meters must be >= 0.")
+    if not 0.0 < float(multi_tile_coverage_target) <= 100.0:
+        raise ValueError("multi_tile_coverage_target must be in (0, 100].")
 
     baseline_target = event_date - timedelta(days=int(baseline_days_before))
     baseline_start = baseline_target - timedelta(days=int(baseline_search_days))
@@ -1334,6 +1650,7 @@ def plan_event_dataset(
             preferred_aoi_coverage=preferred_aoi_coverage,
             minimum_aoi_coverage=minimum_aoi_coverage,
             aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+            multi_tile_coverage_target=multi_tile_coverage_target,
         )
         selections[role] = _selection_record(
             selected,
@@ -1366,9 +1683,10 @@ def plan_event_dataset(
             else "AOI coverage unavailable"
         )
         size_gb = float(row.get("selected_raw_size_bytes") or 0) / (1024**3)
+        tile_count = int(row.get("selected_tile_count") or 0)
         print(
             f"{role:>10}: {row['date']} ({sign}{offset} days, "
-            f"{coverage_text}, {cloud_text}, retained raw ~{size_gb:.2f} GB)"
+            f"{coverage_text}, {cloud_text}, tiles {tile_count}, retained raw ~{size_gb:.2f} GB)"
         )
 
     return {
@@ -1397,19 +1715,20 @@ def plan_event_dataset(
             "preferred_aoi_coverage": float(preferred_aoi_coverage),
             "minimum_aoi_coverage": float(minimum_aoi_coverage),
             "aoi_edge_buffer_meters": float(aoi_edge_buffer_meters),
+            "multi_tile_coverage_target": float(multi_tile_coverage_target),
             "quality_policy": (
-                "Rank real Sentinel-2 footprint overlap with the AOI before cloud quality. "
-                "Use coverage tiers so full/near-full granules beat corner/triangle overlaps; "
-                "within the best coverage tier first prefer products that also cover the "
-                "buffered AOI safety envelope, then inspect AOI-specific MSK_CLDPRB_20m cloud "
-                "probability, prefer products/dates below the cloudy-pixel threshold, and use "
-                "retained download size only as the final tie-breaker."
+                "Rank the UNION of real Sentinel-2 footprints over the AOI before cloud quality. "
+                "If one tile reaches the union target, keep the best single product; otherwise "
+                "solve for the minimum distinct-MGRS tile set reaching the target. Within equal "
+                "tile-count solutions, prefer per-tile cloud quality, buffered AOI coverage, "
+                "higher union coverage, then smaller retained download size."
             ),
             "raw_item_policy": (
-                "Download exactly one selected L2A raw product for the date. Selection order: "
-                "intersect AOI, highest AOI-coverage tier, safe buffered-AOI coverage when "
-                "available, AOI cloud quality, then smaller retained raw download. Download only matching L1C B10 "
-                "from the same MGRS tile for the COMBINED stack."
+                "Use one L2A product when one footprint reaches the AOI union-coverage target; "
+                "otherwise choose the minimum distinct-MGRS tile set whose footprint union reaches "
+                "the target. Evaluate cloud quality per selected tile, download matching L1C B10 "
+                "for every selected tile, and mosaic the selected set into one COMBINED stack on "
+                "the frozen AOI reference grid."
             ),
         },
     }
@@ -1862,7 +2181,11 @@ def download_event_dataset(
             }
             continue
 
-        preferred_item_id = selection.get("selected_l2a_item_id")
+        preferred_item_ids = [
+            str(value) for value in selection.get("selected_l2a_item_ids", []) if value
+        ]
+        if not preferred_item_ids and selection.get("selected_l2a_item_id"):
+            preferred_item_ids = [str(selection["selected_l2a_item_id"])]
         download_result = get_s2(
             bbox,
             acquisition_date,
@@ -1875,12 +2198,34 @@ def download_event_dataset(
             overwrite=overwrite,
             dry_run=False,
             verbose=verbose,
-            preferred_l2a_item_id=(
-                str(preferred_item_id) if preferred_item_id else None
-            ),
+            preferred_l2a_item_ids=preferred_item_ids or None,
             single_largest_item=False,
             target_grid=reference_grid,
         )
+
+        package_counts = download_result.get("package_counts", {})
+        if int(package_counts.get("failed_dates", 0) or 0) > 0 or int(
+            package_counts.get("failed_packages", 0) or 0
+        ) > 0:
+            raise EventDatasetError(
+                f"Sentinel-2 packaging failed for {event_code}/{aoi_code}/"
+                f"{acquisition_date}: {download_result.get('package_results', [])}"
+            )
+        incomplete_packages: list[str] = []
+        for date_package_result in download_result.get("package_results", []):
+            for package in date_package_result.get("packages", []):
+                missing_bands = list(package.get("missing_bands") or [])
+                missing_tile_sources = list(package.get("missing_tile_sources") or [])
+                if missing_bands or missing_tile_sources:
+                    incomplete_packages.append(
+                        f"missing_bands={missing_bands}, "
+                        f"missing_tile_sources={missing_tile_sources[:8]}"
+                    )
+        if incomplete_packages:
+            raise EventDatasetError(
+                "Sentinel-2 package is incomplete for the selected tile set: "
+                + " | ".join(incomplete_packages)
+            )
 
         source_date_dir = _find_workspace_package_date_dir(
             workspace,
@@ -1919,8 +2264,12 @@ def download_event_dataset(
             "status": "downloaded",
             "date": acquisition_date,
             "days_from_event": selection["days_from_event"],
-            "selected_l2a_item_id": preferred_item_id,
+            "selected_l2a_item_id": selection.get("selected_l2a_item_id"),
+            "selected_l2a_item_ids": preferred_item_ids,
             "selected_mgrs_tile": selection.get("selected_mgrs_tile"),
+            "selected_mgrs_tiles": selection.get("selected_mgrs_tiles", []),
+            "selected_tile_count": selection.get("selected_tile_count", len(preferred_item_ids)),
+            "selection_mode": selection.get("selection_mode"),
             "coverage_tier": selection.get("coverage_tier"),
             "aoi_coverage_percent": selection.get("aoi_coverage_percent"),
             "buffered_aoi_coverage_percent": selection.get("buffered_aoi_coverage_percent"),
@@ -2017,6 +2366,7 @@ def build_event_dataset(
     preferred_aoi_coverage: float = DEFAULT_PREFERRED_AOI_COVERAGE,
     minimum_aoi_coverage: float = DEFAULT_MINIMUM_AOI_COVERAGE,
     aoi_edge_buffer_meters: float = DEFAULT_AOI_EDGE_BUFFER_METERS,
+    multi_tile_coverage_target: float = DEFAULT_MULTI_TILE_COVERAGE_TARGET,
     threads: int = 4,
     overwrite: bool = False,
     verbose: bool = True,
@@ -2038,6 +2388,7 @@ def build_event_dataset(
         preferred_aoi_coverage=preferred_aoi_coverage,
         minimum_aoi_coverage=minimum_aoi_coverage,
         aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+        multi_tile_coverage_target=multi_tile_coverage_target,
     )
 
     if not download:
@@ -2334,6 +2685,7 @@ def build_event_batch(
     preferred_aoi_coverage: float = DEFAULT_PREFERRED_AOI_COVERAGE,
     minimum_aoi_coverage: float = DEFAULT_MINIMUM_AOI_COVERAGE,
     aoi_edge_buffer_meters: float = DEFAULT_AOI_EDGE_BUFFER_METERS,
+    multi_tile_coverage_target: float = DEFAULT_MULTI_TILE_COVERAGE_TARGET,
     threads: int = 4,
     overwrite: bool = False,
     verbose: bool = True,
@@ -2417,7 +2769,8 @@ def build_event_batch(
         f">={minimum_aoi_coverage:.1f}% partial"
     )
     print(f"AOI edge buffer:         {aoi_edge_buffer_meters:.0f} m")
-    print("Raw products/date:       1 selected L2A product + matching L1C B10")
+    print(f"Multi-tile union target: >= {multi_tile_coverage_target:.1f}% of AOI")
+    print("Raw products/date:       minimum L2A tile set + matching L1C B10 per tile")
     print(
         "Pixel grid/date:         frozen per AOI; exact CRS/transform/shape match "
         f"({DEFAULT_TARGET_RESOLUTION_M:.0f} m)"
@@ -2481,6 +2834,7 @@ def build_event_batch(
                     preferred_aoi_coverage=preferred_aoi_coverage,
                     minimum_aoi_coverage=minimum_aoi_coverage,
                     aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+                    multi_tile_coverage_target=multi_tile_coverage_target,
                     threads=threads,
                     overwrite=overwrite,
                     verbose=verbose,

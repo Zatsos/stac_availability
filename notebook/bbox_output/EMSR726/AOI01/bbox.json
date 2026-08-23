@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR726",
+    "name": "Forest Fires in Toledo District, Belize",
+    "reason": "On 23 May 2024 at 23:51, several forest fires are reported to have affected the southern zones of Belize (Toledo disctrict) during the last week. The fires have mainly affected agricultural lands which poses a threat to livelihoods. The prevailing drought conditions in the region exacerbated the situation and water for firefighting, as well as capacities, is limited. Copernicus EMS Rapid Mapping is requested to provide an initial rough estimation of the event extent and active fires, then a detailed analysis and grading of damages over smaller affected areas.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Belize"
+    ],
+    "event_time": "2024-05-23T01:00:00",
+    "activation_time": "2024-05-23T23:51:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "EC Services|DG ECHO",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR726/",
+    "report_link": "https://storymaps.arcgis.com/stories/2c155298fa1248b9add3503d5b536297",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (-88.978271 17.019473)",
+    "extent_wkt": "POLYGON ((-89.251919 15.830987, -89.251919 17.104711, -88.468294 17.104711, -88.468294 15.830987, -89.251919 15.830987))",
+    "aoi_count": 4,
+    "product_count": 11,
+    "downloader_started_at": "2026-07-31T15:14:47.769505+00:00",
+    "downloader_finished_at": "2026-07-31T15:15:59.606429+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Douglas da Silva"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      -89.22505358799998,
+      16.830793778000043,
+      -88.82382741999999,
+      17.065339850000043
+    ],
+    "min_lon": -89.22505358799998,
+    "min_lat": 16.830793778000043,
+    "max_lon": -88.82382741999999,
+    "max_lat": 17.065339850000043
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR726\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

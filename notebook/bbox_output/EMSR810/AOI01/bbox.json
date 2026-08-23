@@ -1,0 +1,57 @@
+{
+  "event": {
+    "code": "EMSR810",
+    "name": "Wildfire in Saxony, Germany",
+    "reason": "On the 2 July 2025 at 14:30, a wildfire has started on a wide area of Saxony Region in the immediate proximity of several villages. Firefighters have been having difficulty getting close to the flames because parts of the wildfires are on a former military training area where there is a risk of ammunition detonating. Copernicus EMS Rapid Mapping was requested to provide fire extent monitoring and damage assessment emergency mapping.",
+    "category": "Wildfire",
+    "subcategory": "Forest fire",
+    "countries": [
+      "Germany"
+    ],
+    "event_time": "2025-07-02T14:30:00",
+    "activation_time": "2025-07-03T23:22:00",
+    "last_update": null,
+    "status": "closed",
+    "closed": true,
+    "complete": true,
+    "sensitive": false,
+    "activator": "EC Services|DG ECHO",
+    "portal_url": "https://mapping.emergency.copernicus.eu/activations/EMSR810/",
+    "report_link": "https://storymaps.arcgis.com/stories/66b40f837f0f45aab962b636b1dc4eea",
+    "gdacs_id": null,
+    "centroid_wkt": "POINT (13.28557 51.43984)",
+    "extent_wkt": "POLYGON ((13.243249 51.340339, 13.243249 51.459186, 13.415124 51.459186, 13.415124 51.340339, 13.243249 51.340339))",
+    "aoi_count": 2,
+    "product_count": 5,
+    "downloader_started_at": "2026-07-31T14:19:29.666759+00:00",
+    "downloader_finished_at": "2026-07-31T14:20:02.931205+00:00"
+  },
+  "aoi": {
+    "code": "AOI01",
+    "name": "Zeithain"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "bbox_order": [
+      "min_lon",
+      "min_lat",
+      "max_lon",
+      "max_lat"
+    ],
+    "bbox": [
+      13.243248941000047,
+      51.340339388000075,
+      13.408850762000043,
+      51.440363338000054
+    ],
+    "min_lon": 13.243248941000047,
+    "min_lat": 51.340339388000075,
+    "max_lon": 13.408850762000043,
+    "max_lat": 51.440363338000054
+  },
+  "source": {
+    "geometry_file": "D:\\cems_emsr_downloader_v1.8_fixed_map_defaults\\data\\events\\EMSR810\\derived\\layers\\merged\\areaOfInterestA.geojson",
+    "assignment_method": "GeoJSON property",
+    "metadata_source": "original manifest.json"
+  }
+}

@@ -1494,6 +1494,245 @@ def package_sentinel2_combined_product(
     }
 
 
+def _product_dir_map_by_tile(product_dirs: list[Path]) -> dict[str, Path]:
+    """Return one deterministic local product folder per MGRS tile."""
+    mapping: dict[str, Path] = {}
+    for product_dir in sorted(product_dirs, key=lambda path: path.name.lower()):
+        tile = extract_sentinel2_tile_from_name(product_dir.name)
+        if tile and tile not in mapping:
+            mapping[tile] = product_dir
+    return mapping
+
+
+def package_sentinel2_combined_mosaic(
+    l2a_product_dirs: list[Path],
+    l1c_product_dirs: list[Path],
+    date: str,
+    bbox: list[float],
+    output_dir: str | Path = "output/packages",
+    target_resolution_m: float = 10.0,
+    target_epsg: int | None = None,
+    target_grid: dict[str, Any] | None = None,
+    add_valid_data_mask: bool = True,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """
+    Mosaic a selected multi-tile L2A set plus one matching L1C B10 product
+    per tile into ONE COMBINED stack on the shared target grid.
+    """
+    l2a_dirs = sorted({Path(path).resolve() for path in l2a_product_dirs}, key=lambda p: p.name.lower())
+    l1c_dirs = sorted({Path(path).resolve() for path in l1c_product_dirs}, key=lambda p: p.name.lower())
+    if not l2a_dirs:
+        raise Sentinel2PackagingError("No L2A product folders were supplied for multi-tile packaging.")
+
+    missing_dirs = [path for path in [*l2a_dirs, *l1c_dirs] if not path.is_dir()]
+    if missing_dirs:
+        raise Sentinel2PackagingError(
+            "Selected Sentinel-2 product folder(s) do not exist:\n  - "
+            + "\n  - ".join(str(path) for path in missing_dirs)
+        )
+
+    explicit_target_grid = target_grid is not None
+    if target_grid is None:
+        target_grid = build_target_grid(
+            bbox=bbox,
+            resolution_m=target_resolution_m,
+            target_epsg=target_epsg,
+        )
+    else:
+        target_grid = normalize_target_grid(target_grid)
+        target_resolution_m = float(target_grid["resolution_m"])
+        if target_epsg is not None and target_grid["crs"] != CRS.from_epsg(target_epsg):
+            raise Sentinel2PackagingError("Explicit target_grid CRS does not match target_epsg.")
+
+    grid_fingerprint = target_grid_fingerprint(target_grid)
+    l2a_by_tile = _product_dir_map_by_tile(l2a_dirs)
+    l1c_by_tile = _product_dir_map_by_tile(l1c_dirs)
+    tiles = sorted(l2a_by_tile)
+    if not tiles:
+        raise Sentinel2PackagingError("Could not infer MGRS tiles from selected L2A product folders.")
+
+    output_root = Path(output_dir) / "sentinel-2" / date / f"S2_MULTI_TILE_{len(tiles):02d}"
+    base_name = (
+        f"S2_COMBINED_{date.replace('-', '')}_MULTI{len(tiles):02d}_"
+        f"{int(target_resolution_m)}m_{bbox_hash(bbox)}"
+    )
+    output_tif_path = output_root / f"{base_name}_stack.tif"
+    output_json_path = output_root / f"{base_name}_stack_metadata.json"
+
+    arrays: list[np.ndarray] = []
+    output_band_names: list[str] = []
+    band_records: list[dict[str, Any]] = []
+    missing_bands: list[str] = []
+    missing_tile_sources: list[dict[str, str]] = []
+    valid_data_union = np.zeros((target_grid["height"], target_grid["width"]), dtype=bool)
+
+    for source_spec in SENTINEL2_COMBINED_BAND_SOURCES:
+        output_name = source_spec["output_name"]
+        source_collection = source_spec["source_collection"]
+        source_band = source_spec["source_band"]
+        source_files: list[Path] = []
+
+        for tile in tiles:
+            if source_collection == "sentinel-2-l2a":
+                product_dir = l2a_by_tile.get(tile)
+            elif source_collection == "sentinel-2-l1c":
+                product_dir = l1c_by_tile.get(tile)
+            else:
+                product_dir = None
+
+            if source_band == "CLOUD_PROBABILITY":
+                source_file = first_cloud_probability_file(product_dir)
+            else:
+                source_file = first_band_file(product_dir, source_band)
+
+            if source_file is None:
+                missing_tile_sources.append(
+                    {
+                        "tile": tile,
+                        "output_name": output_name,
+                        "source_collection": source_collection,
+                        "source_band": source_band,
+                    }
+                )
+                continue
+            source_files.append(source_file)
+
+        if not source_files:
+            missing_bands.append(output_name)
+            continue
+
+        band_array, band_valid = mosaic_band_to_target(
+            band=source_band,
+            source_files=source_files,
+            target_grid=target_grid,
+        )
+        arrays.append(band_array)
+        output_band_names.append(output_name)
+        if output_name not in MASK_OR_CLASS_BANDS:
+            valid_data_union |= band_valid
+        band_records.append(
+            {
+                "index": len(output_band_names),
+                "name": output_name,
+                "source_collection": source_collection,
+                "source_band": source_band,
+                "resampling": "nearest",
+                "source_files": [str(path) for path in source_files],
+                "source_tile_count": len(source_files),
+            }
+        )
+
+    if add_valid_data_mask:
+        valid_mask_array = np.where(valid_data_union, 1, 0).astype(np.uint16)
+        arrays.append(valid_mask_array)
+        output_band_names.append("VALID_DATA_MASK")
+        band_records.append(
+            {
+                "index": len(output_band_names),
+                "name": "VALID_DATA_MASK",
+                "source_collection": "derived",
+                "source_band": "VALID_DATA_MASK",
+                "resampling": "derived",
+                "source_files": [],
+                "description": "1 means at least one continuous selected Sentinel-2 tile has valid data at this target pixel.",
+            }
+        )
+
+    if not arrays:
+        raise Sentinel2PackagingError("No matching clipped rasters were found for the selected multi-tile set.")
+
+    metadata_sources: list[tuple[str, Path | None]] = [
+        *( ("sentinel-2-l2a", path) for path in l2a_dirs ),
+        *( ("sentinel-2-l1c", path) for path in l1c_dirs ),
+    ]
+    clip_metadata_records = _load_clip_metadata_bundle(metadata_sources)
+    merged_xml_path = output_root / f"{base_name}_source_metadata.xml"
+    merged_xml_summary = write_merged_source_metadata_xml(
+        merged_xml_path,
+        date=date,
+        tile="MULTI",
+        sources=metadata_sources,
+        clip_metadata_records=clip_metadata_records,
+    )
+
+    metadata = {
+        "package_type": "sentinel2_combined_multi_tile_mosaic",
+        "collection": "sentinel-2",
+        "date": date,
+        "tile": "MULTI",
+        "tiles": tiles,
+        "selected_tile_count": len(tiles),
+        "l2a_product_dirs": [str(path) for path in l2a_dirs],
+        "l1c_product_dirs": [str(path) for path in l1c_dirs],
+        "bbox_epsg4326": bbox,
+        "target_crs": str(target_grid["crs"]),
+        "target_resolution_m": target_resolution_m,
+        "target_width": target_grid["width"],
+        "target_height": target_grid["height"],
+        "target_transform": list(target_grid["transform"])[:6],
+        "target_bounds": target_grid["bounds"],
+        "target_grid_fingerprint": grid_fingerprint,
+        "pixel_grid_policy": "explicit_reference_grid" if explicit_target_grid else "bbox_derived_grid",
+        "nodata": NODATA_UINT16,
+        "dtype": SENTINEL2_PACKAGE_DTYPE,
+        "value_storage": "raw_integer_DN_no_float_conversion",
+        "bands": band_records,
+        "band_names": output_band_names,
+        "missing_bands": missing_bands,
+        "missing_tile_sources": missing_tile_sources,
+        "source_clip_metadata": clip_metadata_records,
+        "merged_source_metadata": merged_xml_summary,
+        "notes": [
+            "This is one AOI-wide COMBINED package mosaicked from the selected minimum Sentinel-2 tile set.",
+            "Each L2A tile contributes its useful bands/SCL/cloud-probability; matching L1C B10 is mosaicked from the same MGRS tiles.",
+            "All selected rasters are reprojected directly onto the same frozen target grid before first-valid-pixel mosaicking.",
+            "Nearest-neighbour resampling preserves original integer DN/class/probability values.",
+            "The final stack remains uint16 with package NoData 65535.",
+            "Only this final AOI-wide stack is required downstream; indices/comparisons do not need to know how many source tiles were used.",
+        ],
+    }
+
+    written_tif = write_multiband_geotiff(
+        output_path=output_tif_path,
+        arrays=arrays,
+        band_names=output_band_names,
+        target_grid=target_grid,
+        metadata=metadata,
+        overwrite=overwrite,
+    )
+    metadata["output_tif"] = str(written_tif)
+    written_json = write_metadata_json(output_json_path, metadata)
+
+    return {
+        "status": "packaged",
+        "tile": "MULTI",
+        "tiles": tiles,
+        "selected_tile_count": len(tiles),
+        "l2a_product_dir": None,
+        "l1c_product_dir": None,
+        "l2a_product_dirs": [str(path) for path in l2a_dirs],
+        "l1c_product_dirs": [str(path) for path in l1c_dirs],
+        "output_tif": str(written_tif),
+        "output_metadata": str(written_json),
+        "output_merged_metadata_xml": str(merged_xml_path),
+        "merged_xml_documents": merged_xml_summary["merged_xml_documents"],
+        "clip_metadata_json_documents": merged_xml_summary["clip_metadata_json_documents"],
+        "band_count": len(output_band_names),
+        "bands": output_band_names,
+        "missing_bands": missing_bands,
+        "missing_tile_sources": missing_tile_sources,
+        "target_crs": str(target_grid["crs"]),
+        "target_width": target_grid["width"],
+        "target_height": target_grid["height"],
+        "target_resolution_m": target_resolution_m,
+        "target_transform": [float(value) for value in list(target_grid["transform"])[:6]],
+        "target_grid_fingerprint": grid_fingerprint,
+        "dtype": SENTINEL2_PACKAGE_DTYPE,
+        "nodata": NODATA_UINT16,
+    }
+
+
 def package_sentinel2_combined_date(
     input_dir: str | Path,
     date: str,
@@ -1505,55 +1744,47 @@ def package_sentinel2_combined_date(
     add_valid_data_mask: bool = True,
     overwrite: bool = False,
     verbose: bool = False,
+    l2a_product_dirs: list[str | Path] | None = None,
+    l1c_product_dirs: list[str | Path] | None = None,
+    mosaic_products: bool = False,
 ) -> dict[str, Any]:
     """
-    Package local Sentinel-2 L2A product folders plus matching L1C B10 folders.
+    Package local L2A + matching L1C B10 products.
 
-    This creates one package per L2A product folder.
-    It intentionally does not mosaic multiple tiles/products.
+    ``mosaic_products=False`` preserves the legacy one-package-per-L2A behavior.
+    ``mosaic_products=True`` writes one AOI-wide COMBINED stack from all supplied
+    selected product folders. The event workflow uses this mode only when its
+    minimum-set selector chose more than one tile.
     """
-    l2a_date_dir = resolve_date_dir(
-        input_dir=input_dir,
-        collection="sentinel-2-l2a",
-        date=date,
-    )
-
-    try:
-        l1c_date_dir = resolve_date_dir(
-            input_dir=input_dir,
-            collection="sentinel-2-l1c",
-            date=date,
+    if l2a_product_dirs is None:
+        l2a_date_dir = resolve_date_dir(input_dir, "sentinel-2-l2a", date)
+        selected_l2a_dirs = sentinel2_product_dirs(l2a_date_dir)
+    else:
+        selected_l2a_dirs = sorted(
+            {Path(value).expanduser().resolve() for value in l2a_product_dirs},
+            key=lambda path: path.name.lower(),
         )
-    except Sentinel2PackagingError:
-        l1c_date_dir = None
+
+    if l1c_product_dirs is None:
+        try:
+            l1c_date_dir = resolve_date_dir(input_dir, "sentinel-2-l1c", date)
+            selected_l1c_dirs = sentinel2_product_dirs(l1c_date_dir)
+        except Sentinel2PackagingError:
+            selected_l1c_dirs = []
+    else:
+        selected_l1c_dirs = sorted(
+            {Path(value).expanduser().resolve() for value in l1c_product_dirs},
+            key=lambda path: path.name.lower(),
+        )
 
     packages: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
 
-    product_dirs = sentinel2_product_dirs(l2a_date_dir)
-
-    if verbose:
-        pbar = tqdm(
-            total=len(product_dirs),
-            desc=f"  Packaging Sentinel-2 tiles ({date})",
-            unit="tile",
-            leave=True,
-        )
-    else:
-        pbar = None
-
-    for l2a_product_dir in product_dirs:
-        tile = extract_sentinel2_tile_from_name(l2a_product_dir.name)
-
-        matching_l1c_product_dir = find_matching_product_dir_by_tile(
-            date_dir=l1c_date_dir,
-            tile=tile,
-        )
-
+    if mosaic_products:
         try:
-            package_result = package_sentinel2_combined_product(
-                l2a_product_dir=l2a_product_dir,
-                l1c_product_dir=matching_l1c_product_dir,
+            package_result = package_sentinel2_combined_mosaic(
+                l2a_product_dirs=selected_l2a_dirs,
+                l1c_product_dirs=selected_l1c_dirs,
                 date=date,
                 bbox=bbox,
                 output_dir=output_dir,
@@ -1564,36 +1795,70 @@ def package_sentinel2_combined_date(
                 overwrite=overwrite,
             )
             packages.append(package_result)
-
         except Exception as exc:
             failures.append(
                 {
                     "status": "failed",
-                    "tile": tile,
-                    "l2a_product_dir": str(l2a_product_dir),
-                    "l1c_product_dir": (
-                        str(matching_l1c_product_dir)
-                        if matching_l1c_product_dir
-                        else None
-                    ),
+                    "tile": "MULTI",
+                    "l2a_product_dirs": [str(path) for path in selected_l2a_dirs],
+                    "l1c_product_dirs": [str(path) for path in selected_l1c_dirs],
                     "error": str(exc),
                 }
             )
+    else:
+        l1c_by_tile = _product_dir_map_by_tile(selected_l1c_dirs)
+        if verbose:
+            pbar = tqdm(
+                total=len(selected_l2a_dirs),
+                desc=f"  Packaging Sentinel-2 tiles ({date})",
+                unit="tile",
+                leave=True,
+            )
+        else:
+            pbar = None
 
+        for l2a_product_dir in selected_l2a_dirs:
+            tile = extract_sentinel2_tile_from_name(l2a_product_dir.name)
+            matching_l1c_product_dir = l1c_by_tile.get(tile or "")
+            try:
+                package_result = package_sentinel2_combined_product(
+                    l2a_product_dir=l2a_product_dir,
+                    l1c_product_dir=matching_l1c_product_dir,
+                    date=date,
+                    bbox=bbox,
+                    output_dir=output_dir,
+                    target_resolution_m=target_resolution_m,
+                    target_epsg=target_epsg,
+                    target_grid=target_grid,
+                    add_valid_data_mask=add_valid_data_mask,
+                    overwrite=overwrite,
+                )
+                packages.append(package_result)
+            except Exception as exc:
+                failures.append(
+                    {
+                        "status": "failed",
+                        "tile": tile,
+                        "l2a_product_dir": str(l2a_product_dir),
+                        "l1c_product_dir": str(matching_l1c_product_dir) if matching_l1c_product_dir else None,
+                        "error": str(exc),
+                    }
+                )
+            if pbar is not None:
+                pbar.update(1)
         if pbar is not None:
-            pbar.update(1)
-
-    if pbar is not None:
-        pbar.close()
+            pbar.close()
 
     return {
         "status": "packaged" if packages and not failures else "partial" if packages else "failed",
         "date": date,
+        "mosaic_products": bool(mosaic_products),
         "package_count": len(packages),
         "failed": len(failures),
         "packages": packages,
         "failures": failures,
     }
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
