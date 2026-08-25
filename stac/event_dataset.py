@@ -23,7 +23,7 @@ from stac.config import (
     SENTINEL_2_CLOUD_PROBABILITY_TOKEN,
     SENTINEL_2_COMBINED_L2A_ASSETS,
 )
-from stac.notebook_api import get_s2, search_available_dates
+from stac.notebook_api import get_s1_for_s2, get_s2, search_available_dates
 from stac.s3_client import get_cdse_bucket_name
 from stac.s3_downloader import (
     download_s3_object,
@@ -1775,8 +1775,9 @@ def _write_reference_grid(
     payload = {
         "schema_version": 1,
         "purpose": (
-            "Frozen Sentinel-2 pixel grid for this EMSR AOI. Every date must "
-            "have exactly the same CRS, affine transform, width and height."
+            "Frozen cross-sensor pixel grid for this EMSR AOI. Every Sentinel-2 "
+            "date and every paired Sentinel-1 raster must have exactly the same "
+            "CRS, affine transform, width and height."
         ),
         "bbox_epsg4326": [float(value) for value in bbox],
         "grid_fingerprint": target_grid_fingerprint(grid),
@@ -2095,6 +2096,306 @@ def _aoi_output_root(
     )
 
 
+def _event_s1_pair_candidates(target_date_dir: Path) -> list[Path]:
+    pair_root = target_date_dir / "sentinel-1"
+    if not pair_root.is_dir():
+        return []
+    return sorted(
+        path
+        for pattern in ("*.tif", "*.tiff", "*.TIF", "*.TIFF")
+        for path in pair_root.rglob(pattern)
+        if path.is_file()
+    )
+
+
+def _verify_s1_pair_raster(
+    path: Path,
+    reference_grid: dict[str, Any],
+) -> dict[str, Any]:
+    record = _stack_alignment_record(path, reference_grid)
+    with rasterio.open(path) as src:
+        record["band_count"] = int(src.count)
+        record["band_names"] = [value for value in src.descriptions]
+        record["vv_vh_layout"] = bool(
+            src.count == 2 and src.descriptions == ("VV", "VH")
+        )
+    record["valid_pair"] = bool(record["aligned"] and record["vv_vh_layout"])
+    return record
+
+
+def _aoi_sentinel1_pairs_complete(
+    events_output_dir: str | Path,
+    event_code: str,
+    aoi_code: str,
+) -> bool:
+    """Return True when every planned S2 date has one aligned S1 VV/VH pair."""
+    aoi_root = _aoi_output_root(events_output_dir, event_code, aoi_code)
+    manifest_path = aoi_root / "event_manifest.json"
+    reference_path = aoi_root / REFERENCE_GRID_FILENAME
+    if not manifest_path.is_file() or not reference_path.is_file():
+        return False
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        reference_payload = json.loads(reference_path.read_text(encoding="utf-8"))
+        reference_grid = normalize_target_grid(reference_payload["grid"])
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+    selections = manifest.get("selections")
+    if not isinstance(selections, dict):
+        return False
+
+    expected_dates = []
+    for role in ("baseline", "pre_event", "post_event", "current"):
+        row = selections.get(role)
+        if not isinstance(row, dict) or not row.get("date"):
+            return False
+        expected_dates.append(str(row["date"]))
+
+    for s2_date in expected_dates:
+        candidates = _event_s1_pair_candidates(aoi_root / s2_date)
+        if not candidates:
+            return False
+        if not any(
+            _verify_s1_pair_raster(path, reference_grid).get("valid_pair")
+            for path in candidates
+        ):
+            return False
+
+    return True
+
+
+def download_event_sentinel1_pairs(
+    plan: dict[str, Any],
+    *,
+    events_output_dir: str | Path = "output/packages/events",
+    work_dir: str | Path = "output/_event_work",
+    search_days: int = 12,
+    coverage_target: float = 98.0,
+    minimum_packaged_coverage: float = 95.0,
+    threads: int = 4,
+    overwrite: bool = False,
+    verbose: bool = True,
+    keep_work_dir: bool = False,
+) -> dict[str, Any]:
+    """
+    Add one Sentinel-1 GRD VV/VH package for each planned Sentinel-2 event date.
+
+    Sentinel-1 dates are allowed to differ from Sentinel-2 dates. For each S2
+    date the closest S1 acquisition within ``search_days`` is selected, but
+    only if one internally consistent acquisition pass reaches the requested
+    footprint-union coverage. The S1 package is then reprojected/mosaicked onto
+    the exact frozen AOI grid already used by Sentinel-2.
+    """
+    event_code = _sanitize_event_code(str(plan["event_code"]))
+    aoi_code = _sanitize_aoi_code(str(plan.get("aoi_code") or "AOI01"))
+    bbox = _normalize_bbox(plan["bbox"])
+    aoi_root = _aoi_output_root(events_output_dir, event_code, aoi_code)
+    if not aoi_root.is_dir():
+        raise EventDatasetError(
+            "Sentinel-2 event output must exist before Sentinel-1 pairing: "
+            f"{aoi_root}"
+        )
+
+    reference_path = aoi_root / REFERENCE_GRID_FILENAME
+    if not reference_path.is_file():
+        raise EventDatasetError(
+            f"Missing AOI reference grid required for S1/S2 pairing: {reference_path}"
+        )
+    try:
+        reference_payload = json.loads(reference_path.read_text(encoding="utf-8"))
+        reference_grid = normalize_target_grid(reference_payload["grid"])
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise EventDatasetError(
+            f"Could not read AOI reference grid {reference_path}: {exc}"
+        ) from exc
+
+    workspace_root = (
+        Path(work_dir).expanduser().resolve()
+        / event_code
+        / aoi_code
+        / "sentinel1_pairs"
+    )
+    results: dict[str, Any] = {}
+
+    for role in ("baseline", "pre_event", "post_event", "current"):
+        selection = plan["selections"][role]
+        s2_date = str(selection["date"])
+        target_date_dir = aoi_root / s2_date
+        s2_stacks = _combined_stack_paths(target_date_dir)
+        if not s2_stacks:
+            raise EventDatasetError(
+                f"Cannot pair Sentinel-1: no Sentinel-2 COMBINED stack exists for "
+                f"{event_code}/{aoi_code}/{s2_date}."
+            )
+        s2_stack = s2_stacks[0]
+
+        s2_alignment = _stack_alignment_record(s2_stack, reference_grid)
+        if not s2_alignment["aligned"]:
+            raise EventDatasetError(
+                f"Sentinel-2 reference stack is not on the frozen grid: {s2_stack}"
+            )
+
+        existing_candidates = _event_s1_pair_candidates(target_date_dir)
+        if existing_candidates and not overwrite:
+            valid_existing = [
+                (path, _verify_s1_pair_raster(path, reference_grid))
+                for path in existing_candidates
+            ]
+            valid_existing = [row for row in valid_existing if row[1]["valid_pair"]]
+            if valid_existing:
+                path, verification = valid_existing[0]
+                if verbose:
+                    print(
+                        f"S1 pair already exists for {event_code}/{aoi_code}/{s2_date}; "
+                        "exact grid match verified."
+                    )
+                results[role] = {
+                    "status": "skipped_existing",
+                    "sentinel2_date": s2_date,
+                    "sentinel2_stack": str(s2_stack),
+                    "sentinel1_package_tif": str(path),
+                    "pixel_grid_alignment": verification,
+                }
+                continue
+
+        if overwrite:
+            for path in existing_candidates:
+                path.unlink(missing_ok=True)
+
+        role_workspace = workspace_root / role
+        download_root = role_workspace / "downloads"
+        pair_result = get_s1_for_s2(
+            bbox,
+            s2_date,
+            s2_stack=s2_stack,
+            search_days=int(search_days),
+            coverage_target=float(coverage_target),
+            minimum_packaged_coverage=float(minimum_packaged_coverage),
+            output_dir=str(download_root),
+            threads=int(threads),
+            overwrite=overwrite,
+            dry_run=False,
+            verbose=verbose,
+            cleanup_sources=True,
+        )
+
+        package_value = pair_result.get("sentinel1_package_tif")
+        if not package_value:
+            raise EventDatasetError(
+                f"Sentinel-1 package path missing for {event_code}/{aoi_code}/{s2_date}."
+            )
+        package_path = Path(str(package_value)).expanduser().resolve()
+        if not package_path.is_file():
+            raise EventDatasetError(
+                f"Sentinel-1 package file does not exist: {package_path}"
+            )
+
+        s1_date = str(pair_result.get("selected_sentinel1_date") or "unknown-date")
+        final_root = target_date_dir / "sentinel-1"
+        final_root.mkdir(parents=True, exist_ok=True)
+        final_path = final_root / (
+            f"S1_GRD_{s1_date}_aligned_to_S2_{s2_date}.tif"
+        )
+        if final_path.exists():
+            if overwrite:
+                final_path.unlink()
+            else:
+                raise EventDatasetError(
+                    f"Sentinel-1 event output already exists: {final_path}"
+                )
+        shutil.move(str(package_path), str(final_path))
+
+        verification = _verify_s1_pair_raster(final_path, reference_grid)
+        if not verification["valid_pair"]:
+            final_path.unlink(missing_ok=True)
+            raise EventDatasetError(
+                "Sentinel-1 event package failed exact cross-sensor grid "
+                f"verification: {final_path}"
+            )
+
+        pair_result["sentinel1_package_tif"] = str(final_path)
+        pair_result["pixel_grid_alignment_verified"] = True
+        results[role] = {
+            "status": "downloaded",
+            "sentinel2_date": s2_date,
+            "sentinel2_stack": str(s2_stack),
+            "sentinel1_date": s1_date,
+            "sentinel1_date_delta_days": pair_result.get(
+                "sentinel1_date_delta_days"
+            ),
+            "sentinel1_package_tif": str(final_path),
+            "selected_sentinel1_item_ids": pair_result.get(
+                "selected_sentinel1_item_ids", []
+            ),
+            "sentinel1_coverage_selection": pair_result.get(
+                "sentinel1_coverage_selection"
+            ),
+            "pixel_grid_alignment": verification,
+            "download_result": pair_result,
+        }
+
+        if not keep_work_dir:
+            shutil.rmtree(role_workspace, ignore_errors=True)
+
+    pair_manifest = {
+        "schema_version": 1,
+        "event_code": event_code,
+        "aoi_code": aoi_code,
+        "bbox_epsg4326": bbox,
+        "reference_grid_json": str(reference_path),
+        "reference_grid_fingerprint": target_grid_fingerprint(reference_grid),
+        "coverage_target_percent": float(coverage_target),
+        "minimum_packaged_coverage_percent": float(minimum_packaged_coverage),
+        "search_days": int(search_days),
+        "policy": (
+            "No cloud filtering. For each Sentinel-2 event date, choose the "
+            "closest Sentinel-1 GRD date whose single acquisition pass reaches "
+            "the footprint-union coverage target, download only that minimum "
+            "scene set, mosaic VV/VH, and write it to the exact frozen S1/S2 grid."
+        ),
+        "pairs": results,
+    }
+    pair_manifest_path = aoi_root / "sentinel1_pairs.json"
+    pair_manifest_path.write_text(
+        json.dumps(pair_manifest, indent=2, ensure_ascii=False, default=str),
+        encoding="utf-8",
+    )
+
+    event_manifest_path = aoi_root / "event_manifest.json"
+    if event_manifest_path.is_file():
+        try:
+            event_manifest = json.loads(
+                event_manifest_path.read_text(encoding="utf-8")
+            )
+        except (OSError, json.JSONDecodeError):
+            event_manifest = {}
+        event_manifest["sentinel1_pairs"] = results
+        event_manifest["sentinel1_pairs_manifest"] = str(pair_manifest_path)
+        event_manifest["cross_sensor_pixel_alignment_policy"] = (
+            "Paired Sentinel-1 and Sentinel-2 rasters use exactly the same CRS, "
+            "affine transform, width and height. Therefore [row, column] maps to "
+            "the same target-grid ground cell in both missions."
+        )
+        event_manifest_path.write_text(
+            json.dumps(event_manifest, indent=2, ensure_ascii=False, default=str),
+            encoding="utf-8",
+        )
+
+    if not keep_work_dir:
+        shutil.rmtree(workspace_root, ignore_errors=True)
+
+    return {
+        "status": "completed",
+        "event_code": event_code,
+        "aoi_code": aoi_code,
+        "sentinel1_pairs_manifest": pair_manifest_path,
+        "reference_grid_fingerprint": target_grid_fingerprint(reference_grid),
+        "pairs": results,
+    }
+
+
 def download_event_dataset(
     plan: dict[str, Any],
     *,
@@ -2305,10 +2606,10 @@ def download_event_dataset(
         "reference_grid_fingerprint": target_grid_fingerprint(reference_grid),
         "reference_grid": target_grid_to_jsonable(reference_grid),
         "pixel_alignment_policy": (
-            "All Sentinel-2 COMBINED stacks for this AOI must have exactly "
-            "the same CRS, affine transform, width and height. Existing "
-            "packages are validated and, when enabled, reprojected to the "
-            "frozen AOI reference grid using nearest-neighbour resampling."
+            "All Sentinel-2 COMBINED stacks for this AOI use the frozen grid. "
+            "When Sentinel-1 pairing is enabled, VV/VH packages are also written "
+            "to exactly the same CRS, affine transform, width and height so the "
+            "same [row, column] addresses the same target-grid ground cell."
         ),
         "grid_alignment": final_alignment,
         "downloads": results,
@@ -2367,6 +2668,10 @@ def build_event_dataset(
     minimum_aoi_coverage: float = DEFAULT_MINIMUM_AOI_COVERAGE,
     aoi_edge_buffer_meters: float = DEFAULT_AOI_EDGE_BUFFER_METERS,
     multi_tile_coverage_target: float = DEFAULT_MULTI_TILE_COVERAGE_TARGET,
+    include_sentinel1: bool = False,
+    sentinel1_search_days: int = 12,
+    sentinel1_coverage_target: float = 98.0,
+    sentinel1_minimum_packaged_coverage: float = 95.0,
     threads: int = 4,
     overwrite: bool = False,
     verbose: bool = True,
@@ -2405,6 +2710,24 @@ def build_event_dataset(
         keep_work_dir=keep_work_dir,
         repair_misaligned_existing=repair_misaligned_existing,
     )
+
+    if include_sentinel1:
+        sentinel1_pairs = download_event_sentinel1_pairs(
+            plan,
+            events_output_dir=events_output_dir,
+            work_dir=work_dir,
+            search_days=int(sentinel1_search_days),
+            coverage_target=float(sentinel1_coverage_target),
+            minimum_packaged_coverage=float(
+                sentinel1_minimum_packaged_coverage
+            ),
+            threads=threads,
+            overwrite=overwrite,
+            verbose=verbose,
+            keep_work_dir=keep_work_dir,
+        )
+        download_result["sentinel1_pairs"] = sentinel1_pairs
+
     return {"status": "completed", **download_result}
 
 
@@ -2686,6 +3009,10 @@ def build_event_batch(
     minimum_aoi_coverage: float = DEFAULT_MINIMUM_AOI_COVERAGE,
     aoi_edge_buffer_meters: float = DEFAULT_AOI_EDGE_BUFFER_METERS,
     multi_tile_coverage_target: float = DEFAULT_MULTI_TILE_COVERAGE_TARGET,
+    include_sentinel1: bool = False,
+    sentinel1_search_days: int = 12,
+    sentinel1_coverage_target: float = 98.0,
+    sentinel1_minimum_packaged_coverage: float = 95.0,
     threads: int = 4,
     overwrite: bool = False,
     verbose: bool = True,
@@ -2734,6 +3061,12 @@ def build_event_batch(
                 str(row["aoi_code"]),
                 allow_legacy_event_root=allow_legacy,
             )
+            if complete and include_sentinel1:
+                complete = _aoi_sentinel1_pairs_complete(
+                    events_output_dir,
+                    event_code,
+                    str(row["aoi_code"]),
+                )
             if complete:
                 skipped.append({**row, "skip_reason": "already_complete"})
             else:
@@ -2771,6 +3104,13 @@ def build_event_batch(
     print(f"AOI edge buffer:         {aoi_edge_buffer_meters:.0f} m")
     print(f"Multi-tile union target: >= {multi_tile_coverage_target:.1f}% of AOI")
     print("Raw products/date:       minimum L2A tile set + matching L1C B10 per tile")
+    print(f"Sentinel-1 pairing:      {'enabled' if include_sentinel1 else 'disabled'}")
+    if include_sentinel1:
+        print(
+            "S1 selection:            closest date +/-"
+            f"{sentinel1_search_days} d | same pass only | "
+            f">={sentinel1_coverage_target:.1f}% union coverage"
+        )
     print(
         "Pixel grid/date:         frozen per AOI; exact CRS/transform/shape match "
         f"({DEFAULT_TARGET_RESOLUTION_M:.0f} m)"
@@ -2835,6 +3175,12 @@ def build_event_batch(
                     minimum_aoi_coverage=minimum_aoi_coverage,
                     aoi_edge_buffer_meters=aoi_edge_buffer_meters,
                     multi_tile_coverage_target=multi_tile_coverage_target,
+                    include_sentinel1=include_sentinel1,
+                    sentinel1_search_days=sentinel1_search_days,
+                    sentinel1_coverage_target=sentinel1_coverage_target,
+                    sentinel1_minimum_packaged_coverage=(
+                        sentinel1_minimum_packaged_coverage
+                    ),
                     threads=threads,
                     overwrite=overwrite,
                     verbose=verbose,
@@ -2907,6 +3253,7 @@ __all__ = [
     "resolve_event_json",
     "load_emsr_event",
     "plan_event_dataset",
+    "download_event_sentinel1_pairs",
     "download_event_dataset",
     "build_event_dataset",
     "discover_event_inputs",

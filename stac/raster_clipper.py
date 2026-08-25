@@ -163,6 +163,7 @@ def clip_geotiff_to_bbox(
     output_path: str | Path | None = None,
     overwrite: bool = False,
     delete_source: bool = True,
+    target_grid: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Clip a GeoTIFF to an EPSG:4326 bbox.
@@ -196,6 +197,95 @@ def clip_geotiff_to_bbox(
         }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # For cross-sensor alignment (Sentinel-1 -> Sentinel-2), reproject the
+    # original Sentinel-1 measurement directly onto the exact external grid.
+    # This avoids the older two-step GCP -> EPSG:4326 -> target-grid warp.
+    if target_grid is not None:
+        try:
+            dst_crs = rasterio.crs.CRS.from_user_input(target_grid["crs"])
+            raw_transform = target_grid["transform"]
+            dst_transform = (
+                raw_transform
+                if isinstance(raw_transform, rasterio.Affine)
+                else rasterio.Affine(*[float(v) for v in raw_transform][:6])
+            )
+            dst_width = int(target_grid["width"])
+            dst_height = int(target_grid["height"])
+            if dst_width <= 0 or dst_height <= 0:
+                raise ValueError("target_grid width/height must be positive")
+
+            with rasterio.open(input_path) as src:
+                gcps, gcp_crs = src.gcps
+                if src.crs is None and (not gcps or gcp_crs is None):
+                    raise RasterClipError(
+                        f"Raster has neither CRS nor usable GCPs: {input_path}"
+                    )
+
+                dtype = src.dtypes[0]
+                dst_nodata = src.nodata if src.nodata is not None else 0
+                profile = src.profile.copy()
+                profile.pop("gcps", None)
+                profile.pop("gcp_crs", None)
+                profile.update(
+                    driver="GTiff",
+                    crs=dst_crs,
+                    transform=dst_transform,
+                    width=dst_width,
+                    height=dst_height,
+                    count=src.count,
+                    dtype=dtype,
+                    nodata=dst_nodata,
+                    compress="deflate",
+                    tiled=bool(dst_width >= 16 and dst_height >= 16),
+                    BIGTIFF="IF_SAFER",
+                )
+                if profile["tiled"]:
+                    profile["blockxsize"] = 256
+                    profile["blockysize"] = 256
+                else:
+                    profile.pop("blockxsize", None)
+                    profile.pop("blockysize", None)
+
+                with rasterio.open(output_path, "w", **profile) as dst:
+                    for band_index in range(1, src.count + 1):
+                        kwargs = dict(
+                            source=rasterio.band(src, band_index),
+                            destination=rasterio.band(dst, band_index),
+                            dst_crs=dst_crs,
+                            dst_transform=dst_transform,
+                            dst_nodata=dst_nodata,
+                            resampling=Resampling.nearest,
+                        )
+                        if src.crs is not None:
+                            kwargs.update(
+                                src_crs=src.crs,
+                                src_transform=src.transform,
+                                src_nodata=src.nodata,
+                            )
+                        else:
+                            kwargs.update(
+                                src_crs=gcp_crs,
+                                gcps=gcps,
+                                src_nodata=src.nodata,
+                            )
+                        reproject(**kwargs)
+
+            source_deleted = False
+            if delete_source and output_path.exists():
+                input_path.unlink()
+                source_deleted = True
+            return {
+                "status": "clipped",
+                "input_path": str(input_path),
+                "output_path": str(output_path),
+                "source_deleted": source_deleted,
+                "aligned_to_target_grid": True,
+            }
+        except Exception as exc:
+            raise RasterClipError(
+                f"Failed to project {input_path} directly to target grid: {exc}"
+            ) from exc
 
     memory_file = None
 
@@ -293,6 +383,7 @@ def clip_one_conversion_result(
     bbox: list[float],
     overwrite: bool,
     delete_source: bool,
+    target_grid: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Determine/perform the clip outcome for one conversion result. Pure
@@ -340,6 +431,7 @@ def clip_one_conversion_result(
             bbox=bbox,
             overwrite=overwrite,
             delete_source=delete_source,
+            target_grid=target_grid,
         )
 
         clip_result.update(
@@ -369,6 +461,7 @@ def clip_conversion_results_to_bbox(
     delete_source: bool = True,
     verbose: bool = False,
     max_workers: int = 1,
+    target_grid: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Clip converted GeoTIFF files from conversion_results.
@@ -400,6 +493,7 @@ def clip_conversion_results_to_bbox(
                 bbox=bbox,
                 overwrite=overwrite,
                 delete_source=delete_source,
+                target_grid=target_grid,
             )
             clip_results.append(clip_result)
 
@@ -414,6 +508,7 @@ def clip_conversion_results_to_bbox(
                     bbox,
                     overwrite,
                     delete_source,
+                    target_grid,
                 )
                 for result in conversion_results
             ]

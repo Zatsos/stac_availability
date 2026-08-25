@@ -1236,6 +1236,9 @@ def download_available_assets_from_s3(
     preferred_l2a_item_id: str | None = None,
     preferred_l2a_item_ids: list[str] | None = None,
     sentinel2_target_grid: dict[str, Any] | None = None,
+    sentinel1_target_grid: dict[str, Any] | None = None,
+    cleanup_sentinel1_sources: bool = False,
+    sentinel1_minimum_valid_coverage_percent: float | None = None,
 ) -> dict[str, Any]:
     """
     Search STAC, build an S3 download manifest, convert raster products,
@@ -1343,6 +1346,9 @@ def download_available_assets_from_s3(
             "clip_to_bbox": clip_to_bbox,
             "delete_full_raster_after_clip": delete_full_raster_after_clip,
             "package": package_bands,
+            "sentinel1_target_grid_supplied": sentinel1_target_grid is not None,
+            "cleanup_sentinel1_sources": bool(cleanup_sentinel1_sources),
+            "sentinel1_minimum_valid_coverage_percent": sentinel1_minimum_valid_coverage_percent,
         },
         "counts": {
             "raw_items": len(raw_items),
@@ -1585,12 +1591,24 @@ def download_available_assets_from_s3(
 
         for package_date in _dates_from_manifest(result):
             try:
+                current_product_dirs = _product_dirs_from_manifest(
+                    result,
+                    collection="sentinel-1-grd",
+                    date=package_date,
+                )
                 package_result = package_sentinel1_grd_date(
                     input_dir=output_dir,
                     date=package_date,
                     output_dir=package_output_dir,
-                    add_valid_data_mask=True,
+                    add_valid_data_mask=False,
                     overwrite=overwrite,
+                    target_grid=sentinel1_target_grid,
+                    product_dirs=current_product_dirs or None,
+                    polarizations=("VV", "VH"),
+                    cleanup_source=cleanup_sentinel1_sources,
+                    minimum_valid_coverage_percent=(
+                        sentinel1_minimum_valid_coverage_percent
+                    ),
                 )
                 package_results.append(package_result)
             except Exception as exc:
@@ -1624,6 +1642,10 @@ def download_available_assets_from_s3(
             ),
             "failed_packages": sum(
                 row.get("failed", 0)
+                for row in package_results
+            ),
+            "source_product_dirs_deleted": sum(
+                int(row.get("deleted_source_product_dir_count", 0) or 0)
                 for row in package_results
             ),
         }

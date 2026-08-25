@@ -3,17 +3,24 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from itertools import combinations
 
 import numpy as np
 import rasterio
-from datetime import date as date_type
+from datetime import date as date_type, timedelta
 from typing import Any, Callable, Sequence
 
 from stac.service import (
     download_available_assets_from_s3,
     get_available_assets_by_date,
 )
+from stac.client import search_stac_items
 from stac.local_inventory import print_local_stac_report
+from stac.sentinel2_packager import (
+    build_target_grid,
+    normalize_target_grid,
+    target_grid_fingerprint,
+)
 
 
 BBox = Sequence[float]
@@ -258,6 +265,10 @@ def _run_download(
     preferred_l2a_item_ids: Sequence[str] | None = None,
     single_largest_item: bool = False,
     sentinel2_target_grid: dict[str, Any] | None = None,
+    selected_item_ids: Sequence[str] | None = None,
+    sentinel1_target_grid: dict[str, Any] | None = None,
+    cleanup_sentinel1_sources: bool = False,
+    sentinel1_minimum_valid_coverage_percent: float | None = None,
 ) -> dict[str, Any]:
     normalized_bbox = _normalize_bbox(bbox)
     normalized_date = _normalize_date(date)
@@ -292,6 +303,16 @@ def _run_download(
         ),
         single_largest_item=single_largest_item,
         sentinel2_target_grid=sentinel2_target_grid,
+        selected_item_ids=(
+            [str(value) for value in selected_item_ids]
+            if selected_item_ids is not None
+            else None
+        ),
+        sentinel1_target_grid=sentinel1_target_grid,
+        cleanup_sentinel1_sources=cleanup_sentinel1_sources,
+        sentinel1_minimum_valid_coverage_percent=(
+            sentinel1_minimum_valid_coverage_percent
+        ),
     )
 
     _print_result_summary(label, result)
@@ -4689,6 +4710,638 @@ def compare_event_sentinel2_dates(
     return result
 
 
+def _target_grid_from_raster(path: str | Path) -> dict[str, Any]:
+    """Read an exact target grid from a georeferenced raster."""
+    raster_path = Path(path).expanduser().resolve()
+    if not raster_path.is_file():
+        raise FileNotFoundError(f"Reference raster not found: {raster_path}")
+
+    with rasterio.open(raster_path) as src:
+        if src.crs is None:
+            raise ValueError(f"Reference raster has no CRS: {raster_path}")
+        return normalize_target_grid(
+            {
+                "crs": src.crs,
+                "transform": src.transform,
+                "width": int(src.width),
+                "height": int(src.height),
+                "resolution_m": abs(float(src.transform.a)),
+            }
+        )
+
+
+def _s1_item_geometry(item: dict[str, Any]):
+    """Return one valid EPSG:4326 Shapely geometry for a Sentinel-1 item."""
+    try:
+        from shapely.geometry import box as shapely_box, shape as shapely_shape
+    except ImportError as exc:
+        raise RuntimeError(
+            "Sentinel-1 spatial coverage selection requires shapely. "
+            "Install it in the notebook kernel with `%pip install shapely pyproj`."
+        ) from exc
+
+    geometry = item.get("geometry")
+    result = None
+    if isinstance(geometry, dict):
+        try:
+            result = shapely_shape(geometry)
+        except Exception:
+            result = None
+
+    if result is None or result.is_empty:
+        raw_bbox = item.get("bbox")
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4:
+            try:
+                result = shapely_box(
+                    float(raw_bbox[0]),
+                    float(raw_bbox[1]),
+                    float(raw_bbox[2]),
+                    float(raw_bbox[3]),
+                )
+            except (TypeError, ValueError):
+                result = None
+
+    if result is None or result.is_empty:
+        return None
+    if not result.is_valid:
+        try:
+            result = result.buffer(0)
+        except Exception:
+            return None
+    return result if not result.is_empty else None
+
+
+def _s1_item_has_vv_vh(item: dict[str, Any]) -> bool:
+    """Reject a candidate only when STAC explicitly says VV/VH are unavailable."""
+    properties = item.get("properties", {}) or {}
+    raw = (
+        properties.get("sar:polarizations")
+        or properties.get("s1:polarizations")
+        or properties.get("polarizations")
+    )
+    if isinstance(raw, str):
+        polarizations = {
+            token.upper()
+            for token in re.split(r"[\s,;/]+", raw)
+            if token
+        }
+        return {"VV", "VH"}.issubset(polarizations)
+    if isinstance(raw, (list, tuple, set)):
+        polarizations = {str(token).upper() for token in raw}
+        return {"VV", "VH"}.issubset(polarizations)
+
+    # If the STAC polarization extension is absent, keep the candidate. The
+    # S3 manifest filter and packager still enforce the required VV/VH files.
+    return True
+
+
+def _s1_item_datetime(item: dict[str, Any]) -> str:
+    properties = item.get("properties", {}) or {}
+    for key in ("datetime", "start_datetime", "end_datetime"):
+        value = properties.get(key)
+        if value:
+            return str(value)
+    return ""
+
+
+def _s1_pass_key(item: dict[str, Any]) -> tuple[str, str, str]:
+    """Group adjacent GRD slices from one acquisition pass."""
+    properties = item.get("properties", {}) or {}
+    item_id = str(item.get("id") or "")
+    parts = item_id.split("_")
+
+    platform = str(
+        properties.get("platform")
+        or (parts[0] if parts else "UNKNOWN")
+        or "UNKNOWN"
+    ).upper()
+    orbit_state = str(
+        properties.get("sat:orbit_state")
+        or properties.get("orbit_state")
+        or "UNKNOWN"
+    ).upper()
+
+    orbit_token = None
+    for key in (
+        "sat:relative_orbit",
+        "s1:relative_orbit",
+        "relative_orbit",
+        "relativeOrbitNumber",
+        "sat:absolute_orbit",
+        "absolute_orbit",
+        "orbitNumber",
+    ):
+        value = properties.get(key)
+        if value is not None and str(value).strip():
+            orbit_token = str(value).strip()
+            break
+
+    # CDSE COG item IDs include absolute orbit at position 6. This fallback is
+    # important when the STAC orbit extension is absent: adjacent slices from
+    # the same pass share this value, while unrelated same-day passes do not.
+    if orbit_token is None and len(parts) > 6 and parts[6].isdigit():
+        orbit_token = parts[6]
+
+    return platform, orbit_state, orbit_token or "UNKNOWN"
+
+
+def _s1_target_polygon_from_grid(target_grid: dict[str, Any]):
+    """Return the exact outer footprint of a raster target grid."""
+    try:
+        from shapely.geometry import Polygon
+    except ImportError as exc:
+        raise RuntimeError(
+            "Sentinel-1 spatial coverage selection requires shapely."
+        ) from exc
+
+    grid = normalize_target_grid(target_grid)
+    transform = grid["transform"]
+    width = int(grid["width"])
+    height = int(grid["height"])
+    corners = [
+        transform * (0, 0),
+        transform * (width, 0),
+        transform * (width, height),
+        transform * (0, height),
+    ]
+    return Polygon(corners)
+
+
+def _project_s1_geometry_to_target(geometry, target_crs):
+    try:
+        from pyproj import Transformer
+        from shapely.ops import transform as shapely_transform
+    except ImportError as exc:
+        raise RuntimeError(
+            "Sentinel-1 spatial coverage selection requires pyproj and shapely. "
+            "Install them with `%pip install shapely pyproj`."
+        ) from exc
+
+    transformer = Transformer.from_crs(
+        "EPSG:4326",
+        target_crs,
+        always_xy=True,
+    )
+    return shapely_transform(transformer.transform, geometry)
+
+
+def _s1_aoi_polygon_in_target_crs(
+    bbox: BBox,
+    target_crs,
+):
+    """Project the requested EPSG:4326 AOI rectangle into the target CRS."""
+    try:
+        from shapely.geometry import box as shapely_box
+    except ImportError as exc:
+        raise RuntimeError(
+            "Sentinel-1 spatial coverage selection requires shapely."
+        ) from exc
+
+    normalized_bbox = _normalize_bbox(bbox)
+    return _project_s1_geometry_to_target(
+        shapely_box(*normalized_bbox),
+        target_crs,
+    )
+
+
+def _coverage_percent_for_s1_items(
+    items: Sequence[dict[str, Any]],
+    target_polygon,
+    target_crs,
+) -> float:
+    """Return AOI/grid coverage of the union of the supplied S1 footprints."""
+    try:
+        from shapely.ops import unary_union
+    except ImportError as exc:
+        raise RuntimeError(
+            "Sentinel-1 coverage selection requires shapely."
+        ) from exc
+
+    pieces = []
+    for item in items:
+        geometry = _s1_item_geometry(item)
+        if geometry is None:
+            continue
+        projected = _project_s1_geometry_to_target(geometry, target_crs)
+        intersection = projected.intersection(target_polygon)
+        if not intersection.is_empty:
+            pieces.append(intersection)
+
+    if not pieces or target_polygon.area <= 0:
+        return 0.0
+
+    covered = unary_union(pieces).intersection(target_polygon)
+    return max(
+        0.0,
+        min(
+            100.0,
+            100.0 * float(covered.area) / float(target_polygon.area),
+        ),
+    )
+
+
+def _choose_minimal_s1_scene_set(
+    items: Sequence[dict[str, Any]],
+    *,
+    target_polygon,
+    target_crs,
+    coverage_target: float,
+    exact_combination_limit: int = 12,
+) -> dict[str, Any]:
+    """Choose the fewest same-pass GRD scenes needed to cover the grid."""
+    candidates = [item for item in items if _s1_item_has_vv_vh(item)]
+    candidates = [
+        item
+        for item in candidates
+        if _coverage_percent_for_s1_items(
+            [item], target_polygon, target_crs
+        ) > 0.0
+    ]
+    if not candidates:
+        return {
+            "items": [],
+            "coverage_percent": 0.0,
+            "coverage_target_met": False,
+            "selection_algorithm": "none",
+            "combination_count_evaluated": 0,
+        }
+
+    candidates = sorted(
+        candidates,
+        key=lambda item: (
+            _s1_item_datetime(item),
+            str(item.get("id") or ""),
+        ),
+    )
+
+    best_unmet_items: list[dict[str, Any]] = []
+    best_unmet_coverage = 0.0
+    evaluated = 0
+
+    if len(candidates) <= int(exact_combination_limit):
+        for subset_size in range(1, len(candidates) + 1):
+            qualifying: list[tuple[float, list[dict[str, Any]]]] = []
+            for subset in combinations(candidates, subset_size):
+                evaluated += 1
+                coverage = _coverage_percent_for_s1_items(
+                    subset,
+                    target_polygon,
+                    target_crs,
+                )
+                if coverage > best_unmet_coverage:
+                    best_unmet_items = list(subset)
+                    best_unmet_coverage = coverage
+                if coverage + 1e-9 >= coverage_target:
+                    qualifying.append((coverage, list(subset)))
+
+            if qualifying:
+                qualifying.sort(
+                    key=lambda row: (
+                        -row[0],
+                        tuple(
+                            str(item.get("id") or "")
+                            for item in row[1]
+                        ),
+                    )
+                )
+                coverage, selected = qualifying[0]
+                return {
+                    "items": selected,
+                    "coverage_percent": coverage,
+                    "coverage_target_met": True,
+                    "selection_algorithm": "exact_minimum_set",
+                    "combination_count_evaluated": evaluated,
+                }
+    else:
+        remaining = list(candidates)
+        selected: list[dict[str, Any]] = []
+        current_coverage = 0.0
+        while remaining:
+            scored = []
+            for item in remaining:
+                evaluated += 1
+                coverage = _coverage_percent_for_s1_items(
+                    [*selected, item],
+                    target_polygon,
+                    target_crs,
+                )
+                scored.append(
+                    (
+                        coverage - current_coverage,
+                        coverage,
+                        str(item.get("id") or ""),
+                        item,
+                    )
+                )
+            scored.sort(key=lambda row: (-row[0], -row[1], row[2]))
+            gain, current_coverage, _, chosen = scored[0]
+            if gain <= 1e-9:
+                break
+            selected.append(chosen)
+            remaining.remove(chosen)
+            if current_coverage + 1e-9 >= coverage_target:
+                return {
+                    "items": selected,
+                    "coverage_percent": current_coverage,
+                    "coverage_target_met": True,
+                    "selection_algorithm": "greedy_large_candidate_fallback",
+                    "combination_count_evaluated": evaluated,
+                }
+        best_unmet_items = selected
+        best_unmet_coverage = current_coverage
+
+    return {
+        "items": best_unmet_items,
+        "coverage_percent": best_unmet_coverage,
+        "coverage_target_met": False,
+        "selection_algorithm": (
+            "exact_minimum_set"
+            if len(candidates) <= int(exact_combination_limit)
+            else "greedy_large_candidate_fallback"
+        ),
+        "combination_count_evaluated": evaluated,
+    }
+
+
+def _evaluate_s1_date_coverage(
+    items: Sequence[dict[str, Any]],
+    *,
+    target_grid: dict[str, Any],
+    coverage_target: float,
+    bbox: BBox | None = None,
+) -> dict[str, Any]:
+    """Find the best internally consistent acquisition pass for one S1 date."""
+    grid = normalize_target_grid(target_grid)
+    target_crs = rasterio.crs.CRS.from_user_input(grid["crs"])
+    target_polygon = (
+        _s1_aoi_polygon_in_target_crs(bbox, target_crs)
+        if bbox is not None
+        else _s1_target_polygon_from_grid(grid)
+    )
+
+    pass_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for item in items:
+        pass_groups.setdefault(_s1_pass_key(item), []).append(item)
+
+    evaluations: list[dict[str, Any]] = []
+    for pass_key, group in pass_groups.items():
+        chosen = _choose_minimal_s1_scene_set(
+            group,
+            target_polygon=target_polygon,
+            target_crs=target_crs,
+            coverage_target=float(coverage_target),
+        )
+        evaluations.append(
+            {
+                "pass_key": pass_key,
+                "items": chosen["items"],
+                "coverage_percent": chosen["coverage_percent"],
+                "coverage_target_met": chosen["coverage_target_met"],
+                "candidate_scene_count": len(group),
+                "selection_algorithm": chosen["selection_algorithm"],
+                "combination_count_evaluated": chosen[
+                    "combination_count_evaluated"
+                ],
+            }
+        )
+
+    if not evaluations:
+        return {
+            "items": [],
+            "coverage_percent": 0.0,
+            "coverage_target_met": False,
+            "pass_key": None,
+            "candidate_scene_count": 0,
+            "selection_algorithm": "none",
+            "combination_count_evaluated": 0,
+        }
+
+    # Do not mix ascending/descending or different orbit passes simply because
+    # they share the same calendar date. A pass must cover the grid on its own.
+    qualifying = [row for row in evaluations if row["coverage_target_met"]]
+    pool = qualifying or evaluations
+    pool.sort(
+        key=lambda row: (
+            len(row["items"]) if qualifying else 0,
+            -float(row["coverage_percent"]),
+            str(row["pass_key"]),
+        )
+    )
+    return pool[0]
+
+
+def select_sentinel1_items_for_date(
+    bbox: BBox,
+    date: DateValue,
+    *,
+    target_grid: dict[str, Any] | None = None,
+    target_resolution_m: float = 10.0,
+    coverage_target: float = 98.0,
+    limit: int = 100,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """
+    Select the minimum same-pass Sentinel-1 GRD scene set for one exact date.
+
+    No cloud logic is applied. Selection is based on real STAC footprint union
+    against the exact output raster grid. Different acquisition passes are
+    never combined to manufacture spatial coverage.
+    """
+    normalized_bbox = _normalize_bbox(bbox)
+    normalized_date = _normalize_date(date)
+    target_pct = float(coverage_target)
+    if not 0.0 < target_pct <= 100.0:
+        raise ValueError("coverage_target must be in (0, 100].")
+
+    if target_grid is None:
+        grid = build_target_grid(
+            normalized_bbox,
+            resolution_m=float(target_resolution_m),
+        )
+    else:
+        grid = normalize_target_grid(target_grid)
+
+    items = search_stac_items(
+        bbox=normalized_bbox,
+        start_date=normalized_date,
+        end_date=normalized_date,
+        collections=["sentinel-1-grd"],
+        limit=int(limit),
+        verbose=verbose,
+    )
+    if not items:
+        raise FileNotFoundError(
+            f"No Sentinel-1 GRD items were found on {normalized_date} "
+            f"for bbox {normalized_bbox}."
+        )
+
+    evaluated = _evaluate_s1_date_coverage(
+        items,
+        target_grid=grid,
+        coverage_target=target_pct,
+        bbox=normalized_bbox,
+    )
+    item_ids = [str(item.get("id") or "") for item in evaluated["items"]]
+    pass_key = evaluated.get("pass_key")
+
+    result = {
+        "date": normalized_date,
+        "coverage_target_percent": target_pct,
+        "coverage_percent": float(evaluated["coverage_percent"]),
+        "coverage_target_met": bool(evaluated["coverage_target_met"]),
+        "selected_scene_count": len(item_ids),
+        "selected_item_ids": item_ids,
+        "candidate_scene_count": int(evaluated.get("candidate_scene_count", 0)),
+        "selection_algorithm": evaluated.get("selection_algorithm"),
+        "combination_count_evaluated": int(
+            evaluated.get("combination_count_evaluated", 0)
+        ),
+        "pass": {
+            "platform": pass_key[0] if pass_key else None,
+            "orbit_state": pass_key[1] if pass_key else None,
+            "orbit": pass_key[2] if pass_key else None,
+        },
+        "target_grid_fingerprint": target_grid_fingerprint(grid),
+        "target_grid": grid,
+    }
+
+    if verbose:
+        print(
+            f"Sentinel-1 {normalized_date}: {result['coverage_percent']:.2f}% "
+            f"coverage using {len(item_ids)} scene(s) | "
+            f"pass={result['pass']['orbit_state']}/{result['pass']['orbit']}"
+        )
+        for item_id in item_ids:
+            print(f"  - {item_id}")
+
+    if not result["coverage_target_met"] or not item_ids:
+        raise FileNotFoundError(
+            f"No single Sentinel-1 GRD acquisition pass on {normalized_date} "
+            f"covered at least {target_pct:.2f}% of the target grid. "
+            f"Best pass reached {result['coverage_percent']:.2f}%."
+        )
+
+    return result
+
+
+def _closest_sentinel1_date(
+    bbox: BBox,
+    target_date: DateValue,
+    *,
+    target_grid: dict[str, Any],
+    search_days: int = 12,
+    coverage_target: float = 98.0,
+    limit: int = 100,
+    verbose: bool = False,
+) -> tuple[str, int, list[str], dict[str, Any]]:
+    """Find the closest S1 date/pass that independently covers the target grid."""
+    normalized_bbox = _normalize_bbox(bbox)
+    normalized_target = _normalize_date(target_date)
+    target = date_type.fromisoformat(normalized_target)
+    radius = int(search_days)
+    if radius < 0:
+        raise ValueError("search_days must be >= 0.")
+
+    target_pct = float(coverage_target)
+    if not 0.0 < target_pct <= 100.0:
+        raise ValueError("coverage_target must be in (0, 100].")
+
+    start = (target - timedelta(days=radius)).isoformat()
+    end = (target + timedelta(days=radius)).isoformat()
+    raw_items = search_stac_items(
+        bbox=normalized_bbox,
+        start_date=start,
+        end_date=end,
+        collections=["sentinel-1-grd"],
+        limit=int(limit),
+        verbose=verbose,
+    )
+    if not raw_items:
+        raise FileNotFoundError(
+            f"No Sentinel-1 GRD items were found within +/-{radius} days of "
+            f"{normalized_target} for bbox {normalized_bbox}."
+        )
+
+    by_date: dict[str, list[dict[str, Any]]] = {}
+    for item in raw_items:
+        value = _s1_item_datetime(item)[:10]
+        try:
+            date_type.fromisoformat(value)
+        except ValueError:
+            continue
+        by_date.setdefault(value, []).append(item)
+
+    def date_key(value: str) -> tuple[int, int, str]:
+        candidate = date_type.fromisoformat(value)
+        delta = (candidate - target).days
+        # Same distance: prefer the earlier/pre-target acquisition.
+        return abs(delta), 0 if delta <= 0 else 1, value
+
+    diagnostics: list[dict[str, Any]] = []
+    for candidate_date in sorted(by_date, key=date_key):
+        evaluated = _evaluate_s1_date_coverage(
+            by_date[candidate_date],
+            target_grid=target_grid,
+            coverage_target=target_pct,
+            bbox=normalized_bbox,
+        )
+        delta = (date_type.fromisoformat(candidate_date) - target).days
+        item_ids = [str(item.get("id") or "") for item in evaluated["items"]]
+        pass_key = evaluated.get("pass_key")
+        row = {
+            "date": candidate_date,
+            "delta_days": delta,
+            "coverage_percent": float(evaluated["coverage_percent"]),
+            "coverage_target_met": bool(evaluated["coverage_target_met"]),
+            "selected_scene_count": len(item_ids),
+            "selected_item_ids": item_ids,
+            "selection_algorithm": evaluated.get("selection_algorithm"),
+            "pass": {
+                "platform": pass_key[0] if pass_key else None,
+                "orbit_state": pass_key[1] if pass_key else None,
+                "orbit": pass_key[2] if pass_key else None,
+            },
+        }
+        diagnostics.append(row)
+
+        if verbose:
+            relation = (
+                "same day"
+                if delta == 0
+                else f"{abs(delta)} day(s) {'after' if delta > 0 else 'before'}"
+            )
+            print(
+                f"  S1 candidate {candidate_date} ({relation}): "
+                f"{row['coverage_percent']:.2f}% coverage using "
+                f"{row['selected_scene_count']} scene(s) | "
+                f"pass={row['pass']['orbit_state']}/{row['pass']['orbit']}"
+            )
+
+        if row["coverage_target_met"] and item_ids:
+            return candidate_date, delta, item_ids, {
+                "coverage_target_percent": target_pct,
+                "selected": row,
+                "candidates_checked": diagnostics,
+            }
+
+    best = max(
+        diagnostics,
+        key=lambda row: row["coverage_percent"],
+        default=None,
+    )
+    best_text = (
+        f" Best available pass reached only {best['coverage_percent']:.2f}% "
+        f"on {best['date']}."
+        if best is not None
+        else ""
+    )
+    raise FileNotFoundError(
+        f"No Sentinel-1 GRD acquisition pass within +/-{radius} days of "
+        f"{normalized_target} covered at least {target_pct:.2f}% of the exact "
+        f"target grid.{best_text}"
+    )
+
+
 def get_s1(
     bbox: BBox,
     date: DateValue,
@@ -4702,24 +5355,32 @@ def get_s1(
     overwrite: bool = False,
     dry_run: bool = False,
     verbose: bool = True,
+    target_grid: dict[str, Any] | None = None,
+    target_resolution_m: float = 10.0,
+    selected_item_ids: Sequence[str] | None = None,
+    smart_coverage_selection: bool = True,
+    coverage_target: float = 98.0,
+    cleanup_sources: bool = True,
+    minimum_valid_coverage_percent: float | None = None,
+    limit: int = 100,
 ) -> dict[str, Any]:
     """
-    Download Sentinel-1 data.
+    Download Sentinel-1 data with optional S2-style spatial scene selection.
 
-    mission:
-        "GRD" or "SLC"
+    For packaged GRD, the default behavior is now dataset-oriented:
+      - create the same deterministic 10 m bbox grid used by Sentinel-2;
+      - inspect real S1 STAC footprints;
+      - keep one acquisition pass only;
+      - select the minimum number of adjacent scenes whose footprint union
+        reaches ``coverage_target`` (98% by default);
+      - download only those item IDs;
+      - mosaic VV/VH into ONE two-band TIFF on the exact target grid.
 
-    assets:
-        None/"ALL" or a list/string containing VV, VH, HH, HV.
+    No cloud filtering is applied to Sentinel-1.
 
-    package:
-        None selects the recommended default:
-          GRD -> True
-          SLC -> False
-
-        Current project packaging supports Sentinel-1 GRD only.
-        With package=False, files remain in the normal collection/date/product
-        folder structure produced by the existing downloader.
+    Set ``smart_coverage_selection=False`` to retain the older behavior of
+    downloading every matching item for the requested date, or provide
+    ``selected_item_ids`` explicitly.
     """
     mission_key, collection = _normalize_choice(
         mission,
@@ -4734,12 +5395,58 @@ def get_s1(
         label=f"Sentinel-1 {mission_key}",
     )
 
-    return _run_download(
+    if mission_key != "GRD" and target_grid is not None:
+        raise ValueError("target_grid is only supported for Sentinel-1 GRD.")
+    if mission_key != "GRD" and selected_item_ids is not None:
+        raise ValueError(
+            "selected_item_ids are currently only supported by the smart "
+            "Sentinel-1 GRD package workflow."
+        )
+
+    normalized_bbox = _normalize_bbox(bbox)
+    normalized_date = _normalize_date(date)
+
+    effective_grid = target_grid
+    effective_ids = (
+        [str(value) for value in selected_item_ids]
+        if selected_item_ids is not None
+        else None
+    )
+    coverage_selection: dict[str, Any] | None = None
+    effective_assets = assets
+
+    if mission_key == "GRD" and package_enabled:
+        if not clip:
+            raise ValueError("Sentinel-1 GRD package mode requires clip=True.")
+
+        if effective_grid is None:
+            effective_grid = build_target_grid(
+                normalized_bbox,
+                resolution_m=float(target_resolution_m),
+            )
+        else:
+            effective_grid = normalize_target_grid(effective_grid)
+
+        if effective_assets is None:
+            effective_assets = ["VV", "VH"]
+
+        if effective_ids is None and smart_coverage_selection:
+            coverage_selection = select_sentinel1_items_for_date(
+                normalized_bbox,
+                normalized_date,
+                target_grid=effective_grid,
+                coverage_target=float(coverage_target),
+                limit=int(limit),
+                verbose=verbose,
+            )
+            effective_ids = list(coverage_selection["selected_item_ids"])
+
+    result = _run_download(
         label=f"Sentinel-1 {mission_key}",
-        bbox=bbox,
-        date=date,
+        bbox=normalized_bbox,
+        date=normalized_date,
         collection=collection,
-        assets=assets,
+        assets=effective_assets,
         output_dir=output_dir,
         clip=clip,
         package=package_enabled,
@@ -4747,7 +5454,184 @@ def get_s1(
         overwrite=overwrite,
         dry_run=dry_run,
         verbose=verbose,
+        selected_item_ids=effective_ids,
+        sentinel1_target_grid=(
+            effective_grid
+            if mission_key == "GRD" and package_enabled
+            else None
+        ),
+        cleanup_sentinel1_sources=(
+            bool(cleanup_sources)
+            and mission_key == "GRD"
+            and package_enabled
+        ),
+        sentinel1_minimum_valid_coverage_percent=(
+            minimum_valid_coverage_percent
+            if mission_key == "GRD" and package_enabled
+            else None
+        ),
     )
+
+    if coverage_selection is not None:
+        result["sentinel1_coverage_selection"] = coverage_selection
+    if effective_ids is not None:
+        result["selected_sentinel1_item_ids"] = effective_ids
+    if effective_grid is not None and mission_key == "GRD" and package_enabled:
+        result["sentinel1_target_grid_fingerprint"] = target_grid_fingerprint(
+            effective_grid
+        )
+
+    return result
+
+
+def _sentinel1_package_tif_from_result(result: dict[str, Any]) -> Path | None:
+    for date_result in result.get("package_results", []):
+        for package_result in date_result.get("packages", []):
+            value = package_result.get("output_tif")
+            if value:
+                return Path(str(value)).expanduser().resolve()
+    return None
+
+
+def get_s1_for_s2(
+    bbox: BBox,
+    s2_date: DateValue,
+    *,
+    s2_stack: str | Path | None = None,
+    s2_root_dir: str | Path = "output/downloads",
+    search_days: int = 12,
+    coverage_target: float = 98.0,
+    minimum_packaged_coverage: float = 95.0,
+    output_dir: str = "output/downloads",
+    threads: int = 4,
+    overwrite: bool = False,
+    dry_run: bool = False,
+    verbose: bool = True,
+    cleanup_sources: bool = True,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """
+    Build a Sentinel-1 GRD package pixel-aligned to an existing Sentinel-2 stack.
+
+    The closest usable S1 date within ``search_days`` is selected. A usable
+    date must contain one internally consistent acquisition pass whose minimum
+    scene union reaches ``coverage_target``. The resulting VV/VH package is
+    then written on the exact CRS, affine transform, width and height of the
+    Sentinel-2 stack.
+    """
+    normalized_bbox = _normalize_bbox(bbox)
+    normalized_s2_date = _normalize_date(s2_date)
+
+    if s2_stack is None:
+        reference_stack = find_sentinel2_stack(
+            root_dir=s2_root_dir,
+            date_hint=normalized_s2_date,
+        )
+    else:
+        reference_stack = Path(s2_stack).expanduser().resolve()
+        if not reference_stack.is_file():
+            raise FileNotFoundError(
+                f"Sentinel-2 reference stack not found: {reference_stack}"
+            )
+
+    target_grid = _target_grid_from_raster(reference_stack)
+    s1_date, delta_days, selected_item_ids, coverage_selection = (
+        _closest_sentinel1_date(
+            normalized_bbox,
+            normalized_s2_date,
+            target_grid=target_grid,
+            search_days=int(search_days),
+            coverage_target=float(coverage_target),
+            limit=int(limit),
+            verbose=verbose,
+        )
+    )
+
+    if verbose:
+        relation = (
+            "same day"
+            if delta_days == 0
+            else f"{abs(delta_days)} day(s) {'after' if delta_days > 0 else 'before'}"
+        )
+        print(f"Sentinel-2 reference: {reference_stack}")
+        print(f"Sentinel-2 date:      {normalized_s2_date}")
+        print(f"Selected S1 date:     {s1_date} ({relation})")
+        print(
+            f"Selected S1 scenes:   {len(selected_item_ids)} | "
+            f"footprint union "
+            f"{coverage_selection['selected']['coverage_percent']:.2f}%"
+        )
+        print(
+            "Target grid:          "
+            f"{target_grid['width']}x{target_grid['height']} | "
+            f"{target_grid['resolution_m']:.3f} m | {target_grid['crs']}"
+        )
+
+    result = get_s1(
+        normalized_bbox,
+        s1_date,
+        mission="GRD",
+        assets=["VV", "VH"],
+        package=True,
+        output_dir=output_dir,
+        clip=True,
+        threads=threads,
+        overwrite=overwrite,
+        dry_run=dry_run,
+        verbose=verbose,
+        target_grid=target_grid,
+        selected_item_ids=selected_item_ids,
+        smart_coverage_selection=False,
+        cleanup_sources=cleanup_sources,
+        minimum_valid_coverage_percent=float(minimum_packaged_coverage),
+        limit=limit,
+    )
+
+    failed_dates = int(result.get("package_counts", {}).get("failed_dates", 0) or 0)
+    failed_packages = int(
+        result.get("package_counts", {}).get("failed_packages", 0) or 0
+    )
+    if not dry_run and (failed_dates or failed_packages):
+        raise RuntimeError(
+            "Sentinel-1 download completed but packaging failed: "
+            f"{result.get('package_results', [])}"
+        )
+
+    package_tif = _sentinel1_package_tif_from_result(result)
+    alignment_verified: bool | None = None
+
+    if not dry_run:
+        if package_tif is None or not package_tif.is_file():
+            raise RuntimeError(
+                "Sentinel-1 package was not produced after the paired download."
+            )
+
+        with rasterio.open(reference_stack) as s2_src, rasterio.open(package_tif) as s1_src:
+            alignment_verified = bool(
+                s1_src.crs == s2_src.crs
+                and s1_src.transform == s2_src.transform
+                and s1_src.width == s2_src.width
+                and s1_src.height == s2_src.height
+            )
+        if not alignment_verified:
+            raise RuntimeError(
+                "Sentinel-1 package was created but failed exact Sentinel-2 "
+                "grid verification."
+            )
+        if verbose:
+            print("Pixel-grid verification: EXACT MATCH")
+
+    result["sentinel2_reference_stack"] = str(reference_stack)
+    result["sentinel2_reference_date"] = normalized_s2_date
+    result["selected_sentinel1_date"] = s1_date
+    result["sentinel1_date_delta_days"] = delta_days
+    result["sentinel1_coverage_selection"] = coverage_selection
+    result["selected_sentinel1_item_ids"] = selected_item_ids
+    result["sentinel1_coverage_target_percent"] = float(coverage_target)
+    result["sentinel1_package_tif"] = str(package_tif) if package_tif else None
+    result["pixel_grid_alignment_verified"] = alignment_verified
+    result["shared_target_grid_fingerprint"] = target_grid_fingerprint(target_grid)
+    return result
 
 
 def get_s2(
@@ -4938,6 +5822,21 @@ def get_all(
 
     results: dict[str, dict[str, Any]] = {}
 
+    # When get_all() is packaging both GRD and COMBINED data, explicitly hand
+    # both missions the same deterministic grid. This guarantees that the
+    # resulting S1 and S2 rasters address the same ground cell at [row, col].
+    shared_s1_s2_grid: dict[str, Any] | None = None
+    if (
+        str(s1_mission).strip().upper() == "GRD"
+        and str(s2_mission).strip().upper() in {"COMBINED", "VIRTUAL"}
+        and package is not False
+        and clip
+    ):
+        shared_s1_s2_grid = build_target_grid(
+            normalized_bbox,
+            resolution_m=10.0,
+        )
+
     calls: list[tuple[str, Callable[[], dict[str, Any]]]] = [
         (
             "sentinel_1",
@@ -4953,6 +5852,7 @@ def get_all(
                 overwrite=overwrite,
                 dry_run=dry_run,
                 verbose=verbose,
+                target_grid=shared_s1_s2_grid,
             ),
         ),
         (
@@ -4969,6 +5869,7 @@ def get_all(
                 overwrite=overwrite,
                 dry_run=dry_run,
                 verbose=verbose,
+                target_grid=shared_s1_s2_grid,
             ),
         ),
         (
@@ -5043,7 +5944,9 @@ __all__ = [
     "compare_event_sentinel2_dates",
     "search_available_dates",
     "check_downloaded",
+    "select_sentinel1_items_for_date",
     "get_s1",
+    "get_s1_for_s2",
     "get_s2",
     "get_s3",
     "get_all",

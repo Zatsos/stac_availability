@@ -240,22 +240,36 @@ _S2_NATIVE_BY_RES = {
 }
 
 
-def should_keep_sentinel_1_object(key: str) -> bool:
-    lowered = normalize_key_for_filtering(key)
+def _sentinel1_measurement_polarization(key: str) -> str | None:
+    """Extract VV/VH/HH/HV from a Sentinel-1 measurement filename."""
+    if "/measurement/" not in normalize_key_for_filtering(key):
+        return None
+    match = re.search(r"-(vv|vh|hh|hv)-", Path(key).name, flags=re.IGNORECASE)
+    return match.group(1).upper() if match else None
 
+
+def should_keep_sentinel_1_object(
+    key: str,
+    requested_assets: set[str] | None = None,
+) -> bool:
+    """
+    Keep only Sentinel-1 measurement rasters needed by the active workflow.
+
+    Annotation/calibration/noise XML and manifest.safe are intentionally not
+    downloaded for the compact VV/VH package.  If calibrated sigma0/gamma0
+    products are required later, those metadata files must be restored.
+    """
+    lowered = normalize_key_for_filtering(key)
     if is_preview_or_browser_file(key):
         return False
-
-    if "/measurement/" in lowered and lowered.endswith((".tif", ".tiff")):
-        return True
-
-    if lowered.endswith("/manifest.safe") or lowered.endswith("manifest.safe"):
-        return True
-
-    if "/annotation/" in lowered and lowered.endswith(".xml"):
-        return True
-
-    return False
+    if "/measurement/" not in lowered or not lowered.endswith((".tif", ".tiff")):
+        return False
+    polarization = _sentinel1_measurement_polarization(key)
+    if polarization is None:
+        return False
+    if requested_assets is not None and polarization not in requested_assets:
+        return False
+    return True
 
 def shorten_sentinel1_file_name(file_name: str) -> str:
     """
@@ -576,7 +590,10 @@ def should_keep_s3_object(
     collection = collection.lower()
 
     if collection.startswith("sentinel-1"):
-        return should_keep_sentinel_1_object(key)
+        return should_keep_sentinel_1_object(
+            key=key,
+            requested_assets=requested_assets,
+        )
 
     if collection.startswith("sentinel-2"):
         return should_keep_sentinel_2_object(

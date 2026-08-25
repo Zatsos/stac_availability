@@ -1,16 +1,22 @@
 from __future__ import annotations
 
-import argparse
-import json
 import re
+import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import rasterio
+from rasterio.warp import Resampling, reproject
+
+from stac.sentinel2_packager import (
+    normalize_target_grid,
+    target_grid_fingerprint,
+)
 
 
-POLARIZATION_ORDER = ("VV", "VH", "HH", "HV")
+DEFAULT_POLARIZATIONS = ("VV", "VH")
+S1_NODATA = 0
 
 
 class Sentinel1PackagingError(RuntimeError):
@@ -21,33 +27,21 @@ def resolve_sentinel1_date_dir(
     input_dir: str | Path,
     date: str,
 ) -> Path:
-    """
-    Resolve the Sentinel-1 GRD date folder.
-
-    Supported inputs:
-        output/downloads
-        output/downloads/sentinel-1-grd
-        output/downloads/sentinel-1-grd/YYYY-MM-DD
-    """
     input_path = Path(input_dir)
-
     if input_path.name == date:
         date_dir = input_path
     elif input_path.name.lower() == "sentinel-1-grd":
         date_dir = input_path / date
     else:
         date_dir = input_path / "sentinel-1-grd" / date
-
     if not date_dir.exists():
         raise Sentinel1PackagingError(
             f"Could not find Sentinel-1 GRD date folder: {date_dir}"
         )
-
     return date_dir
 
 
 def sentinel1_product_dirs(date_dir: Path) -> list[Path]:
-    """Return direct Sentinel-1 product folders under one date."""
     return sorted(
         [path for path in date_dir.iterdir() if path.is_dir()],
         key=lambda path: path.name.lower(),
@@ -55,33 +49,15 @@ def sentinel1_product_dirs(date_dir: Path) -> list[Path]:
 
 
 def extract_polarization(path: Path) -> str | None:
-    """
-    Extract VV, VH, HH, or HV from a clipped measurement filename.
-
-    Examples:
-        s1a-iw-grd-vv_clipped.tiff -> VV
-        s1c-iw-grd-vh_clipped.tiff -> VH
-    """
     match = re.search(
         r"-(vv|vh|hh|hv)(?:_clipped)?$",
         path.stem,
         flags=re.IGNORECASE,
     )
-
-    if match is None:
-        return None
-
-    return match.group(1).upper()
+    return match.group(1).upper() if match else None
 
 
 def find_clipped_measurements(product_dir: Path) -> dict[str, Path]:
-    """
-    Find clipped Sentinel-1 measurement rasters inside one product folder.
-
-    One GRD product should normally contain at most one raster per
-    polarization. Duplicate polarization files are rejected rather than
-    silently combined.
-    """
     candidates = sorted(
         [
             path
@@ -93,431 +69,433 @@ def find_clipped_measurements(product_dir: Path) -> dict[str, Path]:
         ],
         key=lambda path: str(path).lower(),
     )
-
     measurements: dict[str, Path] = {}
-
     for path in candidates:
-        polarization = extract_polarization(path)
-
-        if polarization is None:
+        pol = extract_polarization(path)
+        if pol is None:
             continue
-
-        if polarization in measurements:
+        if pol in measurements:
             raise Sentinel1PackagingError(
-                "Found more than one clipped measurement raster for "
-                f"polarization {polarization} in {product_dir}: "
-                f"{measurements[polarization]} and {path}"
+                f"Found duplicate clipped {pol} rasters in {product_dir}: "
+                f"{measurements[pol]} and {path}"
             )
-
-        measurements[polarization] = path
-
+        measurements[pol] = path
     return measurements
 
 
-def transforms_match(
-    first: rasterio.Affine,
-    second: rasterio.Affine,
-    tolerance: float = 1e-9,
-) -> bool:
-    """Compare two affine transforms without resampling."""
-    return bool(
-        np.allclose(
-            tuple(first)[:6],
-            tuple(second)[:6],
-            rtol=0.0,
-            atol=tolerance,
-        )
-    )
+def _normalize_product_dirs(
+    date_dir: Path,
+    product_dirs: Sequence[str | Path] | None,
+) -> list[Path]:
+    if product_dirs is None:
+        return sentinel1_product_dirs(date_dir)
+    output: list[Path] = []
+    seen: set[Path] = set()
+    for value in product_dirs:
+        path = Path(value).resolve()
+        if not path.is_dir():
+            continue
+        if path not in seen:
+            output.append(path)
+            seen.add(path)
+    return sorted(output, key=lambda path: path.name.lower())
 
 
-def source_valid_mask(
-    src: rasterio.io.DatasetReader,
-    array: np.ndarray,
-) -> np.ndarray:
-    """
-    Build a valid-data mask for one Sentinel-1 polarization.
-
-    Uses the raster mask and explicit NoData value when available.
-    When neither is available, value 0 is treated as background/NoData,
-    which is the normal border value for these GRD measurement rasters.
-    """
-    valid = src.read_masks(1) > 0
-
-    if np.issubdtype(array.dtype, np.floating):
-        valid &= np.isfinite(array)
-
-    if src.nodata is not None:
-        valid &= array != src.nodata
-    else:
-        valid &= array != 0
-
-    return valid
-
-
-def output_base_name(
-    date: str,
-    product_dir: Path,
-) -> str:
-    """
-    Build a readable output name.
-
-    Example:
-        S1_IW_GRD_00 -> S1_GRD_20260302_00_stack.tif
-    """
-    match = re.search(r"_(\d+)$", product_dir.name)
-    product_index = match.group(1) if match else product_dir.name
-
-    return (
-        f"S1_GRD_"
-        f"{date.replace('-', '')}_"
-        f"{product_index}_stack"
-    )
-
-
-def package_sentinel1_grd_product(
-    product_dir: str | Path,
-    date: str,
-    output_dir: str | Path = "output/packages",
-    add_valid_data_mask: bool = True,
-    overwrite: bool = False,
-) -> dict[str, Any]:
-    """
-    Package all available polarizations from one Sentinel-1 GRD product.
-
-    No resampling or reprojection is performed. Every available polarization
-    must already have the same CRS, transform, width, height, and dtype.
-    """
-    product_dir = Path(product_dir)
-    measurements = find_clipped_measurements(product_dir)
-
-    if not measurements:
-        raise Sentinel1PackagingError(
-            f"No clipped Sentinel-1 measurement rasters found in {product_dir}"
-        )
-
-    available_polarizations = [
-        polarization
-        for polarization in POLARIZATION_ORDER
-        if polarization in measurements
-    ]
-    missing_polarizations = [
-        polarization
-        for polarization in POLARIZATION_ORDER
-        if polarization not in measurements
-    ]
-
-    output_root = (
-        Path(output_dir)
-        / "sentinel-1-grd"
-        / date
-        / product_dir.name
-    )
-    base_name = output_base_name(date=date, product_dir=product_dir)
-    output_tif = output_root / f"{base_name}.tif"
-    output_json = output_root / f"{base_name}_metadata.json"
-
-    if output_tif.exists() and output_json.exists() and not overwrite:
-        return {
-            "status": "skipped_existing",
-            "product_dir": str(product_dir),
-            "output_tif": str(output_tif),
-            "output_metadata": str(output_json),
-            "polarizations": available_polarizations,
-            "missing_polarizations": missing_polarizations,
-            "band_count": len(available_polarizations) + int(add_valid_data_mask),
-        }
-
-    arrays: list[np.ndarray] = []
-    band_records: list[dict[str, Any]] = []
-    valid_data_mask: np.ndarray | None = None
-
-    reference_crs = None
-    reference_transform = None
-    reference_width = None
-    reference_height = None
-    reference_dtype = None
-    reference_profile: dict[str, Any] | None = None
-
-    for polarization in available_polarizations:
-        source_path = measurements[polarization]
-
-        with rasterio.open(source_path) as src:
-            if src.count != 1:
-                raise Sentinel1PackagingError(
-                    f"Expected one raster band in {source_path}, found {src.count}"
-                )
-
-            if src.crs is None:
-                raise Sentinel1PackagingError(
-                    f"Packaged raster has no CRS: {source_path}"
-                )
-
-            array = src.read(1)
-            dtype = np.dtype(src.dtypes[0])
-
-            if reference_profile is None:
-                reference_crs = src.crs
-                reference_transform = src.transform
-                reference_width = src.width
-                reference_height = src.height
-                reference_dtype = dtype
-                reference_profile = src.profile.copy()
-                valid_data_mask = np.ones(
-                    (src.height, src.width),
-                    dtype=bool,
-                )
-            else:
-                if src.crs != reference_crs:
-                    raise Sentinel1PackagingError(
-                        f"CRS mismatch in {product_dir}: "
-                        f"{source_path} has {src.crs}, expected {reference_crs}"
-                    )
-
-                if src.width != reference_width or src.height != reference_height:
-                    raise Sentinel1PackagingError(
-                        f"Grid size mismatch in {product_dir}: "
-                        f"{source_path} is {src.width}x{src.height}, expected "
-                        f"{reference_width}x{reference_height}"
-                    )
-
-                if not transforms_match(src.transform, reference_transform):
-                    raise Sentinel1PackagingError(
-                        f"Grid transform mismatch in {product_dir}: {source_path}. "
-                        "No resampling was performed."
-                    )
-
-                if dtype != reference_dtype:
-                    raise Sentinel1PackagingError(
-                        f"Data type mismatch in {product_dir}: "
-                        f"{source_path} is {dtype}, expected {reference_dtype}"
-                    )
-
-            arrays.append(array)
-            valid_data_mask &= source_valid_mask(src, array)
-
-            band_records.append(
-                {
-                    "index": len(arrays),
-                    "name": polarization,
-                    "source_file": str(source_path),
-                    "resampling": "none",
-                }
+def _reference_grid_from_source(source_path: Path) -> dict[str, Any]:
+    with rasterio.open(source_path) as src:
+        if src.crs is None:
+            raise Sentinel1PackagingError(
+                f"Clipped Sentinel-1 raster has no CRS: {source_path}"
             )
-
-    if reference_profile is None or valid_data_mask is None:
-        raise Sentinel1PackagingError(
-            f"Could not establish a reference raster for {product_dir}"
-        )
-
-    band_names = available_polarizations.copy()
-
-    if add_valid_data_mask:
-        arrays.append(valid_data_mask.astype(reference_dtype))
-        band_names.append("VALID_DATA_MASK")
-        band_records.append(
+        return normalize_target_grid(
             {
-                "index": len(arrays),
-                "name": "VALID_DATA_MASK",
-                "source_file": None,
-                "resampling": "derived",
-                "description": (
-                    "1 where every packaged polarization has valid data; "
-                    "0 where one or more packaged polarizations are invalid."
-                ),
+                "crs": src.crs,
+                "transform": src.transform,
+                "width": src.width,
+                "height": src.height,
+                "resolution_m": abs(float(src.transform.a)),
             }
         )
 
-    output_root.mkdir(parents=True, exist_ok=True)
 
-    profile = reference_profile.copy()
-    profile.pop("blockxsize", None)
-    profile.pop("blockysize", None)
+def _validate_integer_dtype(source_path: Path) -> np.dtype:
+    with rasterio.open(source_path) as src:
+        dtype = np.dtype(src.dtypes[0])
+    if not np.issubdtype(dtype, np.integer):
+        raise Sentinel1PackagingError(
+            f"Expected integer Sentinel-1 GRD measurements, got {dtype} in {source_path}."
+        )
+    return dtype
 
-    use_tiling = bool(reference_width >= 16 and reference_height >= 16)
 
-    profile.update(
-        driver="GTiff",
-        count=len(arrays),
-        dtype=np.dtype(reference_dtype).name,
-        compress="deflate",
-        tiled=use_tiling,
-        BIGTIFF="IF_SAFER",
+def _reproject_source(
+    source_path: Path,
+    target_grid: dict[str, Any],
+    dtype: np.dtype,
+) -> np.ndarray:
+    destination = np.zeros(
+        (target_grid["height"], target_grid["width"]),
+        dtype=dtype,
+    )
+    with rasterio.open(source_path) as src:
+        if src.crs is None:
+            raise Sentinel1PackagingError(
+                f"Clipped Sentinel-1 raster has no CRS: {source_path}"
+            )
+        source_dtype = np.dtype(src.dtypes[0])
+        if source_dtype != dtype:
+            raise Sentinel1PackagingError(
+                f"Sentinel-1 source dtype mismatch: {source_path} is {source_dtype}, expected {dtype}."
+            )
+
+        # The cross-sensor clip path already writes directly onto the S2 grid.
+        # If it is exact, read the values as-is and avoid a second resampling.
+        if (
+            src.crs == target_grid["crs"]
+            and src.transform == target_grid["transform"]
+            and src.width == target_grid["width"]
+            and src.height == target_grid["height"]
+        ):
+            return src.read(1).astype(dtype, copy=False)
+
+        src_nodata = src.nodata if src.nodata is not None else S1_NODATA
+        reproject(
+            source=rasterio.band(src, 1),
+            destination=destination,
+            src_transform=src.transform,
+            src_crs=src.crs,
+            src_nodata=src_nodata,
+            dst_transform=target_grid["transform"],
+            dst_crs=target_grid["crs"],
+            dst_nodata=S1_NODATA,
+            resampling=Resampling.nearest,
+        )
+    return destination
+
+
+def _mosaic_polarization(
+    source_paths: Sequence[Path],
+    target_grid: dict[str, Any],
+    dtype: np.dtype,
+) -> tuple[np.ndarray, int]:
+    mosaic = np.zeros(
+        (target_grid["height"], target_grid["width"]),
+        dtype=dtype,
+    )
+    valid = np.zeros(mosaic.shape, dtype=bool)
+    sources_used = 0
+    for source_path in source_paths:
+        projected = _reproject_source(source_path, target_grid, dtype)
+        projected_valid = projected != S1_NODATA
+        fill = projected_valid & ~valid
+        if fill.any():
+            mosaic[fill] = projected[fill]
+            valid[fill] = True
+            sources_used += 1
+    return mosaic, sources_used
+
+
+def _common_valid_coverage_percent(vv: np.ndarray, vh: np.ndarray) -> float:
+    """Return the target-grid percentage where both VV and VH are valid."""
+    if vv.shape != vh.shape or vv.size == 0:
+        return 0.0
+    valid = (vv != S1_NODATA) & (vh != S1_NODATA)
+    return 100.0 * float(valid.sum()) / float(valid.size)
+
+
+def _dataset_common_valid_coverage_percent(
+    src: rasterio.io.DatasetReader,
+) -> float:
+    """Measure VV/VH common valid coverage blockwise for an existing package."""
+    if src.count < 2 or src.width <= 0 or src.height <= 0:
+        return 0.0
+
+    valid_count = 0
+    total_count = int(src.width) * int(src.height)
+    for _, window in src.block_windows(1):
+        vv = src.read(1, window=window)
+        vh = src.read(2, window=window)
+        valid_count += int(((vv != S1_NODATA) & (vh != S1_NODATA)).sum())
+
+    return (
+        100.0 * float(valid_count) / float(total_count)
+        if total_count
+        else 0.0
     )
 
-    if use_tiling:
-        profile.update(
-            blockxsize=256,
-            blockysize=256,
-        )
 
-    with rasterio.open(output_tif, "w", **profile) as dst:
-        for index, array in enumerate(arrays, start=1):
-            dst.write(array.astype(reference_dtype, copy=False), index)
-            dst.set_band_description(index, band_names[index - 1])
+def _output_product_folder_name(product_dirs: Sequence[Path]) -> str:
+    if len(product_dirs) == 1:
+        return product_dirs[0].name
+    return f"S1_IW_GRD_MOSAIC_{len(product_dirs):02d}"
 
-        dst.update_tags(
-            collection="sentinel-1-grd",
-            date=date,
-            source_product=product_dir.name,
-            polarizations=",".join(available_polarizations),
-            band_names=",".join(band_names),
-            resampling="none",
-        )
 
-    metadata = {
-        "package_type": "sentinel1_grd_polarization_stack",
-        "collection": "sentinel-1-grd",
-        "date": date,
-        "source_product_dir": str(product_dir),
-        "output_tif": str(output_tif),
-        "crs": str(reference_crs),
-        "width": reference_width,
-        "height": reference_height,
-        "transform": list(reference_transform)[:6],
-        "dtype": np.dtype(reference_dtype).name,
-        "resampling": "none",
-        "available_polarizations": available_polarizations,
-        "missing_polarizations": missing_polarizations,
-        "band_names": band_names,
-        "bands": band_records,
-        "valid_data_mask_rule": (
-            "Intersection of valid pixels across every packaged polarization."
-        ),
-        "notes": [
-            "One output package is created per Sentinel-1 GRD product.",
-            "Only polarizations present in the source acquisition are included.",
-            "VV/VH and HH/HV from different acquisitions are never mixed.",
-            "No resampling or reprojection is performed during packaging.",
-            "Packaging fails if the clipped polarization rasters are not exactly aligned.",
-        ],
-    }
-
-    output_json.write_text(
-        json.dumps(metadata, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-
-    return {
-        "status": "packaged",
-        "product_dir": str(product_dir),
-        "output_tif": str(output_tif),
-        "output_metadata": str(output_json),
-        "polarizations": available_polarizations,
-        "missing_polarizations": missing_polarizations,
-        "band_count": len(band_names),
-        "crs": str(reference_crs),
-        "width": reference_width,
-        "height": reference_height,
-    }
+def _cleanup_product_dirs(product_dirs: Sequence[Path], date_dir: Path) -> list[str]:
+    deleted: list[str] = []
+    for product_dir in product_dirs:
+        try:
+            if product_dir.exists():
+                shutil.rmtree(product_dir)
+                deleted.append(str(product_dir))
+        except OSError:
+            continue
+    try:
+        if date_dir.exists() and not any(date_dir.iterdir()):
+            date_dir.rmdir()
+    except OSError:
+        pass
+    return deleted
 
 
 def package_sentinel1_grd_date(
     input_dir: str | Path,
     date: str,
     output_dir: str | Path = "output/packages",
-    add_valid_data_mask: bool = True,
+    add_valid_data_mask: bool = False,
     overwrite: bool = False,
+    target_grid: dict[str, Any] | None = None,
+    product_dirs: Sequence[str | Path] | None = None,
+    polarizations: Sequence[str] = DEFAULT_POLARIZATIONS,
+    cleanup_source: bool = False,
+    minimum_valid_coverage_percent: float | None = None,
 ) -> dict[str, Any]:
-    """Create one Sentinel-1 GRD package per local product folder for one date."""
-    date_dir = resolve_sentinel1_date_dir(
-        input_dir=input_dir,
-        date=date,
-    )
+    """
+    Build ONE Sentinel-1 GRD package for a date.
 
-    packages: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []
+    When ``target_grid`` is supplied (the intended S1-to-S2 workflow), VV/VH
+    are reprojected directly onto that exact CRS/transform/width/height and
+    mosaicked across all selected Sentinel-1 products.  The final TIFF can
+    therefore be stacked on the matched Sentinel-2 package with exact pixel
+    grid correspondence.
 
-    for product_dir in sentinel1_product_dirs(date_dir):
-        try:
-            package_result = package_sentinel1_grd_product(
-                product_dir=product_dir,
-                date=date,
-                output_dir=output_dir,
-                add_valid_data_mask=add_valid_data_mask,
-                overwrite=overwrite,
-            )
-            packages.append(package_result)
-
-        except Exception as exc:
-            failures.append(
-                {
-                    "status": "failed",
-                    "product_dir": str(product_dir),
-                    "error": str(exc),
-                }
-            )
-
-    if packages and not failures:
-        status = "packaged"
-    elif packages:
-        status = "partial"
-    else:
-        status = "failed"
-
-    return {
-        "status": status,
-        "date": date,
-        "package_count": len(packages),
-        "failed": len(failures),
-        "packages": packages,
-        "failures": failures,
-    }
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Package clipped Sentinel-1 GRD polarizations into one "
-            "multi-band GeoTIFF per product."
+    The final package contains VV and VH only by default.  Source annotation,
+    calibration/noise XMLs and intermediate measurement rasters can be deleted
+    after successful packaging with ``cleanup_source=True``.
+    """
+    if add_valid_data_mask:
+        raise Sentinel1PackagingError(
+            "The compact Sentinel-1 package is VV/VH only; add_valid_data_mask must be False."
         )
+
+    requested_pols = [str(value).upper() for value in polarizations]
+    if requested_pols != ["VV", "VH"]:
+        raise Sentinel1PackagingError(
+            "This compact package currently requires polarizations=['VV', 'VH']."
+        )
+
+    if minimum_valid_coverage_percent is not None:
+        minimum_valid_coverage_percent = float(minimum_valid_coverage_percent)
+        if not 0.0 <= minimum_valid_coverage_percent <= 100.0:
+            raise Sentinel1PackagingError(
+                "minimum_valid_coverage_percent must be between 0 and 100."
+            )
+
+    date_dir = resolve_sentinel1_date_dir(input_dir=input_dir, date=date)
+    selected_product_dirs = _normalize_product_dirs(date_dir, product_dirs)
+    if not selected_product_dirs:
+        raise Sentinel1PackagingError(
+            f"No Sentinel-1 product folders were selected under {date_dir}."
+        )
+
+    sources: dict[str, list[Path]] = {"VV": [], "VH": []}
+    for product_dir in selected_product_dirs:
+        measurements = find_clipped_measurements(product_dir)
+        for pol in requested_pols:
+            path = measurements.get(pol)
+            if path is not None:
+                sources[pol].append(path)
+
+    missing = [pol for pol in requested_pols if not sources[pol]]
+    if missing:
+        raise Sentinel1PackagingError(
+            "Missing required clipped Sentinel-1 polarization(s): " + ", ".join(missing)
+        )
+
+    all_source_paths = [*sources["VV"], *sources["VH"]]
+    dtype = _validate_integer_dtype(all_source_paths[0])
+    for source_path in all_source_paths[1:]:
+        if _validate_integer_dtype(source_path) != dtype:
+            raise Sentinel1PackagingError(
+                "All VV/VH source rasters must use the same integer dtype."
+            )
+
+    explicit_target_grid = target_grid is not None
+    if target_grid is None:
+        target_grid = _reference_grid_from_source(all_source_paths[0])
+    else:
+        target_grid = normalize_target_grid(target_grid)
+
+    vv, vv_sources_used = _mosaic_polarization(
+        sources["VV"], target_grid=target_grid, dtype=dtype
+    )
+    vh, vh_sources_used = _mosaic_polarization(
+        sources["VH"], target_grid=target_grid, dtype=dtype
     )
 
-    parser.add_argument(
-        "--input-dir",
-        default="output/downloads",
-        help="Input root, collection folder, or date folder.",
-    )
+    if not np.any(vv != S1_NODATA):
+        raise Sentinel1PackagingError("VV has no valid pixels on the target grid.")
+    if not np.any(vh != S1_NODATA):
+        raise Sentinel1PackagingError("VH has no valid pixels on the target grid.")
 
-    parser.add_argument(
-        "--date",
-        required=True,
-        help="Date to package in YYYY-MM-DD format.",
-    )
+    valid_coverage_percent = _common_valid_coverage_percent(vv, vh)
+    if (
+        minimum_valid_coverage_percent is not None
+        and valid_coverage_percent + 1e-9 < minimum_valid_coverage_percent
+    ):
+        raise Sentinel1PackagingError(
+            "The mosaicked Sentinel-1 VV/VH package covers only "
+            f"{valid_coverage_percent:.2f}% of the target grid; required at least "
+            f"{minimum_valid_coverage_percent:.2f}%. Source products are retained "
+            "for inspection instead of creating/cleaning an incomplete package."
+        )
 
-    parser.add_argument(
-        "--output-dir",
-        default="output/packages",
-        help="Output root for Sentinel-1 GRD packages.",
-    )
+    package_folder = _output_product_folder_name(selected_product_dirs)
+    output_root = Path(output_dir) / "sentinel-1" / date / package_folder
+    output_tif = output_root / "vv_vh_stacked_clipped.tif"
 
-    parser.add_argument(
-        "--no-valid-data-mask",
-        action="store_true",
-        help="Do not add a derived VALID_DATA_MASK band.",
-    )
+    if output_tif.exists() and not overwrite:
+        with rasterio.open(output_tif) as existing:
+            aligned = (
+                existing.crs == target_grid["crs"]
+                and existing.transform == target_grid["transform"]
+                and existing.width == target_grid["width"]
+                and existing.height == target_grid["height"]
+                and existing.count == 2
+                and existing.descriptions == ("VV", "VH")
+            )
+            existing_coverage = (
+                _dataset_common_valid_coverage_percent(existing)
+                if aligned
+                else 0.0
+            )
+        if not aligned:
+            raise Sentinel1PackagingError(
+                f"Existing package does not match requested target grid: {output_tif}"
+            )
 
-    parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Overwrite existing package outputs.",
-    )
+        if (
+            minimum_valid_coverage_percent is not None
+            and existing_coverage + 1e-9 < minimum_valid_coverage_percent
+        ):
+            # Rebuild stale/partial packages instead of silently accepting them.
+            output_tif.unlink()
+        else:
+            deleted = (
+                _cleanup_product_dirs(selected_product_dirs, date_dir)
+                if cleanup_source
+                else []
+            )
+            return {
+                "status": "skipped_existing",
+                "date": date,
+                "package_count": 1,
+                "failed": 0,
+                "packages": [{
+                    "status": "skipped_existing",
+                    "output_tif": str(output_tif),
+                    "band_names": ["VV", "VH"],
+                    "target_grid_fingerprint": target_grid_fingerprint(target_grid),
+                    "aligned_to_explicit_target_grid": explicit_target_grid,
+                    "source_product_dirs": [str(path) for path in selected_product_dirs],
+                    "source_scene_count": len(selected_product_dirs),
+                    "valid_coverage_percent": existing_coverage,
+                    "minimum_valid_coverage_percent": minimum_valid_coverage_percent,
+                }],
+                "failures": [],
+                "deleted_source_product_dirs": deleted,
+                "deleted_source_product_dir_count": len(deleted),
+            }
 
-    return parser.parse_args()
+    output_root.mkdir(parents=True, exist_ok=True)
+    profile = {
+        "driver": "GTiff",
+        "height": target_grid["height"],
+        "width": target_grid["width"],
+        "count": 2,
+        "dtype": dtype.name,
+        "crs": target_grid["crs"],
+        "transform": target_grid["transform"],
+        "nodata": S1_NODATA,
+        "compress": "deflate",
+        "tiled": bool(target_grid["width"] >= 16 and target_grid["height"] >= 16),
+        "BIGTIFF": "IF_SAFER",
+    }
+    if np.issubdtype(dtype, np.integer):
+        profile["predictor"] = 2
+    if profile["tiled"]:
+        profile["blockxsize"] = 256
+        profile["blockysize"] = 256
 
+    temporary = output_tif.with_suffix(".tmp.tif")
+    temporary.unlink(missing_ok=True)
+    try:
+        with rasterio.open(temporary, "w", **profile) as dst:
+            dst.write(vv, 1)
+            dst.write(vh, 2)
+            dst.set_band_description(1, "VV")
+            dst.set_band_description(2, "VH")
+            dst.update_tags(
+                collection="sentinel-1-grd",
+                date=date,
+                band_names="VV,VH",
+                matched_sentinel2_grid=str(explicit_target_grid).lower(),
+                target_grid_fingerprint=target_grid_fingerprint(target_grid),
+                source_products=",".join(path.name for path in selected_product_dirs),
+                resampling="nearest",
+                package_layout="compact_vv_vh_only",
+                source_scene_count=str(len(selected_product_dirs)),
+                valid_coverage_percent=f"{valid_coverage_percent:.6f}",
+            )
+        temporary.replace(output_tif)
+    finally:
+        temporary.unlink(missing_ok=True)
 
-def main() -> None:
-    args = parse_args()
+    with rasterio.open(output_tif) as check:
+        aligned = (
+            check.crs == target_grid["crs"]
+            and check.transform == target_grid["transform"]
+            and check.width == target_grid["width"]
+            and check.height == target_grid["height"]
+            and check.count == 2
+            and check.descriptions == ("VV", "VH")
+        )
+    if not aligned:
+        output_tif.unlink(missing_ok=True)
+        raise Sentinel1PackagingError(
+            "Post-write verification failed: Sentinel-1 package does not exactly match the target grid."
+        )
 
-    result = package_sentinel1_grd_date(
-        input_dir=args.input_dir,
-        date=args.date,
-        output_dir=args.output_dir,
-        add_valid_data_mask=not args.no_valid_data_mask,
-        overwrite=args.overwrite,
-    )
+    deleted = _cleanup_product_dirs(selected_product_dirs, date_dir) if cleanup_source else []
 
-    print(json.dumps(result, indent=2, ensure_ascii=False))
-
-
-if __name__ == "__main__":
-    main()
+    package = {
+        "status": "packaged",
+        "output_tif": str(output_tif),
+        "band_names": ["VV", "VH"],
+        "dtype": dtype.name,
+        "nodata": S1_NODATA,
+        "crs": str(target_grid["crs"]),
+        "transform": list(target_grid["transform"])[:6],
+        "width": target_grid["width"],
+        "height": target_grid["height"],
+        "resolution_m": target_grid["resolution_m"],
+        "target_grid_fingerprint": target_grid_fingerprint(target_grid),
+        "aligned_to_explicit_target_grid": explicit_target_grid,
+        "source_product_dirs": [str(path) for path in selected_product_dirs],
+        "source_vv_files": [str(path) for path in sources["VV"]],
+        "source_vh_files": [str(path) for path in sources["VH"]],
+        "vv_sources_used": vv_sources_used,
+        "vh_sources_used": vh_sources_used,
+        "source_scene_count": len(selected_product_dirs),
+        "valid_coverage_percent": valid_coverage_percent,
+        "minimum_valid_coverage_percent": minimum_valid_coverage_percent,
+    }
+    return {
+        "status": "packaged",
+        "date": date,
+        "package_count": 1,
+        "failed": 0,
+        "packages": [package],
+        "failures": [],
+        "deleted_source_product_dirs": deleted,
+        "deleted_source_product_dir_count": len(deleted),
+    }
