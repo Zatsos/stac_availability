@@ -293,7 +293,7 @@ def shorten_sentinel1_file_name(file_name: str) -> str:
     suffix = path.suffix
 
     measurement_match = re.match(
-        r"^(s1[a-c]-iw-grd-(vv|vh|hh|hv))-.*-cog$",
+        r"^(s1[a-z0-9]+-[a-z0-9]+-grd-(vv|vh|hh|hv))(?:-.*)?$",
         stem,
         flags=re.IGNORECASE,
     )
@@ -302,7 +302,7 @@ def shorten_sentinel1_file_name(file_name: str) -> str:
         return f"{measurement_match.group(1).lower()}{suffix}"
 
     annotation_match = re.match(
-        r"^(calibration|noise|rfi)-(s1[a-c]-iw-grd-(vv|vh|hh|hv))-.*-cog$",
+        r"^(calibration|noise|rfi)-(s1[a-z0-9]+-[a-z0-9]+-grd-(vv|vh|hh|hv))(?:-.*)?$",
         stem,
         flags=re.IGNORECASE,
     )
@@ -558,19 +558,46 @@ def should_keep_sentinel_2_object(
     return False
 
 
-def should_keep_sentinel_3_object(key: str) -> bool:
-    lowered = normalize_key_for_filtering(key)
+SENTINEL3_OLCI_L1_NTC_COLLECTION = "sentinel-3-olci-1-efr-ntc"
+OLCI_L1_RADIANCE_NC_PATTERN = re.compile(
+    r"^Oa(?:0[1-9]|1[0-9]|2[01])_radiance\.nc$",
+    flags=re.IGNORECASE,
+)
+
+
+def should_keep_sentinel_3_object(collection: str, key: str) -> bool:
+    """Keep only the compact OLCI Level-1 EFR NTC source set.
+
+    Science data:
+        Oa01_radiance.nc ... Oa21_radiance.nc
+
+    Temporary support:
+        geo_coordinates.nc is required to clip/georeference the swath.
+
+    Provenance:
+        xfdumanifest.xml is tiny and retained with the package metadata.
+
+    Everything else is rejected from the FINAL product download, including
+    quality flags, masks, tie grids, instrument/meteo files, uncertainty-only
+    files, and all non-OLCI-L1 Sentinel-3 products. Cloud-aware OLCI selection
+    may fetch qualityFlags.nc + geo_coordinates.nc separately into a temporary
+    directory; those probe files never enter this manifest or the final dataset.
+    """
+    if collection.strip().lower() != SENTINEL3_OLCI_L1_NTC_COLLECTION:
+        return False
 
     if is_preview_or_browser_file(key):
         return False
 
-    if lowered.endswith(".nc"):
+    filename = Path(key).name
+
+    if OLCI_L1_RADIANCE_NC_PATTERN.fullmatch(filename):
         return True
 
-    if lowered.endswith("xfdumanifest.xml"):
+    if filename.lower() == "geo_coordinates.nc":
         return True
 
-    if lowered.endswith("manifest.safe"):
+    if filename.lower() == "xfdumanifest.xml":
         return True
 
     return False
@@ -585,7 +612,7 @@ def should_keep_s3_object(
     """
     Mission-specific S3 object filter.
 
-    requested_assets is only applied for Sentinel-2; S1/S3 are unaffected.
+    requested_assets is applied to Sentinel-1/2. Sentinel-3 uses a fixed compact OLCI L1 source set.
     """
     collection = collection.lower()
 
@@ -603,7 +630,7 @@ def should_keep_s3_object(
         )
 
     if collection.startswith("sentinel-3"):
-        return should_keep_sentinel_3_object(key)
+        return should_keep_sentinel_3_object(collection, key)
 
 
     return False

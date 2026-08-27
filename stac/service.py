@@ -408,15 +408,9 @@ def _is_virtual_sentinel2_request(collections: list[str]) -> bool:
     return normalized == ["sentinel-2"]
 
 _SENTINEL3_PACKAGE_COLLECTIONS = {
-    "sentinel-3-olci-1-efr-nrt",
     "sentinel-3-olci-1-efr-ntc",
-    "sentinel-3-olci-2-lfr-nrt",
-    "sentinel-3-olci-2-lfr-ntc",
-    "sentinel-3-olci-2-wfr-nrt",
-    "sentinel-3-olci-2-wfr-ntc",
-    "sentinel-3-sl-1-rbt-nrt",
-    "sentinel-3-sl-1-rbt-ntc",
 }
+
 
 
 def _is_sentinel3_package_request(collections: list[str]) -> bool:
@@ -1237,8 +1231,10 @@ def download_available_assets_from_s3(
     preferred_l2a_item_ids: list[str] | None = None,
     sentinel2_target_grid: dict[str, Any] | None = None,
     sentinel1_target_grid: dict[str, Any] | None = None,
+    sentinel3_target_grid: dict[str, Any] | None = None,
     cleanup_sentinel1_sources: bool = False,
     sentinel1_minimum_valid_coverage_percent: float | None = None,
+    sentinel3_minimum_valid_coverage_percent: float | None = None,
 ) -> dict[str, Any]:
     """
     Search STAC, build an S3 download manifest, convert raster products,
@@ -1283,8 +1279,8 @@ def download_available_assets_from_s3(
         if not supported_package_request:
             raise ValueError(
                 "--package currently supports sentinel-1-grd, "
-                "the virtual sentinel-2 collection, and supported "
-                "Sentinel-3 OLCI/SLSTR collections."
+                "the virtual sentinel-2 collection, and "
+                "Sentinel-3 OLCI Level-1 EFR NTC."
             )
 
         if not clip_to_bbox:
@@ -1347,8 +1343,10 @@ def download_available_assets_from_s3(
             "delete_full_raster_after_clip": delete_full_raster_after_clip,
             "package": package_bands,
             "sentinel1_target_grid_supplied": sentinel1_target_grid is not None,
+            "sentinel3_target_grid_supplied": sentinel3_target_grid is not None,
             "cleanup_sentinel1_sources": bool(cleanup_sentinel1_sources),
             "sentinel1_minimum_valid_coverage_percent": sentinel1_minimum_valid_coverage_percent,
+            "sentinel3_minimum_valid_coverage_percent": sentinel3_minimum_valid_coverage_percent,
         },
         "counts": {
             "raw_items": len(raw_items),
@@ -1527,7 +1525,7 @@ def download_available_assets_from_s3(
                 bbox=bbox,
                 overwrite=overwrite,
                 delete_source=True,
-                pad_pixels=10,
+                pad_pixels=0,
             )
 
             netcdf_clip_metadata_path = write_netcdf_clip_metadata(
@@ -1547,9 +1545,12 @@ def download_available_assets_from_s3(
                 netcdf_clip_results
             )
 
-            # Sentinel-3 package mode needs clipped NetCDFs temporarily so the
-            # packager can preserve integer quality flags and create ancillary
-            # GeoTIFF stacks. The packager deletes them only after success.
+            # Keep clipped OLCI NetCDFs through package creation. OLCI is a
+            # swath product: the 2-D latitude/longitude arrays in
+            # geo_coordinates_clipped.nc are required to place every radiance
+            # pixel correctly on the final map grid. The Sentinel-3 packager
+            # removes the selected source product folders only after the final
+            # 21-band package passes verification.
             netcdf_geotiff_results = convert_netcdf_clip_results_to_geotiffs(
                 netcdf_clip_results=netcdf_clip_results,
                 overwrite=overwrite,
@@ -1657,16 +1658,32 @@ def download_available_assets_from_s3(
 
         for package_date in _dates_from_manifest(result):
             try:
+                current_product_dirs = _product_dirs_from_manifest(
+                    result,
+                    collection=collection,
+                    date=package_date,
+                )
                 package_result = package_sentinel3_date(
                     input_dir=output_dir,
                     collection=collection,
                     date=package_date,
                     bbox=bbox,
                     output_dir=package_output_dir,
-                    target_resolution_m=None,
+                    target_resolution_m=(
+                        float(sentinel3_target_grid.get("resolution_m", 300.0))
+                        if sentinel3_target_grid is not None
+                        else 300.0
+                    ),
                     target_epsg=None,
+                    target_grid=sentinel3_target_grid,
                     overwrite=overwrite,
                     cleanup_source_netcdfs=True,
+                    cleanup_source_products=True,
+                    product_dirs=current_product_dirs or None,
+                    mosaic_products=True,
+                    minimum_valid_coverage_percent=(
+                        sentinel3_minimum_valid_coverage_percent
+                    ),
                 )
                 package_results.append(package_result)
 

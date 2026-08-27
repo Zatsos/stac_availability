@@ -1563,6 +1563,110 @@ def _selection_record(
     return record
 
 
+
+
+def select_sentinel2_near_date(
+    bbox: BBox,
+    target_date: DateValue,
+    *,
+    search_days: int = 30,
+    max_cloud_cover: float | None = DEFAULT_MAX_CLOUD_COVER,
+    cloud_probability_threshold: float = DEFAULT_CLOUD_PROBABILITY_THRESHOLD,
+    cloud_detail_candidates: int = DEFAULT_CLOUD_DETAIL_CANDIDATES,
+    excellent_aoi_coverage: float = DEFAULT_EXCELLENT_AOI_COVERAGE,
+    preferred_aoi_coverage: float = DEFAULT_PREFERRED_AOI_COVERAGE,
+    minimum_aoi_coverage: float = DEFAULT_MINIMUM_AOI_COVERAGE,
+    aoi_edge_buffer_meters: float = DEFAULT_AOI_EDGE_BUFFER_METERS,
+    coverage_target: float = DEFAULT_MULTI_TILE_COVERAGE_TARGET,
+) -> dict[str, Any]:
+    """Select the closest cloud-aware Sentinel-2 COMBINED acquisition.
+
+    This is the reusable, non-EMSR wrapper around the same selection machinery
+    used by :func:`plan_event_dataset`.  It measures the real AOI footprint
+    union, solves for the minimum distinct-MGRS tile set that reaches
+    ``coverage_target``, evaluates the retained 20 m cloud-probability mask
+    over the requested AOI, and prefers the date closest to ``target_date``.
+
+    Unlike the event planner's historical fallback behavior, this helper is
+    strict about spatial coverage because it is intended to anchor the
+    cross-sensor ``get_ALL`` workflow.  If no checked Sentinel-2 date reaches
+    ``coverage_target``, an :class:`EventDatasetError` is raised instead of
+    silently accepting a smaller footprint.
+    """
+    normalized_bbox = _normalize_bbox(bbox)
+    target = _normalize_date(target_date)
+    radius = int(search_days)
+    if radius < 0:
+        raise ValueError("search_days must be >= 0.")
+    if not 0.0 < float(coverage_target) <= 100.0:
+        raise ValueError("coverage_target must be in (0, 100].")
+
+    search_start = target - timedelta(days=radius)
+    search_end = target + timedelta(days=radius)
+    candidates = _search_combined_candidates(
+        normalized_bbox,
+        search_start,
+        search_end,
+    )
+    selected = _select_best_candidate(
+        candidates,
+        normalized_bbox,
+        target,
+        prefer="nearest",
+        max_cloud_cover=max_cloud_cover,
+        label=f"Sentinel-2 near {target.isoformat()}",
+        cloud_probability_threshold=float(cloud_probability_threshold),
+        cloud_detail_candidates=int(cloud_detail_candidates),
+        excellent_aoi_coverage=float(excellent_aoi_coverage),
+        preferred_aoi_coverage=float(preferred_aoi_coverage),
+        minimum_aoi_coverage=float(minimum_aoi_coverage),
+        aoi_edge_buffer_meters=float(aoi_edge_buffer_meters),
+        multi_tile_coverage_target=float(coverage_target),
+    )
+
+    if not selected.get("coverage_target_met"):
+        achieved = float(selected.get("aoi_coverage_percent") or 0.0)
+        raise EventDatasetError(
+            "No cloud-evaluated Sentinel-2 COMBINED date within +/-"
+            f"{radius} days of {target.isoformat()} reached the required "
+            f"{float(coverage_target):.2f}% AOI union coverage. Best selected "
+            f"candidate reached {achieved:.2f}%."
+        )
+
+    selected_date = selected["date"]
+    delta_days = (selected_date - target).days
+    record = _selection_record(
+        selected,
+        event_date=target,
+        search_start=search_start,
+        search_end=search_end,
+        candidate_count=len(candidates),
+        target_date=target,
+    )
+
+    return {
+        "target_date": target.isoformat(),
+        "selected_date": selected_date.isoformat(),
+        "delta_days": int(delta_days),
+        "selected_l2a_item_id": selected.get("selected_l2a_item_id"),
+        "selected_l2a_item_ids": list(selected.get("selected_l2a_item_ids") or []),
+        "selected_mgrs_tile": selected.get("selected_mgrs_tile"),
+        "selected_mgrs_tiles": list(selected.get("selected_mgrs_tiles") or []),
+        "selected_tile_count": int(selected.get("selected_tile_count") or 0),
+        "coverage_target_percent": float(coverage_target),
+        "coverage_percent": float(selected.get("aoi_coverage_percent") or 0.0),
+        "buffered_coverage_percent": selected.get("buffered_aoi_coverage_percent"),
+        "weighted_cloud_fraction": selected.get("aoi_cloud_fraction"),
+        "max_selected_tile_cloud_fraction": selected.get("max_selected_tile_cloud_fraction"),
+        "all_selected_tiles_pass_cloud_threshold": selected.get(
+            "all_selected_tiles_pass_cloud_threshold"
+        ),
+        "max_cloud_cover_percent": max_cloud_cover,
+        "selection_reason": selected.get("selection_reason"),
+        "product_selection_reason": selected.get("product_selection_reason"),
+        "selection": record,
+    }
+
 def plan_event_dataset(
     event_path: str | Path,
     *,
@@ -3252,6 +3356,7 @@ __all__ = [
     "REFERENCE_GRID_FILENAME",
     "resolve_event_json",
     "load_emsr_event",
+    "select_sentinel2_near_date",
     "plan_event_dataset",
     "download_event_sentinel1_pairs",
     "download_event_dataset",

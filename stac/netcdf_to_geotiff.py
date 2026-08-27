@@ -3,11 +3,14 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 from typing import Any
+import re
 
 import netCDF4
 import numpy as np
 import rasterio
+from rasterio.control import GroundControlPoint
 from rasterio.transform import from_bounds
+from rasterio.warp import Resampling, reproject
 
 
 NODATA_FLOAT32 = -9999.0
@@ -74,6 +77,17 @@ def normalized_stem(path: str | Path) -> str:
 
     return stem
 
+
+
+OLCI_L1_RADIANCE_STEM_PATTERN = re.compile(
+    r"^Oa(?:0[1-9]|1[0-9]|2[01])_radiance$",
+    flags=re.IGNORECASE,
+)
+
+
+def is_olci_l1_radiance_file(path: str | Path) -> bool:
+    """Return True only for Oa01...Oa21 Level-1 radiance NetCDF files."""
+    return bool(OLCI_L1_RADIANCE_STEM_PATTERN.fullmatch(normalized_stem(path)))
 
 def detect_slstr_suffix(path: str | Path) -> str | None:
     """
@@ -227,51 +241,35 @@ def read_lat_lon_arrays(
 
 
 def get_2d_convertible_variables(path: str | Path) -> list[str]:
-    """
-    Return 2D variables that can be written as GeoTIFF bands.
+    """Return only the science variable that should become a GeoTIFF.
 
-    Excludes:
-        - coordinate/geolocation variables
-        - altitude/elevation variables
-        - orphan variables
-        - non-2D variables
+    For OLCI Level-1 radiance files the NetCDF may contain additional 2-D
+    uncertainty variables. The active dataset intentionally keeps only the
+    primary Oa##_radiance variable, so *_unc is never exported.
     """
     path = Path(path)
-
-    excluded_keywords = [
-        "latitude",
-        "longitude",
-        "elevation",
-        "altitude",
-        "orphan",
-    ]
-
-    excluded_exact = {
-        "rows",
-        "columns",
-        "orphan_pixels",
-        "tie_rows",
-        "tie_columns",
-    }
+    expected_name = normalized_stem(path)
+    expected_lower = expected_name.lower()
 
     variables: list[str] = []
 
     with netCDF4.Dataset(path, "r") as dataset:
         for name, variable in dataset.variables.items():
-            lowered = name.lower()
-
-            if lowered in excluded_exact:
-                continue
-
-            if any(keyword in lowered for keyword in excluded_keywords):
-                continue
-
             if len(variable.dimensions) != 2:
                 continue
-
             if variable.shape[0] <= 0 or variable.shape[1] <= 0:
                 continue
 
+            if is_olci_l1_radiance_file(path):
+                if name.lower() == expected_lower:
+                    variables.append(name)
+                continue
+
+            lowered = name.lower()
+            if lowered.endswith("_unc") or "uncertainty" in lowered:
+                continue
+            if any(token in lowered for token in ("latitude", "longitude", "elevation", "altitude", "orphan")):
+                continue
             variables.append(name)
 
     return variables
@@ -477,6 +475,45 @@ def build_output_path(
 
     return output_dir / output_name
 
+def _sample_geolocation_gcps(
+    latitude: np.ndarray,
+    longitude: np.ndarray,
+    *,
+    max_gcps_per_axis: int = 32,
+) -> list[GroundControlPoint]:
+    """Build a bounded GCP mesh from 2-D Sentinel-3 geolocation arrays."""
+    rows, columns = latitude.shape
+    row_step = max(1, int(np.ceil(rows / max_gcps_per_axis)))
+    col_step = max(1, int(np.ceil(columns / max_gcps_per_axis)))
+    row_indices = list(range(0, rows, row_step))
+    col_indices = list(range(0, columns, col_step))
+    if row_indices[-1] != rows - 1:
+        row_indices.append(rows - 1)
+    if col_indices[-1] != columns - 1:
+        col_indices.append(columns - 1)
+
+    gcps: list[GroundControlPoint] = []
+    for row in row_indices:
+        for column in col_indices:
+            lat = float(latitude[row, column])
+            lon = float(longitude[row, column])
+            if not np.isfinite(lat) or not np.isfinite(lon):
+                continue
+            gcps.append(
+                GroundControlPoint(
+                    row=float(row) + 0.5,
+                    col=float(column) + 0.5,
+                    x=lon,
+                    y=lat,
+                )
+            )
+    if len(gcps) < 4:
+        raise NetCDFToGeoTIFFError(
+            f"Not enough valid geolocation control points: {len(gcps)}"
+        )
+    return gcps
+
+
 def write_geotiff(
     output_path: str | Path,
     data: np.ndarray,
@@ -484,13 +521,22 @@ def write_geotiff(
     longitude: np.ndarray,
     overwrite: bool = False,
 ) -> Path:
-    """
-    Write one float32 EPSG:4326 GeoTIFF.
+    """Write a north-up EPSG:4326 GeoTIFF using the true 2-D swath geolocation.
+
+    OLCI pixels do not form a north-up affine grid. The old implementation
+    assigned a single transform from min/max longitude/latitude, which can
+    rotate/shear the image content relative to the real coastline. This
+    implementation performs an actual GCP warp from the 2-D geolocation mesh.
     """
     output_path = Path(output_path)
-
     if output_path.exists() and not overwrite:
-        return output_path
+        try:
+            with rasterio.open(output_path) as existing:
+                if existing.tags().get("sentinel3_geolocation_method") == "2d_lat_lon_gcp_warp":
+                    return output_path
+        except Exception:
+            pass
+        overwrite = True
 
     if data.shape != latitude.shape or data.shape != longitude.shape:
         raise NetCDFToGeoTIFFError(
@@ -498,41 +544,54 @@ def write_geotiff(
             f"lat={latitude.shape}, lon={longitude.shape}"
         )
 
-    data, latitude, longitude = orient_north_up(
-        data=data,
-        latitude=latitude,
-        longitude=longitude,
-    )
+    data_out = np.asarray(data, dtype=np.float32)
+    data_out = np.where(np.isfinite(data_out), data_out, NODATA_FLOAT32).astype(np.float32)
+    gcps = _sample_geolocation_gcps(latitude, longitude)
 
-    west, south, east, north = make_bounds_from_lat_lon(
-        latitude=latitude,
-        longitude=longitude,
-    )
+    # Use the geolocation envelope only to define a north-up DESTINATION
+    # grid.  Crucially, the source array is NOT assigned this affine.  The
+    # source is warped through the sampled GCPs below, so rotation/shear in
+    # the OLCI swath is respected.  Keeping the source row/column count here
+    # provides a compact intermediate raster; the final package is warped
+    # directly from NetCDF onto the exact S2 target grid.
+    valid_geo = np.isfinite(latitude) & np.isfinite(longitude)
+    if not np.any(valid_geo):
+        raise NetCDFToGeoTIFFError("No finite latitude/longitude pixels were found.")
+    west = float(np.nanmin(longitude[valid_geo]))
+    east = float(np.nanmax(longitude[valid_geo]))
+    south = float(np.nanmin(latitude[valid_geo]))
+    north = float(np.nanmax(latitude[valid_geo]))
+    width = int(data_out.shape[1])
+    height = int(data_out.shape[0])
+    if not west < east or not south < north or width <= 0 or height <= 0:
+        raise NetCDFToGeoTIFFError(
+            "Invalid geolocation envelope/output dimensions: "
+            f"bounds=({west}, {south}, {east}, {north}), size={width}x{height}"
+        )
+    transform = from_bounds(west, south, east, north, width=width, height=height)
 
-    transform = from_bounds(
-        west=west,
-        south=south,
-        east=east,
-        north=north,
-        width=data.shape[1],
-        height=data.shape[0],
+    warped = np.full((height, width), NODATA_FLOAT32, dtype=np.float32)
+    reproject(
+        source=data_out,
+        destination=warped,
+        gcps=gcps,
+        src_crs="EPSG:4326",
+        src_nodata=NODATA_FLOAT32,
+        dst_transform=transform,
+        dst_crs="EPSG:4326",
+        dst_nodata=NODATA_FLOAT32,
+        resampling=Resampling.nearest,
+        num_threads=1,
+        warp_mem_limit=64,
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    data_out = np.asarray(data, dtype=np.float32)
-    data_out = np.where(
-        np.isfinite(data_out),
-        data_out,
-        NODATA_FLOAT32,
-    ).astype(np.float32)
-
     with rasterio.open(
         output_path,
         "w",
         driver="GTiff",
-        height=data_out.shape[0],
-        width=data_out.shape[1],
+        height=height,
+        width=width,
         count=1,
         dtype="float32",
         crs="EPSG:4326",
@@ -542,7 +601,11 @@ def write_geotiff(
         tiled=False,
         BIGTIFF="IF_SAFER",
     ) as destination:
-        destination.write(data_out, 1)
+        destination.write(warped, 1)
+        destination.update_tags(
+            sentinel3_geolocation_method="2d_lat_lon_gcp_warp",
+            resampling="nearest",
+        )
 
     return output_path
 
@@ -554,7 +617,7 @@ def convert_netcdf_file_to_geotiffs(
     overwrite: bool = False,
 ) -> list[dict[str, Any]]:
     """
-    Convert one clipped Sentinel-3 NetCDF file to one or more GeoTIFFs.
+    Convert one clipped OLCI L1 radiance NetCDF file to its radiance GeoTIFF.
     """
     input_file = Path(input_file)
     output_dir = Path(output_dir)
@@ -596,6 +659,18 @@ def convert_netcdf_file_to_geotiffs(
 
         if variables is None:
             variables = get_2d_convertible_variables(input_file)
+
+        if is_olci_l1_radiance_file(input_file) and not variables:
+            return [
+                {
+                    "status": "failed",
+                    "input_file": str(input_file),
+                    "error": (
+                        "OLCI L1 radiance NetCDF does not contain its expected "
+                        f"primary variable: {normalized_stem(input_file)}"
+                    ),
+                }
+            ]
 
         results: list[dict[str, Any]] = []
 
@@ -828,7 +903,7 @@ def summarize_results(results: list[dict[str, Any]]) -> dict[str, int]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Convert clipped Sentinel-3 NetCDF files to EPSG:4326 GeoTIFFs."
+        description="Convert clipped OLCI Level-1 radiance NetCDF files to EPSG:4326 GeoTIFFs."
     )
 
     parser.add_argument(

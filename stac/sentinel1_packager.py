@@ -49,12 +49,46 @@ def sentinel1_product_dirs(date_dir: Path) -> list[Path]:
 
 
 def extract_polarization(path: Path) -> str | None:
+    """Extract a polarization token from short or original COG filenames."""
+    stem = re.sub(r"_clipped$", "", path.stem, flags=re.IGNORECASE)
     match = re.search(
-        r"-(vv|vh|hh|hv)(?:_clipped)?$",
-        path.stem,
+        r"(?:^|[-_])(vv|vh|hh|hv)(?=$|[-_])",
+        stem,
         flags=re.IGNORECASE,
     )
     return match.group(1).upper() if match else None
+
+
+def _measurement_candidate_preference(path: Path, polarization: str) -> tuple[int, int, str]:
+    """Rank duplicate clipped GRD measurements from best to worst.
+
+    A project upgraded from the older S1A-C filename logic can contain both:
+
+        s1d-iw-grd-vh-<timestamp>-...-cog_clipped.tiff   # legacy clipped name
+        s1d-iw-grd-vh_clipped.tiff                       # current canonical name
+
+    They represent the same GRD measurement. Prefer the canonical shortened
+    filename instead of failing packaging because both are present. The
+    product directory still represents one Sentinel-1 GRD scene, so only one
+    raster per polarization should be consumed from that directory.
+    """
+    stem = re.sub(r"_clipped$", "", path.stem, flags=re.IGNORECASE)
+    pol = polarization.lower()
+
+    canonical = re.fullmatch(
+        rf"s1[a-z0-9]+-[a-z0-9]+-grd-{pol}",
+        stem,
+        flags=re.IGNORECASE,
+    )
+    if canonical:
+        rank = 0
+    elif "-cog" not in stem.lower():
+        rank = 1
+    else:
+        rank = 2
+
+    # Shorter names are normally the cleaned/canonical representation.
+    return (rank, len(path.name), str(path).lower())
 
 
 def find_clipped_measurements(product_dir: Path) -> dict[str, Path]:
@@ -69,17 +103,21 @@ def find_clipped_measurements(product_dir: Path) -> dict[str, Path]:
         ],
         key=lambda path: str(path).lower(),
     )
-    measurements: dict[str, Path] = {}
+
+    by_polarization: dict[str, list[Path]] = {}
     for path in candidates:
         pol = extract_polarization(path)
         if pol is None:
             continue
-        if pol in measurements:
-            raise Sentinel1PackagingError(
-                f"Found duplicate clipped {pol} rasters in {product_dir}: "
-                f"{measurements[pol]} and {path}"
-            )
-        measurements[pol] = path
+        by_polarization.setdefault(pol, []).append(path)
+
+    measurements: dict[str, Path] = {}
+    for pol, paths in by_polarization.items():
+        measurements[pol] = min(
+            paths,
+            key=lambda path: _measurement_candidate_preference(path, pol),
+        )
+
     return measurements
 
 
@@ -307,8 +345,24 @@ def package_sentinel1_grd_date(
 
     missing = [pol for pol in requested_pols if not sources[pol]]
     if missing:
+        discovered = sorted(
+            str(path)
+            for product_dir in selected_product_dirs
+            for path in product_dir.rglob("*")
+            if path.is_file()
+            and path.suffix.lower() in {".tif", ".tiff"}
+            and path.stem.lower().endswith("_clipped")
+        )
+        detail = (
+            " Clipped TIFFs found: " + "; ".join(discovered)
+            if discovered
+            else " No clipped TIFFs were found in the selected product folders."
+        )
         raise Sentinel1PackagingError(
-            "Missing required clipped Sentinel-1 polarization(s): " + ", ".join(missing)
+            "Missing required clipped Sentinel-1 polarization(s): "
+            + ", ".join(missing)
+            + "."
+            + detail
         )
 
     all_source_paths = [*sources["VV"], *sources["VH"]]

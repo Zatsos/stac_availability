@@ -61,7 +61,7 @@ def build_clipped_output_path(raster_path: str | Path) -> Path:
         stem = sentinel2_match.group(1)
 
     sentinel1_match = re.match(
-        r"^(s1[a-c]-iw-grd-(vv|vh|hh|hv))-.*-cog$",
+        r"^(s1[a-z0-9]+-[a-z0-9]+-grd-(vv|vh|hh|hv))(?:-.*)?$",
         stem,
         flags=re.IGNORECASE,
     )
@@ -449,7 +449,11 @@ def clip_one_conversion_result(
         return {
             "status": "failed",
             "input_path": input_path,
+            "output_path": str(build_clipped_output_path(input_path)),
             "asset_name": result.get("asset_name"),
+            "collection": result.get("collection"),
+            "date": result.get("date"),
+            "item_id": result.get("item_id"),
             "error": str(exc),
         }
 

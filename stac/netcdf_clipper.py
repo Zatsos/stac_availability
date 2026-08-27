@@ -14,8 +14,7 @@ class NetCDFClipError(RuntimeError):
 
 
 SENTINEL3_CLIPPABLE_COLLECTION_PREFIXES = (
-    "sentinel-3-olci",
-    "sentinel-3-sl",
+    "sentinel-3-olci-1-efr",
 )
 
 
@@ -77,14 +76,14 @@ def is_olci_collection(collection: str | None) -> bool:
     """
     Return True if collection is Sentinel-3 OLCI.
     """
-    return normalize_collection(collection).startswith("sentinel-3-olci")
+    return normalize_collection(collection).startswith("sentinel-3-olci-1-efr")
 
 
 def is_slstr_collection(collection: str | None) -> bool:
     """
     Return True if collection is Sentinel-3 SLSTR.
     """
-    return normalize_collection(collection).startswith("sentinel-3-sl")
+    return False
 
 
 def is_already_clipped(path: str | Path) -> bool:
@@ -527,10 +526,8 @@ def clip_olci_product_folder(
     """
     Clip Sentinel-3 OLCI product NetCDF files.
 
-    This supports:
-        OLCI L1 EFR NTC/NRT
-        OLCI L2 LFR NTC/NRT
-        OLCI L2 WFR NTC/NRT
+    Active workflow:
+        OLCI L1 EFR NTC only.
 
     Strategy:
         - Use geo_coordinates.nc latitude/longitude to find row/column window.
@@ -868,15 +865,6 @@ def infer_collection_from_product_dir(product_dir: str | Path) -> str | None:
     if "OL_1_EFR" in product_name:
         return "sentinel-3-olci-1-efr"
 
-    if "OL_2_LFR" in product_name:
-        return "sentinel-3-olci-2-lfr"
-
-    if "OL_2_WFR" in product_name:
-        return "sentinel-3-olci-2-wfr"
-
-    if "SL_1_RBT" in product_name:
-        return "sentinel-3-sl-1-rbt"
-
     return None
 
 
@@ -900,15 +888,6 @@ def clip_sentinel3_product_folder(
 
     if is_olci_collection(collection):
         return clip_olci_product_folder(
-            product_dir=product_dir,
-            bbox=bbox,
-            overwrite=overwrite,
-            delete_source=delete_source,
-            pad_pixels=pad_pixels,
-        )
-
-    if is_slstr_collection(collection):
-        return clip_slstr_product_folder(
             product_dir=product_dir,
             bbox=bbox,
             overwrite=overwrite,

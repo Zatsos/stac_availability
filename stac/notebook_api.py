@@ -21,6 +21,7 @@ from stac.sentinel2_packager import (
     normalize_target_grid,
     target_grid_fingerprint,
 )
+from stac.sentinel3_selector import select_closest_cloud_aware_olci_l1
 
 
 BBox = Sequence[float]
@@ -42,18 +43,8 @@ SENTINEL_2_MISSIONS: dict[str, str] = {
 
 SENTINEL_3_PRODUCTS: dict[str, str] = {
     "OLCI-L1": "sentinel-3-olci-1-efr-ntc",
-    "OLCI-L1-NTC": "sentinel-3-olci-1-efr-ntc",
-    "OLCI-L1-NRT": "sentinel-3-olci-1-efr-nrt",
-    "OLCI-L2-LAND": "sentinel-3-olci-2-lfr-ntc",
-    "OLCI-L2-LAND-NTC": "sentinel-3-olci-2-lfr-ntc",
-    "OLCI-L2-LAND-NRT": "sentinel-3-olci-2-lfr-nrt",
-    "OLCI-L2-WATER": "sentinel-3-olci-2-wfr-ntc",
-    "OLCI-L2-WATER-NTC": "sentinel-3-olci-2-wfr-ntc",
-    "OLCI-L2-WATER-NRT": "sentinel-3-olci-2-wfr-nrt",
-    "SLSTR-L1": "sentinel-3-sl-1-rbt-ntc",
-    "SLSTR-L1-NTC": "sentinel-3-sl-1-rbt-ntc",
-    "SLSTR-L1-NRT": "sentinel-3-sl-1-rbt-nrt",
 }
+
 
 
 def _normalize_bbox(bbox: BBox) -> list[float]:
@@ -267,8 +258,10 @@ def _run_download(
     sentinel2_target_grid: dict[str, Any] | None = None,
     selected_item_ids: Sequence[str] | None = None,
     sentinel1_target_grid: dict[str, Any] | None = None,
+    sentinel3_target_grid: dict[str, Any] | None = None,
     cleanup_sentinel1_sources: bool = False,
     sentinel1_minimum_valid_coverage_percent: float | None = None,
+    sentinel3_minimum_valid_coverage_percent: float | None = None,
 ) -> dict[str, Any]:
     normalized_bbox = _normalize_bbox(bbox)
     normalized_date = _normalize_date(date)
@@ -309,9 +302,13 @@ def _run_download(
             else None
         ),
         sentinel1_target_grid=sentinel1_target_grid,
+        sentinel3_target_grid=sentinel3_target_grid,
         cleanup_sentinel1_sources=cleanup_sentinel1_sources,
         sentinel1_minimum_valid_coverage_percent=(
             sentinel1_minimum_valid_coverage_percent
+        ),
+        sentinel3_minimum_valid_coverage_percent=(
+            sentinel3_minimum_valid_coverage_percent
         ),
     )
 
@@ -4790,8 +4787,25 @@ def _s1_item_has_vv_vh(item: dict[str, Any]) -> bool:
         polarizations = {str(token).upper() for token in raw}
         return {"VV", "VH"}.issubset(polarizations)
 
-    # If the STAC polarization extension is absent, keep the candidate. The
-    # S3 manifest filter and packager still enforce the required VV/VH files.
+    # Some catalogue records omit the SAR polarization extension. Check
+    # explicit asset keys next, then decode the standard product class token
+    # (for example 1SDV = dual-pol VV/VH, 1SSV = single-pol VV).
+    assets = item.get("assets", {}) or {}
+    asset_polarizations = {
+        str(name).upper()
+        for name in assets
+        if str(name).upper() in {"VV", "VH", "HH", "HV"}
+    }
+    if asset_polarizations:
+        return {"VV", "VH"}.issubset(asset_polarizations)
+
+    item_id = str(item.get("id") or "").upper()
+    for token in item_id.split("_"):
+        if re.fullmatch(r"\d[A-Z][SD][VH]", token):
+            return token.endswith("DV")
+
+    # Unknown metadata remains eligible; the S3 manifest and packager are the
+    # final enforcement points and now produce detailed diagnostics.
     return True
 
 
@@ -5634,6 +5648,179 @@ def get_s1_for_s2(
     return result
 
 
+
+def _package_tifs_from_result(result: dict[str, Any]) -> list[Path]:
+    """Return packaged TIFF paths explicitly reported by a service result."""
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    for date_result in result.get("package_results", []):
+        for package_result in date_result.get("packages", []):
+            value = package_result.get("output_tif")
+            if not value:
+                output_files = package_result.get("output_files")
+                if isinstance(output_files, dict):
+                    value = output_files.get("measurements")
+            if not value:
+                continue
+            path = Path(str(value)).expanduser().resolve()
+            if path not in seen:
+                paths.append(path)
+                seen.add(path)
+    return paths
+
+
+def _single_package_tif_from_result(
+    result: dict[str, Any],
+    *,
+    label: str,
+) -> Path | None:
+    paths = _package_tifs_from_result(result)
+    if not paths:
+        return None
+    existing = [path for path in paths if path.is_file()]
+    if len(existing) == 1:
+        return existing[0]
+    if len(existing) > 1:
+        raise RuntimeError(
+            f"{label} produced more than one final package TIFF; the aligned "
+            "get_ALL workflow requires one AOI-wide package. Found: "
+            + ", ".join(str(path) for path in existing)
+        )
+    return paths[0]
+
+
+def _assert_sentinel2_package_complete(result: dict[str, Any]) -> None:
+    failures: list[str] = []
+    for date_result in result.get("package_results", []):
+        if date_result.get("status") == "failed":
+            failures.append(str(date_result.get("error") or date_result.get("failures")))
+        for package_result in date_result.get("packages", []):
+            missing_bands = list(package_result.get("missing_bands") or [])
+            missing_tile_sources = list(package_result.get("missing_tile_sources") or [])
+            if missing_bands:
+                failures.append("missing bands: " + ", ".join(missing_bands))
+            if missing_tile_sources:
+                failures.append(
+                    "missing selected-tile sources: "
+                    + ", ".join(
+                        f"{row.get('tile')}:{row.get('output_name')}"
+                        for row in missing_tile_sources[:12]
+                    )
+                )
+    if failures:
+        raise RuntimeError(
+            "Sentinel-2 package is incomplete: " + " | ".join(failures)
+        )
+
+
+def _window_valid_mask(
+    src: rasterio.io.DatasetReader,
+    window: Any,
+    *,
+    mission: str,
+) -> np.ndarray:
+    mission_key = mission.upper()
+    if mission_key == "S2":
+        descriptions = [str(value or "").upper() for value in src.descriptions]
+        if "VALID_DATA_MASK" in descriptions:
+            band_id = descriptions.index("VALID_DATA_MASK") + 1
+            values = src.read(band_id, window=window)
+            return values == 1
+        data = src.read(1, window=window, masked=True)
+        valid = ~np.ma.getmaskarray(data)
+        raw = np.asarray(data.data)
+        if np.issubdtype(raw.dtype, np.floating):
+            valid &= np.isfinite(raw)
+        return valid
+
+    if mission_key == "S1":
+        indexes = list(range(1, min(2, src.count) + 1))
+    elif mission_key == "S3":
+        indexes = list(range(1, src.count + 1))
+    else:
+        raise ValueError(f"Unsupported mission for common-valid mask: {mission}")
+
+    data = src.read(indexes, window=window, masked=True)
+    valid = ~np.ma.getmaskarray(data).any(axis=0)
+    raw = np.asarray(data.data)
+    if np.issubdtype(raw.dtype, np.floating):
+        valid &= np.isfinite(raw).all(axis=0)
+    return valid
+
+
+def _cross_sensor_alignment_and_coverage(
+    s2_tif: str | Path,
+    s1_tif: str | Path,
+    s3_tif: str | Path,
+    *,
+    block_size: int = 512,
+) -> dict[str, Any]:
+    """Verify exact S1/S2/S3 grid equality and measure common valid coverage."""
+    s2_path = Path(s2_tif).expanduser().resolve()
+    s1_path = Path(s1_tif).expanduser().resolve()
+    s3_path = Path(s3_tif).expanduser().resolve()
+
+    with rasterio.open(s2_path) as s2, rasterio.open(s1_path) as s1, rasterio.open(s3_path) as s3:
+        exact_s1_s2 = bool(
+            s1.crs == s2.crs
+            and s1.transform == s2.transform
+            and s1.width == s2.width
+            and s1.height == s2.height
+        )
+        exact_s3_s2 = bool(
+            s3.crs == s2.crs
+            and s3.transform == s2.transform
+            and s3.width == s2.width
+            and s3.height == s2.height
+        )
+        if not exact_s1_s2 or not exact_s3_s2:
+            raise RuntimeError(
+                "Cross-sensor package verification failed: S1/S2/S3 do not "
+                "share the exact CRS, affine transform, width and height."
+            )
+
+        total = int(s2.width) * int(s2.height)
+        s1_valid_count = 0
+        s2_valid_count = 0
+        s3_valid_count = 0
+        common_valid_count = 0
+        size = max(64, int(block_size))
+
+        for row_off in range(0, s2.height, size):
+            height = min(size, s2.height - row_off)
+            for col_off in range(0, s2.width, size):
+                width = min(size, s2.width - col_off)
+                window = rasterio.windows.Window(col_off, row_off, width, height)
+                s2_valid = _window_valid_mask(s2, window, mission="S2")
+                s1_valid = _window_valid_mask(s1, window, mission="S1")
+                s3_valid = _window_valid_mask(s3, window, mission="S3")
+                s2_valid_count += int(s2_valid.sum())
+                s1_valid_count += int(s1_valid.sum())
+                s3_valid_count += int(s3_valid.sum())
+                common_valid_count += int((s1_valid & s2_valid & s3_valid).sum())
+
+    def pct(value: int) -> float:
+        return 100.0 * float(value) / float(total) if total else 0.0
+
+    grid = _target_grid_from_raster(s2_path)
+    return {
+        "exact_grid_match": True,
+        "s1_matches_s2": exact_s1_s2,
+        "s3_matches_s2": exact_s3_s2,
+        "target_grid_fingerprint": target_grid_fingerprint(grid),
+        "width": int(grid["width"]),
+        "height": int(grid["height"]),
+        "resolution_m": float(grid["resolution_m"]),
+        "crs": str(grid["crs"]),
+        "sentinel1_valid_coverage_percent": pct(s1_valid_count),
+        "sentinel2_valid_coverage_percent": pct(s2_valid_count),
+        "sentinel3_valid_coverage_percent": pct(s3_valid_count),
+        "common_valid_coverage_percent": pct(common_valid_count),
+        "common_valid_pixel_count": int(common_valid_count),
+        "target_pixel_count": int(total),
+    }
+
+
 def get_s2(
     bbox: BBox,
     date: DateValue,
@@ -5734,8 +5921,6 @@ def get_s3(
     bbox: BBox,
     date: DateValue,
     *,
-    product: str = "OLCI-L1",
-    assets: AssetInput = None,
     package: bool | None = None,
     output_dir: str = "output/downloads",
     clip: bool = True,
@@ -5743,43 +5928,98 @@ def get_s3(
     overwrite: bool = False,
     dry_run: bool = False,
     verbose: bool = True,
+    search_days: int = 5,
+    coverage_target: float = 98.0,
+    max_cloud_cover: float | None = 20.0,
+    cloud_detail_candidates: int = 5,
+    minimum_packaged_coverage: float = 95.0,
+    target_grid: dict[str, Any] | None = None,
+    limit: int = 100,
 ) -> dict[str, Any]:
+    """Download one cloud/coverage-aware OLCI Level-1 EFR NTC acquisition.
+
+    ``date`` is a temporal target. The closest coverage-qualified OLCI date is
+    selected using the temporary Level-1 ``qualityFlags.nc`` bright/cloud flag.
+    When ``target_grid`` is supplied (the ``get_ALL`` path), the final 21-band
+    OLCI mosaic is written onto that exact external grid instead of the normal
+    native ~300 m AOI package grid. Nearest-neighbour resampling is used, so
+    this aligns OLCI spatially without inventing 10 m OLCI information.
     """
-    Download one supported Sentinel-3 product.
-
-    product examples:
-        OLCI-L1
-        OLCI-L1-NRT
-        OLCI-L2-LAND
-        OLCI-L2-WATER
-        SLSTR-L1
-
-    assets:
-        None/"ALL" or a product-specific list/string.
-
-    package:
-        None defaults to True. With package=False, files remain in the normal
-        collection/date/product folder structure produced by the downloader.
-    """
-    product_key, collection = _normalize_choice(
-        product,
-        SENTINEL_3_PRODUCTS,
-        "Sentinel-3 product",
-    )
-
+    normalized_bbox = _normalize_bbox(bbox)
+    normalized_target_date = _normalize_date(date)
     package_enabled = _resolve_package(
         package,
         default=True,
         supported=True,
-        label=f"Sentinel-3 {product_key}",
+        label="Sentinel-3 OLCI-L1",
+    )
+    normalized_target_grid = (
+        normalize_target_grid(target_grid)
+        if target_grid is not None
+        else None
     )
 
-    return _run_download(
-        label=f"Sentinel-3 {product_key}",
-        bbox=bbox,
-        date=date,
-        collection=collection,
-        assets=assets,
+    selection = select_closest_cloud_aware_olci_l1(
+        normalized_bbox,
+        normalized_target_date,
+        search_days=int(search_days),
+        coverage_target=float(coverage_target),
+        max_cloud_cover=max_cloud_cover,
+        cloud_detail_candidates=int(cloud_detail_candidates),
+        target_grid=normalized_target_grid,
+        limit=int(limit),
+        verbose=verbose,
+        evaluate_cloud=not dry_run,
+    )
+
+    selected_date = str(selection["selected_date"])
+    selected_item_ids = [str(value) for value in selection.get("selected_item_ids", [])]
+    if not selected_item_ids:
+        raise FileNotFoundError(
+            f"No OLCI L1 scene set was selected around {normalized_target_date}."
+        )
+
+    if verbose:
+        delta = int(selection.get("delta_days") or 0)
+        relation = (
+            "same day"
+            if delta == 0
+            else f"{abs(delta)} day(s) {'after' if delta > 0 else 'before'}"
+        )
+        cloud = selection.get("weighted_cloud_fraction")
+        max_cloud = selection.get("max_selected_scene_cloud_fraction")
+        cloud_text = (
+            f"weighted {float(cloud):.2f}%"
+            if isinstance(cloud, (int, float))
+            else "unknown"
+        )
+        max_text = (
+            f"max scene {float(max_cloud):.2f}%"
+            if isinstance(max_cloud, (int, float))
+            else "max scene unknown"
+        )
+        print("\nSentinel-3 OLCI cloud/coverage selection")
+        print("----------------------------------------")
+        print(f"Target date:       {normalized_target_date}")
+        print(f"Selected date:     {selected_date} ({relation})")
+        print(f"AOI union coverage:{float(selection['coverage_percent']):8.2f}%")
+        print(f"Selected scenes:   {len(selected_item_ids)}")
+        print(f"AOI bright/cloud:  {cloud_text}, {max_text}")
+        print(f"Selection reason:  {selection.get('selection_reason')}")
+        if normalized_target_grid is not None:
+            print(
+                "Output grid:       exact external reference grid | "
+                f"{normalized_target_grid['width']}x{normalized_target_grid['height']} | "
+                f"{normalized_target_grid['resolution_m']:.3f} m | "
+                f"{normalized_target_grid['crs']}"
+            )
+
+    result = _run_download(
+        label="Sentinel-3 OLCI-L1 EFR NTC",
+        bbox=normalized_bbox,
+        date=selected_date,
+        collection=SENTINEL_3_PRODUCTS["OLCI-L1"],
+        assets=None,
         output_dir=output_dir,
         clip=clip,
         package=package_enabled,
@@ -5787,8 +6027,59 @@ def get_s3(
         overwrite=overwrite,
         dry_run=dry_run,
         verbose=verbose,
+        selected_item_ids=selected_item_ids,
+        sentinel3_target_grid=(
+            normalized_target_grid if package_enabled else None
+        ),
+        sentinel3_minimum_valid_coverage_percent=(
+            float(minimum_packaged_coverage) if package_enabled else None
+        ),
     )
 
+    package_tif = _single_package_tif_from_result(
+        result,
+        label="Sentinel-3 OLCI",
+    )
+    alignment_verified: bool | None = None
+    if not dry_run and package_enabled:
+        failed_dates = int(result.get("package_counts", {}).get("failed_dates", 0) or 0)
+        failed_packages = int(result.get("package_counts", {}).get("failed_packages", 0) or 0)
+        if failed_dates or failed_packages:
+            raise RuntimeError(
+                "Sentinel-3 download completed but packaging failed: "
+                f"{result.get('package_results', [])}"
+            )
+        if package_tif is None or not package_tif.is_file():
+            raise RuntimeError("Sentinel-3 package was not produced.")
+        if normalized_target_grid is not None:
+            actual = _target_grid_from_raster(package_tif)
+            alignment_verified = bool(
+                actual["crs"] == normalized_target_grid["crs"]
+                and actual["transform"] == normalized_target_grid["transform"]
+                and actual["width"] == normalized_target_grid["width"]
+                and actual["height"] == normalized_target_grid["height"]
+            )
+            if not alignment_verified:
+                raise RuntimeError(
+                    "Sentinel-3 package was created but failed exact reference-grid verification."
+                )
+            if verbose:
+                print("Sentinel-3 pixel-grid verification: EXACT MATCH")
+
+    result["sentinel3_selection"] = selection
+    result["requested_sentinel3_date"] = normalized_target_date
+    result["selected_sentinel3_date"] = selected_date
+    result["sentinel3_date_delta_days"] = int(selection.get("delta_days") or 0)
+    result["selected_sentinel3_item_ids"] = selected_item_ids
+    result["sentinel3_aoi_union_coverage_percent"] = float(selection["coverage_percent"])
+    result["sentinel3_aoi_cloud_fraction"] = selection.get("weighted_cloud_fraction")
+    result["sentinel3_package_tif"] = str(package_tif) if package_tif else None
+    result["pixel_grid_alignment_verified"] = alignment_verified
+    if normalized_target_grid is not None:
+        result["shared_target_grid_fingerprint"] = target_grid_fingerprint(
+            normalized_target_grid
+        )
+    return result
 
 def get_all(
     bbox: BBox,
@@ -5798,8 +6089,6 @@ def get_all(
     s1_assets: AssetInput = None,
     s2_mission: str = "COMBINED",
     s2_assets: AssetInput = None,
-    s3_product: str = "OLCI-L1",
-    s3_assets: AssetInput = None,
     package: bool | None = None,
     output_dir: str = "output/downloads",
     clip: bool = True,
@@ -5807,119 +6096,261 @@ def get_all(
     overwrite: bool = False,
     dry_run: bool = False,
     verbose: bool = True,
-) -> dict[str, dict[str, Any]]:
-    """
-    Run Sentinel-1, Sentinel-2, and Sentinel-3 sequentially.
+    s2_search_days: int = 30,
+    s2_max_cloud_cover: float | None = 20.0,
+    s2_cloud_probability_threshold: float = 40.0,
+    s2_cloud_detail_candidates: int = 5,
+    s1_search_days: int = 12,
+    s3_search_days: int = 5,
+    s3_max_cloud_cover: float | None = 20.0,
+    s3_cloud_detail_candidates: int = 5,
+    coverage_target: float = 98.0,
+    minimum_packaged_coverage: float = 95.0,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Build one spatially aligned S1/S2/S3 acquisition set.
 
-    package:
-        None lets each mission choose its recommended default.
-        False disables packaging for all three missions.
-        True requests packaging for all three; unsupported mission selections
-        are returned as failed mission results instead of stopping get_all().
+    Sentinel-2 COMBINED is the temporal and pixel-grid anchor. A cloud-aware
+    S2 date near ``date`` is selected first. Sentinel-1 GRD and Sentinel-3
+    OLCI L1 are then selected as close as possible to the *actual* S2 date,
+    subject to the same AOI footprint-union target. S1 and S3 are finally
+    packaged on the exact final Sentinel-2 CRS/transform/width/height.
     """
     normalized_bbox = _normalize_bbox(bbox)
     normalized_date = _normalize_date(date)
-
-    results: dict[str, dict[str, Any]] = {}
-
-    # When get_all() is packaging both GRD and COMBINED data, explicitly hand
-    # both missions the same deterministic grid. This guarantees that the
-    # resulting S1 and S2 rasters address the same ground cell at [row, col].
-    shared_s1_s2_grid: dict[str, Any] | None = None
-    if (
-        str(s1_mission).strip().upper() == "GRD"
-        and str(s2_mission).strip().upper() in {"COMBINED", "VIRTUAL"}
-        and package is not False
-        and clip
-    ):
-        shared_s1_s2_grid = build_target_grid(
-            normalized_bbox,
-            resolution_m=10.0,
+    workers = int(threads)
+    if workers < 1:
+        raise ValueError("threads must be at least 1.")
+    if not clip:
+        raise ValueError("get_ALL requires clip=True for cross-sensor alignment.")
+    if package is False:
+        raise ValueError("get_ALL requires packaging; use package=None or package=True.")
+    if dry_run:
+        raise ValueError(
+            "get_ALL currently requires dry_run=False because Sentinel-1 and "
+            "Sentinel-3 are verified against the real packaged Sentinel-2 stack."
         )
+    if str(s1_mission).strip().upper() != "GRD":
+        raise ValueError("get_ALL uses Sentinel-1 GRD only.")
+    normalized_s1_assets = _normalize_assets(s1_assets)
+    if normalized_s1_assets is not None and set(normalized_s1_assets) != {"VV", "VH"}:
+        raise ValueError("get_ALL uses Sentinel-1 VV and VH only.")
+    if str(s2_mission).strip().upper() not in {"COMBINED", "VIRTUAL"}:
+        raise ValueError("get_ALL uses Sentinel-2 COMBINED only.")
+    if _normalize_assets(s2_assets) is not None:
+        raise ValueError("get_ALL uses the full Sentinel-2 COMBINED package; s2_assets must be None.")
 
-    calls: list[tuple[str, Callable[[], dict[str, Any]]]] = [
-        (
-            "sentinel_1",
-            lambda: get_s1(
-                normalized_bbox,
-                normalized_date,
-                mission=s1_mission,
-                assets=s1_assets,
-                package=package,
-                output_dir=output_dir,
-                clip=clip,
-                threads=threads,
-                overwrite=overwrite,
-                dry_run=dry_run,
-                verbose=verbose,
-                target_grid=shared_s1_s2_grid,
-            ),
-        ),
-        (
-            "sentinel_2",
-            lambda: get_s2(
-                normalized_bbox,
-                normalized_date,
-                mission=s2_mission,
-                assets=s2_assets,
-                package=package,
-                output_dir=output_dir,
-                clip=clip,
-                threads=threads,
-                overwrite=overwrite,
-                dry_run=dry_run,
-                verbose=verbose,
-                target_grid=shared_s1_s2_grid,
-            ),
-        ),
-        (
-            "sentinel_3",
-            lambda: get_s3(
-                normalized_bbox,
-                normalized_date,
-                product=s3_product,
-                assets=s3_assets,
-                package=package,
-                output_dir=output_dir,
-                clip=clip,
-                threads=threads,
-                overwrite=overwrite,
-                dry_run=dry_run,
-                verbose=verbose,
-            ),
-        ),
+    # Lazy import avoids a module-import cycle: event_dataset itself imports
+    # notebook_api for the EMSR download functions.
+    from stac.event_dataset import select_sentinel2_near_date
+
+    results: dict[str, Any] = {
+        "status": "running",
+        "requested_date": normalized_date,
+        "bbox_epsg4326": normalized_bbox,
+        "anchor_mission": "Sentinel-2 COMBINED",
+    }
+
+    print("\n" + "=" * 72)
+    print("1/3 Selecting and downloading Sentinel-2 anchor")
+    print("=" * 72)
+    try:
+        s2_selection = select_sentinel2_near_date(
+            normalized_bbox,
+            normalized_date,
+            search_days=int(s2_search_days),
+            max_cloud_cover=s2_max_cloud_cover,
+            cloud_probability_threshold=float(s2_cloud_probability_threshold),
+            cloud_detail_candidates=int(s2_cloud_detail_candidates),
+            coverage_target=float(coverage_target),
+        )
+        selected_s2_date = str(s2_selection["selected_date"])
+        selected_l2a_ids = [
+            str(value)
+            for value in s2_selection.get("selected_l2a_item_ids", [])
+            if value
+        ]
+        if not selected_l2a_ids:
+            raise RuntimeError("Sentinel-2 selector returned no L2A item IDs.")
+
+        shared_grid = build_target_grid(normalized_bbox, resolution_m=10.0)
+        if verbose:
+            delta = int(s2_selection.get("delta_days") or 0)
+            relation = (
+                "same day"
+                if delta == 0
+                else f"{abs(delta)} day(s) {'after' if delta > 0 else 'before'} requested"
+            )
+            print("\nSentinel-2 anchor selection")
+            print("---------------------------")
+            print(f"Requested date:     {normalized_date}")
+            print(f"Selected S2 date:   {selected_s2_date} ({relation})")
+            print(f"Selected S2 tiles:  {len(selected_l2a_ids)}")
+            print(f"AOI union coverage: {float(s2_selection['coverage_percent']):.2f}%")
+            cloud = s2_selection.get("weighted_cloud_fraction")
+            print(
+                "AOI cloudy pixels:  "
+                + (f"{float(cloud):.2f}%" if isinstance(cloud, (int, float)) else "unknown")
+            )
+
+        s2_result = get_s2(
+            normalized_bbox,
+            selected_s2_date,
+            mission="COMBINED",
+            assets=None,
+            package=True,
+            output_dir=output_dir,
+            clip=True,
+            threads=workers,
+            overwrite=overwrite,
+            dry_run=False,
+            verbose=verbose,
+            preferred_l2a_item_ids=selected_l2a_ids,
+            single_largest_item=False,
+            target_grid=shared_grid,
+        )
+        _assert_sentinel2_package_complete(s2_result)
+        s2_tif = _single_package_tif_from_result(
+            s2_result,
+            label="Sentinel-2 COMBINED",
+        )
+        if s2_tif is None or not s2_tif.is_file():
+            raise RuntimeError("Sentinel-2 anchor package was not produced.")
+
+        # The real package is the source of truth for the remaining missions.
+        shared_grid = _target_grid_from_raster(s2_tif)
+        s2_result["get_all_selection"] = s2_selection
+        s2_result["get_all_anchor_tif"] = str(s2_tif)
+        results["sentinel_2"] = {"status": "success", "result": s2_result}
+        results["sentinel2_selection"] = s2_selection
+        results["sentinel2_reference_stack"] = str(s2_tif)
+        results["selected_sentinel2_date"] = selected_s2_date
+        results["shared_target_grid_fingerprint"] = target_grid_fingerprint(shared_grid)
+    except Exception as exc:
+        results["sentinel_2"] = {"status": "failed", "error": str(exc)}
+        results["sentinel_1"] = {
+            "status": "skipped",
+            "error": "Sentinel-1 pairing requires a successful Sentinel-2 anchor.",
+        }
+        results["sentinel_3"] = {
+            "status": "skipped",
+            "error": "Sentinel-3 alignment requires a successful Sentinel-2 anchor.",
+        }
+        results["status"] = "failed"
+        print(f"Sentinel-2 anchor failed: {exc}")
+        return results
+
+    print("\n" + "=" * 72)
+    print("2/3 Selecting closest Sentinel-1 and aligning to Sentinel-2")
+    print("=" * 72)
+    try:
+        s1_result = get_s1_for_s2(
+            normalized_bbox,
+            selected_s2_date,
+            s2_stack=s2_tif,
+            search_days=int(s1_search_days),
+            coverage_target=float(coverage_target),
+            minimum_packaged_coverage=float(minimum_packaged_coverage),
+            output_dir=output_dir,
+            threads=workers,
+            overwrite=overwrite,
+            dry_run=False,
+            verbose=verbose,
+            cleanup_sources=True,
+            limit=int(limit),
+        )
+        results["sentinel_1"] = {"status": "success", "result": s1_result}
+    except Exception as exc:
+        results["sentinel_1"] = {"status": "failed", "error": str(exc)}
+        print(f"Sentinel-1 pairing failed: {exc}")
+
+    print("\n" + "=" * 72)
+    print("3/3 Selecting closest Sentinel-3 OLCI and aligning to Sentinel-2")
+    print("=" * 72)
+    try:
+        s3_result = get_s3(
+            normalized_bbox,
+            selected_s2_date,
+            package=True,
+            output_dir=output_dir,
+            clip=True,
+            threads=workers,
+            overwrite=overwrite,
+            dry_run=False,
+            verbose=verbose,
+            search_days=int(s3_search_days),
+            coverage_target=float(coverage_target),
+            max_cloud_cover=s3_max_cloud_cover,
+            cloud_detail_candidates=int(s3_cloud_detail_candidates),
+            minimum_packaged_coverage=float(minimum_packaged_coverage),
+            target_grid=shared_grid,
+            limit=int(limit),
+        )
+        results["sentinel_3"] = {"status": "success", "result": s3_result}
+    except Exception as exc:
+        results["sentinel_3"] = {"status": "failed", "error": str(exc)}
+        print(f"Sentinel-3 pairing failed: {exc}")
+
+    mission_statuses = [
+        results.get("sentinel_1", {}).get("status"),
+        results.get("sentinel_2", {}).get("status"),
+        results.get("sentinel_3", {}).get("status"),
     ]
+    results["status"] = "success" if all(value == "success" for value in mission_statuses) else "partial"
 
-    for mission_name, mission_call in calls:
-        title = mission_name.replace("_", " ").title()
+    if results["status"] == "success":
+        s1_tif = Path(str(results["sentinel_1"]["result"]["sentinel1_package_tif"]))
+        s3_tif = Path(str(results["sentinel_3"]["result"]["sentinel3_package_tif"]))
+        cross_sensor = _cross_sensor_alignment_and_coverage(
+            s2_tif,
+            s1_tif,
+            s3_tif,
+        )
+        results["cross_sensor"] = cross_sensor
+    else:
+        cross_sensor = None
 
-        print(f"\n{'=' * 72}")
-        print(f"Starting {title}")
-        print(f"{'=' * 72}")
-
-        try:
-            mission_result = mission_call()
-            results[mission_name] = {
-                "status": "success",
-                "result": mission_result,
-            }
-        except Exception as exc:
-            results[mission_name] = {
-                "status": "failed",
-                "error": str(exc),
-            }
-            print(f"{title} failed: {exc}")
-
-    print("\nCombined result")
-    print("---------------")
-
-    for mission_name, mission_result in results.items():
-        print(f"{mission_name}: {mission_result['status']}")
+    print("\nThree-mission result")
+    print("--------------------")
+    print(f"Requested date:  {normalized_date}")
+    print(f"S2 selected:     {selected_s2_date}")
+    if results.get("sentinel_1", {}).get("status") == "success":
+        s1r = results["sentinel_1"]["result"]
+        print(
+            f"S1 selected:     {s1r.get('selected_sentinel1_date')} "
+            f"({int(s1r.get('sentinel1_date_delta_days') or 0):+d} day(s) from S2)"
+        )
+    else:
+        print("S1 selected:     FAILED")
+        s1_error = results.get("sentinel_1", {}).get("error")
+        if s1_error:
+            print(f"S1 error:        {s1_error}")
+    if results.get("sentinel_3", {}).get("status") == "success":
+        s3r = results["sentinel_3"]["result"]
+        print(
+            f"S3 selected:     {s3r.get('selected_sentinel3_date')} "
+            f"({int(s3r.get('sentinel3_date_delta_days') or 0):+d} day(s) from S2)"
+        )
+    else:
+        print("S3 selected:     FAILED")
+        s3_error = results.get("sentinel_3", {}).get("error")
+        if s3_error:
+            print(f"S3 error:        {s3_error}")
+    if cross_sensor is not None:
+        print(f"Exact grid match: {cross_sensor['exact_grid_match']}")
+        print(
+            "Common valid AOI: "
+            f"{cross_sensor['common_valid_coverage_percent']:.2f}%"
+        )
+        print(
+            "Grid:             "
+            f"{cross_sensor['width']}x{cross_sensor['height']} @ "
+            f"{cross_sensor['resolution_m']:.3f} m | {cross_sensor['crs']}"
+        )
 
     return results
 
-
-def get_ALL(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
+def get_ALL(*args: Any, **kwargs: Any) -> dict[str, Any]:
     """Compatibility alias for the lead-requested get_ALL(...) spelling."""
     return get_all(*args, **kwargs)
 

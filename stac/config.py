@@ -18,50 +18,17 @@ SUPPORTED_COLLECTIONS = {
         "product": "L1C",
         "asset_type": "spectral_band",
     },
-        "sentinel-2-l2a": {
+    "sentinel-2-l2a": {
         "mission": "Sentinel-2",
         "product": "L2A",
         "asset_type": "spectral_band_and_scene_classification",
     },
-    "sentinel-3-olci-1-efr-nrt": {
-        "mission": "Sentinel-3",
-        "product": "OLCI_L1_EFR_NRT",
-        "asset_type": "olci_radiance_band",
-    },
+    # Sentinel-3 is intentionally restricted to the consolidated OLCI
+    # Level-1 Full Resolution product used by the multi-sensor dataset.
     "sentinel-3-olci-1-efr-ntc": {
         "mission": "Sentinel-3",
         "product": "OLCI_L1_EFR_NTC",
         "asset_type": "olci_radiance_band",
-    },
-    "sentinel-3-olci-2-lfr-nrt": {
-        "mission": "Sentinel-3",
-        "product": "OLCI_L2_LFR_NRT",
-        "asset_type": "olci_geophysical_variable",
-    },
-    "sentinel-3-olci-2-lfr-ntc": {
-        "mission": "Sentinel-3",
-        "product": "OLCI_L2_LFR_NTC",
-        "asset_type": "olci_geophysical_variable",
-    },
-    "sentinel-3-olci-2-wfr-nrt": {
-        "mission": "Sentinel-3",
-        "product": "OLCI_L2_WFR_NRT",
-        "asset_type": "olci_geophysical_variable",
-    },
-    "sentinel-3-olci-2-wfr-ntc": {
-        "mission": "Sentinel-3",
-        "product": "OLCI_L2_WFR_NTC",
-        "asset_type": "olci_geophysical_variable",
-    },
-    "sentinel-3-sl-1-rbt-nrt": {
-        "mission": "Sentinel-3",
-        "product": "SLSTR_L1_RBT_NRT",
-        "asset_type": "slstr_radiance_bt_band",
-    },
-    "sentinel-3-sl-1-rbt-ntc": {
-        "mission": "Sentinel-3",
-        "product": "SLSTR_L1_RBT_NTC",
-        "asset_type": "slstr_radiance_bt_band",
     },
 }
 
@@ -69,22 +36,7 @@ COLLECTION_ALIASES = {
     "olci": "sentinel-3-olci-1-efr-ntc",
     "olci-efr": "sentinel-3-olci-1-efr-ntc",
     "olci-l1": "sentinel-3-olci-1-efr-ntc",
-    "olci-l1-efr-nrt": "sentinel-3-olci-1-efr-nrt",
     "olci-l1-efr-ntc": "sentinel-3-olci-1-efr-ntc",
-
-    "olci-l2": "sentinel-3-olci-2-lfr-ntc",
-    "olci-l2-land": "sentinel-3-olci-2-lfr-ntc",
-    "olci-l2-land-nrt": "sentinel-3-olci-2-lfr-nrt",
-    "olci-l2-land-ntc": "sentinel-3-olci-2-lfr-ntc",
-    "olci-l2-water": "sentinel-3-olci-2-wfr-ntc",
-    "olci-l2-water-nrt": "sentinel-3-olci-2-wfr-nrt",
-    "olci-l2-water-ntc": "sentinel-3-olci-2-wfr-ntc",
-
-    "slstr": "sentinel-3-sl-1-rbt-ntc",
-    "slstr-l1b": "sentinel-3-sl-1-rbt-ntc",
-    "slstr-l1b-nrt": "sentinel-3-sl-1-rbt-nrt",
-    "slstr-l1b-ntc": "sentinel-3-sl-1-rbt-ntc",
-
 }
 
 SENTINEL_2_BANDS = [
@@ -198,8 +150,8 @@ SENTINEL_3_OLCI_L1_BANDS = [
     "OA21_RADIANCEDATA",
 ]
 
-# Sentinel-3 OLCI Level-2 variables.
-# Keep this permissive and extend it once you inspect actual STAC asset keys.
+# Legacy Sentinel-3 constants retained only for compatibility with older parser/validation imports.
+# These product families are no longer exposed or downloadable by the active workflow.
 SENTINEL_3_OLCI_L2_ASSETS = [
     "CHL",
     "TSM",
