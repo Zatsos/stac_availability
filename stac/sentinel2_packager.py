@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import math
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import rasterio
 from rasterio.crs import CRS
 from rasterio.transform import Affine, from_origin
 from rasterio.warp import Resampling, reproject, transform_bounds
+from rasterio.vrt import WarpedVRT
 from tqdm import tqdm
 
 
@@ -1504,6 +1506,178 @@ def _product_dir_map_by_tile(product_dirs: list[Path]) -> dict[str, Path]:
     return mapping
 
 
+
+def _sentinel2_product_source_date(product_dir: Path) -> str | None:
+    """Infer the YYYY-MM-DD acquisition folder above one local product."""
+    for part in reversed(product_dir.parts):
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", part):
+            return part
+    return None
+
+
+def _stream_sentinel2_band_mosaic(
+    destination: rasterio.io.DatasetWriter,
+    band_index: int,
+    source_files: list[Path],
+    source_band: str,
+    target_grid: dict[str, Any],
+) -> None:
+    """Warp/mosaic one band blockwise without allocating the whole AOI."""
+    if not source_files:
+        return
+
+    with ExitStack() as stack:
+        vrts: list[WarpedVRT] = []
+        for source_path in source_files:
+            src = stack.enter_context(rasterio.open(source_path))
+            if src.crs is None:
+                raise Sentinel2PackagingError(
+                    f"Source raster has no CRS and cannot be packaged: {source_path}"
+                )
+            _validate_source_dtype_for_uint16(
+                src=src,
+                source_path=source_path,
+                band=source_band,
+            )
+            source_nodata = default_source_nodata_for_band(src, source_band)
+            vrt = stack.enter_context(
+                WarpedVRT(
+                    src,
+                    crs=target_grid["crs"],
+                    transform=target_grid["transform"],
+                    width=int(target_grid["width"]),
+                    height=int(target_grid["height"]),
+                    src_nodata=source_nodata,
+                    nodata=NODATA_UINT16,
+                    dtype=SENTINEL2_PACKAGE_DTYPE,
+                    resampling=resampling_for_band(source_band),
+                )
+            )
+            vrts.append(vrt)
+
+        for _, window in destination.block_windows(band_index):
+            block = np.full(
+                (int(window.height), int(window.width)),
+                NODATA_UINT16,
+                dtype=np.uint16,
+            )
+            block_valid = np.zeros(block.shape, dtype=bool)
+            for vrt in vrts:
+                projected = vrt.read(1, window=window, out_dtype=np.uint16)
+                projected_valid = valid_pixels(projected)
+                fill = projected_valid & ~block_valid
+                if np.any(fill):
+                    block[fill] = projected[fill]
+                    block_valid[fill] = True
+                if np.all(block_valid):
+                    break
+            destination.write(block, band_index, window=window)
+
+
+def _write_streamed_sentinel2_mosaic(
+    output_path: Path,
+    band_sources: list[dict[str, Any]],
+    target_grid: dict[str, Any],
+    metadata: dict[str, Any],
+    *,
+    add_valid_data_mask: bool,
+    overwrite: bool,
+) -> tuple[Path, list[str]]:
+    """Write a large multi-source stack with bounded memory usage."""
+    output_band_names = [str(row["output_name"]) for row in band_sources]
+    if add_valid_data_mask:
+        output_band_names.append("VALID_DATA_MASK")
+
+    if output_path.exists() and not overwrite:
+        with rasterio.open(output_path) as existing:
+            aligned = (
+                existing.crs == target_grid["crs"]
+                and existing.transform == target_grid["transform"]
+                and existing.width == int(target_grid["width"])
+                and existing.height == int(target_grid["height"])
+                and existing.count == len(output_band_names)
+                and list(existing.descriptions) == output_band_names
+            )
+        if aligned:
+            return output_path, output_band_names
+        raise Sentinel2PackagingError(
+            f"Existing Sentinel-2 package does not match the requested grid/layout: {output_path}"
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_suffix(".tmp.tif")
+    temporary.unlink(missing_ok=True)
+
+    profile = {
+        "driver": "GTiff",
+        "height": int(target_grid["height"]),
+        "width": int(target_grid["width"]),
+        "count": len(output_band_names),
+        "dtype": SENTINEL2_PACKAGE_DTYPE,
+        "crs": target_grid["crs"],
+        "transform": target_grid["transform"],
+        "nodata": NODATA_UINT16,
+        "compress": "deflate",
+        "predictor": 2,
+        "tiled": True,
+        "blockxsize": 256,
+        "blockysize": 256,
+        "BIGTIFF": "YES",
+    }
+
+    try:
+        with rasterio.open(temporary, "w+", **profile) as dst:
+            science_band_ids: list[int] = []
+            for band_index, row in enumerate(band_sources, start=1):
+                _stream_sentinel2_band_mosaic(
+                    dst,
+                    band_index,
+                    list(row["source_files"]),
+                    str(row["source_band"]),
+                    target_grid,
+                )
+                output_name = str(row["output_name"])
+                dst.set_band_description(band_index, output_name)
+                if output_name not in MASK_OR_CLASS_BANDS:
+                    science_band_ids.append(band_index)
+
+            if add_valid_data_mask:
+                valid_band_index = len(output_band_names)
+                for _, window in dst.block_windows(valid_band_index):
+                    common = np.zeros(
+                        (int(window.height), int(window.width)),
+                        dtype=bool,
+                    )
+                    for science_band_id in science_band_ids:
+                        common |= valid_pixels(
+                            dst.read(science_band_id, window=window)
+                        )
+                    dst.write(
+                        common.astype(np.uint16),
+                        valid_band_index,
+                        window=window,
+                    )
+                dst.set_band_description(valid_band_index, "VALID_DATA_MASK")
+
+            dst.update_tags(
+                collection=str(metadata.get("collection", "sentinel-2")),
+                date=str(metadata.get("date", "")),
+                source_dates=",".join(metadata.get("source_dates", [])),
+                target_resolution_m=str(metadata.get("target_resolution_m", "")),
+                band_names=",".join(output_band_names),
+                package_dtype=SENTINEL2_PACKAGE_DTYPE,
+                package_nodata=str(NODATA_UINT16),
+                value_storage="raw_integer_DN_no_float_conversion",
+                processing_mode="blockwise_warp_and_mosaic",
+                bbox_epsg4326=json.dumps(metadata.get("bbox_epsg4326", [])),
+            )
+        temporary.replace(output_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+    return output_path, output_band_names
+
+
 def package_sentinel2_combined_mosaic(
     l2a_product_dirs: list[Path],
     l1c_product_dirs: list[Path],
@@ -1516,14 +1690,32 @@ def package_sentinel2_combined_mosaic(
     add_valid_data_mask: bool = True,
     overwrite: bool = False,
 ) -> dict[str, Any]:
+    """Build one AOI-wide COMBINED mosaic from one or more source dates.
+
+    Large AOIs can span neighbouring Sentinel-2 ground tracks that are not
+    acquired on the same calendar date. Every explicitly selected L2A/L1C
+    product is therefore treated as an independent source. The final stack is
+    written blockwise on one fixed target grid, so memory use stays bounded
+    even for an all-Crete 10 m raster.
     """
-    Mosaic a selected multi-tile L2A set plus one matching L1C B10 product
-    per tile into ONE COMBINED stack on the shared target grid.
-    """
-    l2a_dirs = sorted({Path(path).resolve() for path in l2a_product_dirs}, key=lambda p: p.name.lower())
-    l1c_dirs = sorted({Path(path).resolve() for path in l1c_product_dirs}, key=lambda p: p.name.lower())
+    def _ordered_unique_paths(values: list[Path]) -> list[Path]:
+        output: list[Path] = []
+        seen: set[Path] = set()
+        for value in values:
+            path = Path(value).resolve()
+            if path not in seen:
+                output.append(path)
+                seen.add(path)
+        return output
+
+    # Keep selector priority order so the closest/clearest source wins overlap
+    # pixels under first-valid-pixel mosaicking.
+    l2a_dirs = _ordered_unique_paths(l2a_product_dirs)
+    l1c_dirs = _ordered_unique_paths(l1c_product_dirs)
     if not l2a_dirs:
-        raise Sentinel2PackagingError("No L2A product folders were supplied for multi-tile packaging.")
+        raise Sentinel2PackagingError(
+            "No L2A product folders were supplied for mosaic packaging."
+        )
 
     missing_dirs = [path for path in [*l2a_dirs, *l1c_dirs] if not path.is_dir()]
     if missing_dirs:
@@ -1543,53 +1735,65 @@ def package_sentinel2_combined_mosaic(
         target_grid = normalize_target_grid(target_grid)
         target_resolution_m = float(target_grid["resolution_m"])
         if target_epsg is not None and target_grid["crs"] != CRS.from_epsg(target_epsg):
-            raise Sentinel2PackagingError("Explicit target_grid CRS does not match target_epsg.")
+            raise Sentinel2PackagingError(
+                "Explicit target_grid CRS does not match target_epsg."
+            )
 
     grid_fingerprint = target_grid_fingerprint(target_grid)
-    l2a_by_tile = _product_dir_map_by_tile(l2a_dirs)
-    l1c_by_tile = _product_dir_map_by_tile(l1c_dirs)
-    tiles = sorted(l2a_by_tile)
-    if not tiles:
-        raise Sentinel2PackagingError("Could not infer MGRS tiles from selected L2A product folders.")
+    tiles = sorted(
+        {
+            tile
+            for product_dir in l2a_dirs
+            if (tile := extract_sentinel2_tile_from_name(product_dir.name))
+        }
+    )
+    source_dates = sorted(
+        {
+            source_date
+            for product_dir in [*l2a_dirs, *l1c_dirs]
+            if (source_date := _sentinel2_product_source_date(product_dir))
+        }
+    )
+    source_date_count = len(source_dates)
+    selected_product_count = len(l2a_dirs)
 
-    output_root = Path(output_dir) / "sentinel-2" / date / f"S2_MULTI_TILE_{len(tiles):02d}"
+    folder_parts = ["S2"]
+    if source_date_count > 1:
+        folder_parts.extend(["MULTI_DATE", f"{source_date_count:02d}"])
+    folder_parts.extend(["MOSAIC", f"{selected_product_count:02d}"])
+    output_root = Path(output_dir) / "sentinel-2" / date / "_".join(folder_parts)
     base_name = (
-        f"S2_COMBINED_{date.replace('-', '')}_MULTI{len(tiles):02d}_"
+        f"S2_COMBINED_{date.replace('-', '')}_"
+        f"DATES{max(1, source_date_count):02d}_SRC{selected_product_count:02d}_"
         f"{int(target_resolution_m)}m_{bbox_hash(bbox)}"
     )
     output_tif_path = output_root / f"{base_name}_stack.tif"
     output_json_path = output_root / f"{base_name}_stack_metadata.json"
 
-    arrays: list[np.ndarray] = []
-    output_band_names: list[str] = []
-    band_records: list[dict[str, Any]] = []
     missing_bands: list[str] = []
     missing_tile_sources: list[dict[str, str]] = []
-    valid_data_union = np.zeros((target_grid["height"], target_grid["width"]), dtype=bool)
+    band_records: list[dict[str, Any]] = []
+    band_sources: list[dict[str, Any]] = []
 
     for source_spec in SENTINEL2_COMBINED_BAND_SOURCES:
         output_name = source_spec["output_name"]
         source_collection = source_spec["source_collection"]
         source_band = source_spec["source_band"]
+        source_dirs = l2a_dirs if source_collection == "sentinel-2-l2a" else l1c_dirs
         source_files: list[Path] = []
 
-        for tile in tiles:
-            if source_collection == "sentinel-2-l2a":
-                product_dir = l2a_by_tile.get(tile)
-            elif source_collection == "sentinel-2-l1c":
-                product_dir = l1c_by_tile.get(tile)
-            else:
-                product_dir = None
-
-            if source_band == "CLOUD_PROBABILITY":
-                source_file = first_cloud_probability_file(product_dir)
-            else:
-                source_file = first_band_file(product_dir, source_band)
-
+        for product_dir in source_dirs:
+            source_file = (
+                first_cloud_probability_file(product_dir)
+                if source_band == "CLOUD_PROBABILITY"
+                else first_band_file(product_dir, source_band)
+            )
             if source_file is None:
                 missing_tile_sources.append(
                     {
-                        "tile": tile,
+                        "tile": extract_sentinel2_tile_from_name(product_dir.name) or "TUNKNOWN",
+                        "source_date": _sentinel2_product_source_date(product_dir) or "unknown",
+                        "product_dir": str(product_dir),
                         "output_name": output_name,
                         "source_collection": source_collection,
                         "source_band": source_band,
@@ -1602,67 +1806,76 @@ def package_sentinel2_combined_mosaic(
             missing_bands.append(output_name)
             continue
 
-        band_array, band_valid = mosaic_band_to_target(
-            band=source_band,
-            source_files=source_files,
-            target_grid=target_grid,
+        band_sources.append(
+            {
+                "output_name": output_name,
+                "source_collection": source_collection,
+                "source_band": source_band,
+                "source_files": source_files,
+            }
         )
-        arrays.append(band_array)
-        output_band_names.append(output_name)
-        if output_name not in MASK_OR_CLASS_BANDS:
-            valid_data_union |= band_valid
         band_records.append(
             {
-                "index": len(output_band_names),
+                "index": len(band_sources),
                 "name": output_name,
                 "source_collection": source_collection,
                 "source_band": source_band,
                 "resampling": "nearest",
                 "source_files": [str(path) for path in source_files],
-                "source_tile_count": len(source_files),
+                "source_product_count": len(source_files),
             }
+        )
+
+    if not band_sources:
+        raise Sentinel2PackagingError(
+            "No matching clipped rasters were found for the selected source set."
         )
 
     if add_valid_data_mask:
-        valid_mask_array = np.where(valid_data_union, 1, 0).astype(np.uint16)
-        arrays.append(valid_mask_array)
-        output_band_names.append("VALID_DATA_MASK")
         band_records.append(
             {
-                "index": len(output_band_names),
+                "index": len(band_sources) + 1,
                 "name": "VALID_DATA_MASK",
                 "source_collection": "derived",
                 "source_band": "VALID_DATA_MASK",
-                "resampling": "derived",
+                "resampling": "derived_blockwise",
                 "source_files": [],
-                "description": "1 means at least one continuous selected Sentinel-2 tile has valid data at this target pixel.",
+                "description": (
+                    "1 means at least one continuous Sentinel-2 band has valid "
+                    "data at the target pixel; 0 means no continuous-band data."
+                ),
             }
         )
 
-    if not arrays:
-        raise Sentinel2PackagingError("No matching clipped rasters were found for the selected multi-tile set.")
-
     metadata_sources: list[tuple[str, Path | None]] = [
-        *( ("sentinel-2-l2a", path) for path in l2a_dirs ),
-        *( ("sentinel-2-l1c", path) for path in l1c_dirs ),
+        *(("sentinel-2-l2a", path) for path in l2a_dirs),
+        *(("sentinel-2-l1c", path) for path in l1c_dirs),
     ]
     clip_metadata_records = _load_clip_metadata_bundle(metadata_sources)
     merged_xml_path = output_root / f"{base_name}_source_metadata.xml"
     merged_xml_summary = write_merged_source_metadata_xml(
         merged_xml_path,
         date=date,
-        tile="MULTI",
+        tile="MULTI_DATE" if source_date_count > 1 else "MULTI",
         sources=metadata_sources,
         clip_metadata_records=clip_metadata_records,
     )
 
     metadata = {
-        "package_type": "sentinel2_combined_multi_tile_mosaic",
+        "package_type": (
+            "sentinel2_combined_multi_date_ground_track_mosaic"
+            if source_date_count > 1
+            else "sentinel2_combined_multi_tile_mosaic"
+        ),
         "collection": "sentinel-2",
         "date": date,
+        "source_dates": source_dates,
+        "source_date_count": source_date_count,
+        "multi_date_mosaic": source_date_count > 1,
         "tile": "MULTI",
         "tiles": tiles,
         "selected_tile_count": len(tiles),
+        "selected_product_count": selected_product_count,
         "l2a_product_dirs": [str(path) for path in l2a_dirs],
         "l1c_product_dirs": [str(path) for path in l1c_dirs],
         "bbox_epsg4326": bbox,
@@ -1673,34 +1886,39 @@ def package_sentinel2_combined_mosaic(
         "target_transform": list(target_grid["transform"])[:6],
         "target_bounds": target_grid["bounds"],
         "target_grid_fingerprint": grid_fingerprint,
-        "pixel_grid_policy": "explicit_reference_grid" if explicit_target_grid else "bbox_derived_grid",
+        "pixel_grid_policy": (
+            "explicit_reference_grid" if explicit_target_grid else "bbox_derived_grid"
+        ),
         "nodata": NODATA_UINT16,
         "dtype": SENTINEL2_PACKAGE_DTYPE,
         "value_storage": "raw_integer_DN_no_float_conversion",
+        "processing_mode": "blockwise_warp_and_mosaic",
         "bands": band_records,
-        "band_names": output_band_names,
+        "band_names": [row["output_name"] for row in band_sources]
+        + (["VALID_DATA_MASK"] if add_valid_data_mask else []),
         "missing_bands": missing_bands,
         "missing_tile_sources": missing_tile_sources,
         "source_clip_metadata": clip_metadata_records,
         "merged_source_metadata": merged_xml_summary,
         "notes": [
-            "This is one AOI-wide COMBINED package mosaicked from the selected minimum Sentinel-2 tile set.",
-            "Each L2A tile contributes its useful bands/SCL/cloud-probability; matching L1C B10 is mosaicked from the same MGRS tiles.",
-            "All selected rasters are reprojected directly onto the same frozen target grid before first-valid-pixel mosaicking.",
-            "Nearest-neighbour resampling preserves original integer DN/class/probability values.",
-            "The final stack remains uint16 with package NoData 65535.",
-            "Only this final AOI-wide stack is required downstream; indices/comparisons do not need to know how many source tiles were used.",
+            "A large AOI may require neighbouring Sentinel-2 ground tracks acquired on different nearby dates.",
+            "Every explicitly selected L2A product and its matching same-date L1C B10 product contributes to one AOI-wide stack.",
+            "All sources are warped directly onto the same frozen target grid and mosaicked blockwise with first-valid-pixel precedence.",
+            "Blockwise processing avoids allocating every full-island band in memory at once.",
+            "Nearest-neighbour preserves original integer DN/class/probability values.",
+            "A multi-date mosaic is temporally heterogeneous; source_dates records the acquisition dates used.",
         ],
     }
 
-    written_tif = write_multiband_geotiff(
-        output_path=output_tif_path,
-        arrays=arrays,
-        band_names=output_band_names,
-        target_grid=target_grid,
-        metadata=metadata,
+    written_tif, output_band_names = _write_streamed_sentinel2_mosaic(
+        output_tif_path,
+        band_sources,
+        target_grid,
+        metadata,
+        add_valid_data_mask=add_valid_data_mask,
         overwrite=overwrite,
     )
+    metadata["band_names"] = output_band_names
     metadata["output_tif"] = str(written_tif)
     written_json = write_metadata_json(output_json_path, metadata)
 
@@ -1709,6 +1927,10 @@ def package_sentinel2_combined_mosaic(
         "tile": "MULTI",
         "tiles": tiles,
         "selected_tile_count": len(tiles),
+        "selected_product_count": selected_product_count,
+        "source_dates": source_dates,
+        "source_date_count": source_date_count,
+        "multi_date_mosaic": source_date_count > 1,
         "l2a_product_dir": None,
         "l1c_product_dir": None,
         "l2a_product_dirs": [str(path) for path in l2a_dirs],
@@ -1717,7 +1939,9 @@ def package_sentinel2_combined_mosaic(
         "output_metadata": str(written_json),
         "output_merged_metadata_xml": str(merged_xml_path),
         "merged_xml_documents": merged_xml_summary["merged_xml_documents"],
-        "clip_metadata_json_documents": merged_xml_summary["clip_metadata_json_documents"],
+        "clip_metadata_json_documents": merged_xml_summary[
+            "clip_metadata_json_documents"
+        ],
         "band_count": len(output_band_names),
         "bands": output_band_names,
         "missing_bands": missing_bands,
@@ -1726,12 +1950,13 @@ def package_sentinel2_combined_mosaic(
         "target_width": target_grid["width"],
         "target_height": target_grid["height"],
         "target_resolution_m": target_resolution_m,
-        "target_transform": [float(value) for value in list(target_grid["transform"])[:6]],
+        "target_transform": [
+            float(value) for value in list(target_grid["transform"])[:6]
+        ],
         "target_grid_fingerprint": grid_fingerprint,
         "dtype": SENTINEL2_PACKAGE_DTYPE,
         "nodata": NODATA_UINT16,
     }
-
 
 def package_sentinel2_combined_date(
     input_dir: str | Path,
@@ -1964,3 +2189,291 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+def _stack_grid_from_dataset(src: rasterio.io.DatasetReader) -> dict[str, Any]:
+    if src.crs is None:
+        raise Sentinel2PackagingError("Sentinel-2 package stack has no CRS.")
+    return normalize_target_grid(
+        {
+            "crs": src.crs,
+            "transform": src.transform,
+            "width": src.width,
+            "height": src.height,
+            "resolution_m": abs(float(src.transform.a)),
+        }
+    )
+
+
+def _stack_band_names(src: rasterio.io.DatasetReader) -> list[str]:
+    names = [str(value or "").strip() for value in src.descriptions]
+    if all(names):
+        return names
+    raw = [
+        value.strip()
+        for value in str(src.tags().get("band_names") or "").split(",")
+        if value.strip()
+    ]
+    if len(raw) == src.count:
+        return raw
+    return [name or f"BAND_{index:02d}" for index, name in enumerate(names, start=1)]
+
+
+def mosaic_sentinel2_package_stacks(
+    stack_paths: Sequence[str | Path],
+    *,
+    requested_date: str,
+    bbox: list[float],
+    output_dir: str | Path = "output/packages",
+    target_grid: dict[str, Any] | None = None,
+    source_acquisitions: Sequence[dict[str, Any]] | None = None,
+    overwrite: bool = False,
+    block_size: int = 512,
+    minimum_valid_coverage_percent: float | None = None,
+) -> dict[str, Any]:
+    """Mosaic multiple already-packaged S2 acquisitions into one AOI stack.
+
+    Every input stack must already use the same frozen grid.  Sources are read
+    window-by-window, so full-Crete mosaics do not require all dates/bands in
+    memory at once.  Input order is priority order: the first valid acquisition
+    wins in overlap regions (normally closest date / lowest cloud first).
+    """
+    paths = [Path(value).expanduser().resolve() for value in stack_paths]
+    paths = list(dict.fromkeys(paths))
+    if not paths:
+        raise Sentinel2PackagingError("No Sentinel-2 package stacks were supplied.")
+    missing = [path for path in paths if not path.is_file()]
+    if missing:
+        raise Sentinel2PackagingError(
+            "Sentinel-2 source package(s) do not exist:\n  - "
+            + "\n  - ".join(str(path) for path in missing)
+        )
+
+    with rasterio.open(paths[0]) as first:
+        reference_grid = _stack_grid_from_dataset(first)
+        band_names = _stack_band_names(first)
+        dtype = np.dtype(first.dtypes[0])
+        nodata = first.nodata if first.nodata is not None else NODATA_UINT16
+        count = int(first.count)
+        base_profile = first.profile.copy()
+
+    if target_grid is not None:
+        expected_grid = normalize_target_grid(target_grid)
+        if not target_grids_equal(reference_grid, expected_grid):
+            raise Sentinel2PackagingError(
+                "The first Sentinel-2 package does not match the supplied target grid."
+            )
+    else:
+        expected_grid = reference_grid
+
+    for path in paths[1:]:
+        with rasterio.open(path) as src:
+            if not target_grids_equal(_stack_grid_from_dataset(src), expected_grid):
+                raise Sentinel2PackagingError(
+                    f"Sentinel-2 package grid mismatch: {path}"
+                )
+            if src.count != count or _stack_band_names(src) != band_names:
+                raise Sentinel2PackagingError(
+                    f"Sentinel-2 package band layout mismatch: {path}"
+                )
+            if np.dtype(src.dtypes[0]) != dtype:
+                raise Sentinel2PackagingError(
+                    f"Sentinel-2 package dtype mismatch: {path}"
+                )
+
+    valid_mask_index = (
+        band_names.index("VALID_DATA_MASK") + 1
+        if "VALID_DATA_MASK" in band_names
+        else None
+    )
+    continuous_indices = [
+        index + 1
+        for index, name in enumerate(band_names)
+        if name not in MASK_OR_CLASS_BANDS
+    ]
+
+    output_root = (
+        Path(output_dir)
+        / "sentinel-2"
+        / requested_date
+        / f"S2_MULTI_DATE_{len(paths):02d}"
+    )
+    base_name = (
+        f"S2_COMBINED_{requested_date.replace('-', '')}_MULTIDATE{len(paths):02d}_"
+        f"{int(expected_grid['resolution_m'])}m_{bbox_hash(bbox)}"
+    )
+    output_tif = output_root / f"{base_name}_stack.tif"
+    output_json = output_root / f"{base_name}_stack_metadata.json"
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    if output_tif.is_file() and not overwrite:
+        with rasterio.open(output_tif) as existing:
+            valid_existing = bool(
+                target_grids_equal(_stack_grid_from_dataset(existing), expected_grid)
+                and existing.count == count
+                and _stack_band_names(existing) == band_names
+            )
+        if not valid_existing:
+            raise Sentinel2PackagingError(
+                f"Existing multi-date package has the wrong grid/layout: {output_tif}"
+            )
+        return {
+            "status": "skipped_existing",
+            "output_tif": str(output_tif),
+            "output_metadata": str(output_json) if output_json.is_file() else None,
+            "source_stack_count": len(paths),
+            "source_stacks": [str(path) for path in paths],
+            "band_count": count,
+            "bands": band_names,
+            "target_grid_fingerprint": target_grid_fingerprint(expected_grid),
+        }
+
+    profile = base_profile
+    profile.update(
+        driver="GTiff",
+        height=int(expected_grid["height"]),
+        width=int(expected_grid["width"]),
+        count=count,
+        dtype=dtype.name,
+        crs=expected_grid["crs"],
+        transform=expected_grid["transform"],
+        nodata=nodata,
+        compress="deflate",
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+        BIGTIFF="IF_SAFER",
+    )
+    if np.issubdtype(dtype, np.integer):
+        profile["predictor"] = 2
+
+    temporary = output_tif.with_suffix(".tmp.tif")
+    temporary.unlink(missing_ok=True)
+    size = max(128, int(block_size))
+    valid_pixel_count = 0
+    total_pixels = int(expected_grid["width"]) * int(expected_grid["height"])
+
+    sources = [rasterio.open(path) for path in paths]
+    try:
+        with rasterio.open(temporary, "w", **profile) as dst:
+            for band_index, name in enumerate(band_names, start=1):
+                dst.set_band_description(band_index, name)
+
+            for row_off in range(0, int(expected_grid["height"]), size):
+                height = min(size, int(expected_grid["height"]) - row_off)
+                for col_off in range(0, int(expected_grid["width"]), size):
+                    width = min(size, int(expected_grid["width"]) - col_off)
+                    window = rasterio.windows.Window(col_off, row_off, width, height)
+                    output = np.full((count, height, width), nodata, dtype=dtype)
+                    filled = np.zeros((height, width), dtype=bool)
+
+                    for src in sources:
+                        data = src.read(window=window)
+                        if valid_mask_index is not None:
+                            source_valid = data[valid_mask_index - 1] == 1
+                        else:
+                            source_valid = np.ones((height, width), dtype=bool)
+                            for band_id in continuous_indices:
+                                band = data[band_id - 1]
+                                source_valid &= np.isfinite(band) & (band != nodata)
+                        fill = source_valid & ~filled
+                        if not np.any(fill):
+                            continue
+                        output[:, fill] = data[:, fill]
+                        filled[fill] = True
+
+                    if valid_mask_index is not None:
+                        output[valid_mask_index - 1] = filled.astype(dtype)
+                    valid_pixel_count += int(filled.sum())
+                    dst.write(output, window=window)
+
+            dst.update_tags(
+                collection="sentinel-2",
+                requested_date=requested_date,
+                source_dates=",".join(
+                    str(row.get("date"))
+                    for row in (source_acquisitions or [])
+                    if row.get("date")
+                ),
+                source_stacks="|".join(str(path) for path in paths),
+                band_names=",".join(band_names),
+                package_layout="multi_acquisition_aoi_mosaic",
+                target_grid_fingerprint=target_grid_fingerprint(expected_grid),
+                resampling="none_inputs_already_on_exact_grid",
+            )
+        temporary.replace(output_tif)
+    finally:
+        for src in sources:
+            src.close()
+        temporary.unlink(missing_ok=True)
+
+    valid_coverage = (
+        100.0 * float(valid_pixel_count) / float(total_pixels)
+        if total_pixels
+        else 0.0
+    )
+    if minimum_valid_coverage_percent is not None:
+        minimum_valid_coverage_percent = float(minimum_valid_coverage_percent)
+        if not 0.0 <= minimum_valid_coverage_percent <= 100.0:
+            raise Sentinel2PackagingError(
+                "minimum_valid_coverage_percent must be between 0 and 100."
+            )
+        if valid_coverage + 1e-9 < minimum_valid_coverage_percent:
+            output_tif.unlink(missing_ok=True)
+            raise Sentinel2PackagingError(
+                "The multi-date Sentinel-2 mosaic covers only "
+                f"{valid_coverage:.2f}% of the target grid; required at least "
+                f"{minimum_valid_coverage_percent:.2f}%."
+            )
+
+    metadata = {
+        "package_type": "sentinel2_combined_multi_acquisition_mosaic",
+        "requested_date": requested_date,
+        "bbox_epsg4326": [float(value) for value in bbox],
+        "source_stacks": [str(path) for path in paths],
+        "source_acquisitions": list(source_acquisitions or []),
+        "source_stack_count": len(paths),
+        "target_grid_fingerprint": target_grid_fingerprint(expected_grid),
+        "target_grid": target_grid_to_jsonable(expected_grid),
+        "band_names": band_names,
+        "band_count": count,
+        "dtype": dtype.name,
+        "nodata": nodata,
+        "valid_coverage_percent": valid_coverage,
+        "minimum_valid_coverage_percent": minimum_valid_coverage_percent,
+        "mosaic_policy": (
+            "Input priority order; first acquisition with a complete valid target "
+            "pixel wins. All inputs already use the exact same target grid."
+        ),
+        "output_tif": str(output_tif),
+    }
+    write_metadata_json(output_json, metadata)
+
+    with rasterio.open(output_tif) as check:
+        verified = bool(
+            target_grids_equal(_stack_grid_from_dataset(check), expected_grid)
+            and check.count == count
+            and _stack_band_names(check) == band_names
+        )
+    if not verified:
+        output_tif.unlink(missing_ok=True)
+        raise Sentinel2PackagingError(
+            "Post-write verification failed for the multi-date Sentinel-2 mosaic."
+        )
+
+    return {
+        "status": "packaged",
+        "output_tif": str(output_tif),
+        "output_metadata": str(output_json),
+        "source_stack_count": len(paths),
+        "source_stacks": [str(path) for path in paths],
+        "source_acquisitions": list(source_acquisitions or []),
+        "band_count": count,
+        "bands": band_names,
+        "valid_coverage_percent": valid_coverage,
+        "target_crs": str(expected_grid["crs"]),
+        "target_width": int(expected_grid["width"]),
+        "target_height": int(expected_grid["height"]),
+        "target_resolution_m": float(expected_grid["resolution_m"]),
+        "target_grid_fingerprint": target_grid_fingerprint(expected_grid),
+        "package_verified": True,
+    }

@@ -679,8 +679,51 @@ def _filter_items_by_ids(
     if not selected_item_ids:
         return raw_items
 
-    wanted = {str(value) for value in selected_item_ids if str(value).strip()}
-    return [item for item in raw_items if str(item.get("id")) in wanted]
+    # Preserve the selector's priority order. This matters for overlap pixels
+    # in a multi-date mosaic: the closest/clearest acquisition is listed first
+    # and therefore wins first-valid-pixel precedence.
+    lookup = {
+        str(item.get("id")): item
+        for item in raw_items
+        if item.get("id") is not None
+    }
+    output: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for value in selected_item_ids:
+        item_id = str(value).strip()
+        if not item_id or item_id in seen:
+            continue
+        item = lookup.get(item_id)
+        if item is not None:
+            output.append(item)
+            seen.add(item_id)
+    return output
+
+
+
+def _stac_item_date(item: dict[str, Any]) -> str | None:
+    properties = item.get("properties")
+    if not isinstance(properties, dict):
+        return None
+    for key in ("datetime", "start_datetime", "end_datetime"):
+        value = properties.get(key)
+        if value:
+            return str(value)[:10]
+    return None
+
+
+def _sentinel2_relative_orbit_from_id(item_id: str | None) -> str | None:
+    if not item_id:
+        return None
+    match = re.search(r"_R(\d{3})_", str(item_id).upper())
+    return f"R{match.group(1)}" if match else None
+
+
+def _sentinel2_sensing_time_from_id(item_id: str | None) -> str | None:
+    if not item_id:
+        return None
+    match = re.search(r"_(\d{8}T\d{6})_", str(item_id).upper())
+    return match.group(1) if match else None
 
 
 def _select_matching_l1c_item_ids(
@@ -689,17 +732,13 @@ def _select_matching_l1c_item_ids(
     start_date: str,
     end_date: str,
     l2a_item_ids: list[str],
+    l2a_item_dates: dict[str, str] | None,
     output_dir: str,
     limit: int,
     verbose: bool,
 ) -> list[str]:
-    """Return one smallest retained B10 L1C item for every selected L2A MGRS tile."""
-    tiles = []
-    for item_id in l2a_item_ids:
-        tile = _sentinel2_tile_from_item_id(item_id)
-        if tile and tile not in tiles:
-            tiles.append(tile)
-    if not tiles:
+    """Select same-date/same-tile L1C B10 counterparts for each L2A source."""
+    if not l2a_item_ids:
         return []
 
     items = search_stac_items(
@@ -712,26 +751,68 @@ def _select_matching_l1c_item_ids(
     )
 
     selected_ids: list[str] = []
-    missing_tiles: list[str] = []
-    for tile in tiles:
-        matching = [
-            item for item in items
-            if _sentinel2_tile_from_item_id(str(item.get("id") or "")) == tile
-        ]
-        selected = select_smallest_stac_item(
-            matching,
-            requested_assets=["B10"],
-            output_dir=output_dir,
-        ) if matching else None
-        if selected is None:
-            missing_tiles.append(tile)
-            continue
-        selected_ids.append(str(selected.get("id")))
+    missing: list[str] = []
+    dates = l2a_item_dates or {}
 
-    if missing_tiles:
+    for l2a_item_id in l2a_item_ids:
+        tile = _sentinel2_tile_from_item_id(l2a_item_id)
+        acquisition_date = dates.get(str(l2a_item_id))
+        relative_orbit = _sentinel2_relative_orbit_from_id(l2a_item_id)
+        sensing_time = _sentinel2_sensing_time_from_id(l2a_item_id)
+
+        # Match B10 to the SAME physical observation as the selected L2A
+        # product. Same date + same MGRS tile is not sufficient for a large
+        # AOI because two relative orbits can intersect the same tile on the
+        # same day and contribute different partial footprints.
+        base_matching = [
+            item
+            for item in items
+            if _sentinel2_tile_from_item_id(str(item.get("id") or "")) == tile
+            and (
+                acquisition_date is None
+                or _stac_item_date(item) == acquisition_date
+            )
+        ]
+        orbit_matching = [
+            item
+            for item in base_matching
+            if relative_orbit is None
+            or _sentinel2_relative_orbit_from_id(str(item.get("id") or ""))
+            == relative_orbit
+        ]
+        exact_sensing = [
+            item
+            for item in orbit_matching
+            if sensing_time is not None
+            and _sentinel2_sensing_time_from_id(str(item.get("id") or ""))
+            == sensing_time
+        ]
+        matching = exact_sensing or orbit_matching
+
+        selected = (
+            select_smallest_stac_item(
+                matching,
+                requested_assets=["B10"],
+                output_dir=output_dir,
+            )
+            if matching
+            else None
+        )
+        if selected is None:
+            descriptor = (
+                f"{tile or 'TUNKNOWN'}@{acquisition_date or 'unknown-date'}"
+                f"/{relative_orbit or 'unknown-orbit'}"
+            )
+            missing.append(descriptor)
+            continue
+        selected_id = str(selected.get("id") or "")
+        if selected_id and selected_id not in selected_ids:
+            selected_ids.append(selected_id)
+
+    if missing:
         raise ValueError(
-            "No matching Sentinel-2 L1C B10 product was found for selected L2A tile(s): "
-            + ", ".join(missing_tiles)
+            "No matching same-date Sentinel-2 L1C B10 product was found for: "
+            + ", ".join(missing)
         )
     return selected_ids
 
@@ -746,7 +827,7 @@ def _select_matching_l1c_item_id(
     limit: int,
     verbose: bool,
 ) -> str | None:
-    """Backward-compatible single-tile wrapper."""
+    """Backward-compatible single-product wrapper."""
     if not l2a_item_id:
         return None
     selected = _select_matching_l1c_item_ids(
@@ -754,12 +835,12 @@ def _select_matching_l1c_item_id(
         start_date=start_date,
         end_date=end_date,
         l2a_item_ids=[str(l2a_item_id)],
+        l2a_item_dates=None,
         output_dir=output_dir,
         limit=limit,
         verbose=verbose,
     )
     return selected[0] if selected else None
-
 
 def _normalize_preferred_l2a_item_ids(
     preferred_l2a_item_id: str | None,
@@ -806,6 +887,38 @@ def _product_dirs_from_manifest(
     return sorted(roots, key=lambda path: path.name.lower())
 
 
+
+
+def _all_product_dirs_from_manifest(
+    result: dict[str, Any],
+    *,
+    collection: str,
+) -> list[Path]:
+    """Recover selected product folders in manifest/selector priority order."""
+    collection_lower = collection.lower()
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for row in result.get("manifest", []):
+        if str(row.get("collection") or "").lower() != collection_lower:
+            continue
+        raw_path = row.get("output_path")
+        date = str(row.get("date") or "")
+        if not raw_path or not date:
+            continue
+        path = Path(str(raw_path)).resolve()
+        parts = path.parts
+        for index, part in enumerate(parts):
+            if part.lower() != collection_lower:
+                continue
+            if index + 2 >= len(parts) or parts[index + 1] != date:
+                continue
+            root = Path(*parts[: index + 3])
+            if root not in seen:
+                roots.append(root)
+                seen.add(root)
+            break
+    return roots
+
 def _download_virtual_sentinel2_package_from_s3(
     bbox: list[float],
     start_date: str,
@@ -825,8 +938,9 @@ def _download_virtual_sentinel2_package_from_s3(
     preferred_l2a_item_ids: list[str] | None = None,
     single_largest_item: bool = False,
     sentinel2_target_grid: dict[str, Any] | None = None,
+    sentinel2_package_date: str | None = None,
 ) -> dict[str, Any]:
-    """Download L2A + matching L1C B10, with optional explicit multi-tile selection."""
+    """Download/package selected L2A + matching L1C B10 across one or more dates."""
     if package_bands and not clip_to_bbox:
         raise ValueError("--package requires --clip-to-bbox for Sentinel-2 packaging.")
 
@@ -866,6 +980,13 @@ def _download_virtual_sentinel2_package_from_s3(
             )
         selected_l2a_ids = [value for value in preferred_ids if value in set(selected_l2a_ids)]
 
+    l2a_item_dates: dict[str, str] = {}
+    for row in l2a_result.get("manifest", []):
+        item_id = str(row.get("item_id") or "")
+        item_date = str(row.get("date") or "")
+        if item_id and item_date:
+            l2a_item_dates[item_id] = item_date
+
     explicit_selection = bool(preferred_ids) or bool(single_largest_item)
     selected_l1c_ids = (
         _select_matching_l1c_item_ids(
@@ -873,6 +994,7 @@ def _download_virtual_sentinel2_package_from_s3(
             start_date=start_date,
             end_date=end_date,
             l2a_item_ids=selected_l2a_ids,
+            l2a_item_dates=l2a_item_dates,
             output_dir=output_dir,
             limit=limit,
             verbose=verbose,
@@ -927,6 +1049,9 @@ def _download_virtual_sentinel2_package_from_s3(
             "selected_l1c_item_id": selected_l1c_ids[0] if len(selected_l1c_ids) == 1 else None,
             "selected_l1c_item_ids": selected_l1c_ids,
             "multi_tile_selection": len(selected_l2a_ids) > 1,
+            "selected_l2a_item_dates": l2a_item_dates,
+            "selected_l2a_dates": sorted(set(l2a_item_dates.values())),
+            "sentinel2_package_date": sentinel2_package_date,
             "uses_explicit_target_grid": sentinel2_target_grid is not None,
         },
         "counts": {
@@ -961,19 +1086,24 @@ def _download_virtual_sentinel2_package_from_s3(
 
     package_output_dir = Path(output_dir).parent / "packages"
     package_results: list[dict[str, Any]] = []
-    mosaic_selected_tiles = explicit_selection and len(selected_l2a_ids) > 1
 
-    for package_date in _dates_from_manifest(l2a_result):
+    if explicit_selection:
+        selected_source_dates = sorted(set(l2a_item_dates.values()))
+        package_date = (
+            str(sentinel2_package_date)
+            if sentinel2_package_date
+            else selected_source_dates[0]
+            if selected_source_dates
+            else start_date
+        )
         try:
-            l2a_product_dirs = _product_dirs_from_manifest(
+            l2a_product_dirs = _all_product_dirs_from_manifest(
                 l2a_result,
                 collection="sentinel-2-l2a",
-                date=package_date,
             )
-            l1c_product_dirs = _product_dirs_from_manifest(
+            l1c_product_dirs = _all_product_dirs_from_manifest(
                 l1c_result,
                 collection="sentinel-2-l1c",
-                date=package_date,
             )
             package_result = package_sentinel2_combined_date(
                 input_dir=output_dir,
@@ -992,28 +1122,97 @@ def _download_virtual_sentinel2_package_from_s3(
                 verbose=verbose,
                 l2a_product_dirs=l2a_product_dirs,
                 l1c_product_dirs=l1c_product_dirs,
-                mosaic_products=mosaic_selected_tiles,
+                mosaic_products=True,
             )
             package_results.append(package_result)
-
             cleanup_result = _cleanup_packaged_sentinel2_sources(
                 package_result,
                 output_dir=output_dir,
                 verbose=verbose,
             )
-            result["source_cleanup"].append({"date": package_date, **cleanup_result})
+            result["source_cleanup"].append(
+                {
+                    "date": package_date,
+                    "source_dates": selected_source_dates,
+                    **cleanup_result,
+                }
+            )
         except Exception as exc:
-            package_results.append({"status": "failed", "date": package_date, "error": str(exc)})
+            package_results.append(
+                {
+                    "status": "failed",
+                    "date": package_date,
+                    "source_dates": selected_source_dates,
+                    "error": str(exc),
+                }
+            )
+    else:
+        # Legacy one-date behavior for non-explicit standalone requests.
+        for package_date in _dates_from_manifest(l2a_result):
+            try:
+                l2a_product_dirs = _product_dirs_from_manifest(
+                    l2a_result,
+                    collection="sentinel-2-l2a",
+                    date=package_date,
+                )
+                l1c_product_dirs = _product_dirs_from_manifest(
+                    l1c_result,
+                    collection="sentinel-2-l1c",
+                    date=package_date,
+                )
+                package_result = package_sentinel2_combined_date(
+                    input_dir=output_dir,
+                    date=package_date,
+                    bbox=bbox,
+                    output_dir=package_output_dir,
+                    target_resolution_m=(
+                        float(sentinel2_target_grid.get("resolution_m", 10.0))
+                        if sentinel2_target_grid is not None
+                        else 10.0
+                    ),
+                    target_epsg=None,
+                    target_grid=sentinel2_target_grid,
+                    add_valid_data_mask=True,
+                    overwrite=overwrite,
+                    verbose=verbose,
+                    l2a_product_dirs=l2a_product_dirs,
+                    l1c_product_dirs=l1c_product_dirs,
+                    mosaic_products=len(l2a_product_dirs) > 1,
+                )
+                package_results.append(package_result)
+                cleanup_result = _cleanup_packaged_sentinel2_sources(
+                    package_result,
+                    output_dir=output_dir,
+                    verbose=verbose,
+                )
+                result["source_cleanup"].append(
+                    {"date": package_date, **cleanup_result}
+                )
+            except Exception as exc:
+                package_results.append(
+                    {"status": "failed", "date": package_date, "error": str(exc)}
+                )
 
     result["package_results"] = package_results
     result["package_counts"] = {
         "dates": len(package_results),
         "packages": sum(row.get("package_count", 0) for row in package_results),
-        "failed_dates": sum(1 for row in package_results if row.get("status") == "failed"),
+        "failed_dates": sum(
+            1 for row in package_results if row.get("status") == "failed"
+        ),
         "failed_packages": sum(row.get("failed", 0) for row in package_results),
-        "source_product_dirs_deleted": sum(row.get("deleted_product_dir_count", 0) for row in result.get("source_cleanup", [])),
-        "source_cleanup_failures": sum(len(row.get("cleanup_failures", [])) for row in result.get("source_cleanup", [])),
-        "source_packages_retained_for_safety": sum(len(row.get("skipped_packages", [])) for row in result.get("source_cleanup", [])),
+        "source_product_dirs_deleted": sum(
+            row.get("deleted_product_dir_count", 0)
+            for row in result.get("source_cleanup", [])
+        ),
+        "source_cleanup_failures": sum(
+            len(row.get("cleanup_failures", []))
+            for row in result.get("source_cleanup", [])
+        ),
+        "source_packages_retained_for_safety": sum(
+            len(row.get("skipped_packages", []))
+            for row in result.get("source_cleanup", [])
+        ),
     }
     return result
 
@@ -1230,6 +1429,7 @@ def download_available_assets_from_s3(
     preferred_l2a_item_id: str | None = None,
     preferred_l2a_item_ids: list[str] | None = None,
     sentinel2_target_grid: dict[str, Any] | None = None,
+    sentinel2_package_date: str | None = None,
     sentinel1_target_grid: dict[str, Any] | None = None,
     sentinel3_target_grid: dict[str, Any] | None = None,
     cleanup_sentinel1_sources: bool = False,
@@ -1268,6 +1468,7 @@ def download_available_assets_from_s3(
             preferred_l2a_item_ids=preferred_l2a_item_ids,
             single_largest_item=single_largest_item,
             sentinel2_target_grid=sentinel2_target_grid,
+            sentinel2_package_date=sentinel2_package_date,
         )
 
     if package_bands:

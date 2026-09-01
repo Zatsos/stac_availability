@@ -1825,21 +1825,21 @@ def package_olci_l1_mosaic(
     cleanup_source_products: bool = False,
     minimum_valid_coverage_percent: float | None = None,
 ) -> dict[str, Any]:
-    """Build ONE AOI-wide 21-band OLCI package from the selected scene union."""
+    """Write one 21-band OLCI mosaic without retaining all bands in RAM."""
     selected_dirs = sorted(
         {Path(path).expanduser().resolve() for path in product_dirs_value},
         key=lambda path: path.name.lower(),
     )
     if not selected_dirs:
-        raise Sentinel3PackagingError("No OLCI product folders were selected for mosaicking.")
-
+        raise Sentinel3PackagingError(
+            "No OLCI product folders were selected for mosaicking."
+        )
     missing_dirs = [path for path in selected_dirs if not path.is_dir()]
     if missing_dirs:
         raise Sentinel3PackagingError(
             "Selected OLCI product folder(s) do not exist:\n  - "
             + "\n  - ".join(str(path) for path in missing_dirs)
         )
-
     if minimum_valid_coverage_percent is not None:
         minimum_valid_coverage_percent = float(minimum_valid_coverage_percent)
         if not 0.0 <= minimum_valid_coverage_percent <= 100.0:
@@ -1848,24 +1848,15 @@ def package_olci_l1_mosaic(
             )
 
     collection = normalize_collection(collection)
-    profile = product_profile(collection)
-    target_grid, explicit_target_grid = _resolve_olci_target_grid(
+    product = product_profile(collection)
+    grid, explicit_target_grid = _resolve_olci_target_grid(
         bbox,
         target_resolution_m=float(target_resolution_m),
         target_epsg=target_epsg,
         target_grid=target_grid,
     )
 
-    # IMPORTANT: do not derive OLCI geometry from a rectangular min/max
-    # lon/lat envelope. OLCI is a curved/rotated swath. Package directly from
-    # clipped NetCDF radiances plus geo_coordinates using GCP-based reprojection
-    # onto the requested target grid. This preserves the true per-pixel
-    # geolocation and prevents a visually rotated/misregistered Crete coastline.
-    arrays: list[ArraySource] = []
-    valid_masks: list[np.ndarray] = []
-    band_records: list[dict[str, Any]] = []
     missing_product_bands: list[dict[str, Any]] = []
-
     for product_dir in selected_dirs:
         missing_here = [
             band_name
@@ -1879,61 +1870,20 @@ def package_olci_l1_mosaic(
                 {"product_dir": str(product_dir), "missing_bands": missing_here}
             )
     if missing_product_bands:
-        preview = " | ".join(
-            f"{row['product_dir']}: {', '.join(row['missing_bands'])}"
-            for row in missing_product_bands
-        )
         raise Sentinel3PackagingError(
-            "Accurate OLCI packaging requires the clipped radiance NetCDFs and "
-            "geo_coordinates for every selected scene. Missing: " + preview
-        )
-
-    for band_name in _olci_expected_band_names():
-        mosaic, valid, sources_used, source_files, geolocation_files = (
-            _mosaic_olci_band_from_netcdf(
-                selected_dirs,
-                band_name,
-                target_grid,
+            "Accurate OLCI packaging requires all clipped radiance NetCDFs and "
+            "geo_coordinates. Missing: "
+            + " | ".join(
+                f"{row['product_dir']}: {', '.join(row['missing_bands'])}"
+                for row in missing_product_bands
             )
         )
-        arrays.append(
-            ArraySource(
-                array=mosaic,
-                band_name=band_name,
-                source_path=";".join(source_files),
-                source_dtype="float32",
-                source_nodata=NODATA_FLOAT32,
-            )
-        )
-        valid_masks.append(valid)
-        band_records.append(
-            {
-                "name": band_name,
-                "source_files": source_files,
-                "geolocation_files": geolocation_files,
-                "source_scene_count": len(source_files),
-                "sources_used": sources_used,
-                "resampling": "nearest",
-                "geolocation_method": "2d_lat_lon_gcp_direct_to_target_grid",
-            }
-        )
 
-    valid_coverage_percent = _common_olci_valid_coverage_percent(valid_masks)
-    if (
-        minimum_valid_coverage_percent is not None
-        and valid_coverage_percent + 1e-9 < minimum_valid_coverage_percent
-    ):
-        raise Sentinel3PackagingError(
-            "The mosaicked OLCI package covers only "
-            f"{valid_coverage_percent:.2f}% of the target AOI grid where all 21 "
-            f"bands are valid; required at least {minimum_valid_coverage_percent:.2f}%."
-        )
-
-    if len(selected_dirs) == 1:
-        package_name = f"{profile.package_prefix}_00"
-    else:
-        package_name = f"{profile.package_prefix}_MOSAIC_{len(selected_dirs):02d}"
-
+    package_name = (
+        f"{product.package_prefix}_00"
+        if len(selected_dirs) == 1
+        else f"{product.package_prefix}_MOSAIC_{len(selected_dirs):02d}"
+    )
     package_dir = Path(output_dir) / collection / date / package_name
     package_dir.mkdir(parents=True, exist_ok=True)
     output_tif = package_dir / (
@@ -1941,41 +1891,133 @@ def package_olci_l1_mosaic(
         if explicit_target_grid
         else "measurements_300m.tif"
     )
+    metadata_path = package_dir / "package_metadata.json"
 
-    # A package created by the older rectangular-bounds converter may have
-    # the correct outer CRS/transform but wrong internal geolocation. Rebuild
-    # it once unless it carries the new direct-swath geolocation tag.
     effective_overwrite = bool(overwrite)
     if output_tif.is_file() and not effective_overwrite:
         try:
             with rasterio.open(output_tif) as existing:
-                method = existing.tags().get("olci_geolocation_method")
-            if method != "2d_lat_lon_gcp_direct_to_target_grid":
-                effective_overwrite = True
+                correct = bool(
+                    existing.count == 21
+                    and existing.descriptions == tuple(_olci_expected_band_names())
+                    and existing.crs == grid["crs"]
+                    and existing.transform == grid["transform"]
+                    and existing.width == grid["width"]
+                    and existing.height == grid["height"]
+                    and existing.tags().get("olci_geolocation_method")
+                    == "2d_lat_lon_gcp_direct_to_target_grid"
+                )
+            if correct:
+                return {
+                    "status": "skipped_existing",
+                    "package_dir": str(package_dir),
+                    "output_tif": str(output_tif),
+                    "output_metadata": str(metadata_path) if metadata_path.is_file() else None,
+                    "package_count": 1,
+                    "band_count": 21,
+                    "band_names": _olci_expected_band_names(),
+                    "source_product_dirs": [str(path) for path in selected_dirs],
+                    "source_scene_count": len(selected_dirs),
+                    "mosaic_products": len(selected_dirs) > 1,
+                    "aligned_to_explicit_target_grid": explicit_target_grid,
+                    "target_grid_fingerprint": target_grid_fingerprint(grid),
+                    "package_verified": True,
+                }
+            effective_overwrite = True
         except Exception:
             effective_overwrite = True
 
-    written = write_float32_stack(
-        output_tif,
-        arrays,
-        target_grid,
-        effective_overwrite,
+    profile = {
+        "driver": "GTiff",
+        "height": int(grid["height"]),
+        "width": int(grid["width"]),
+        "count": 21,
+        "dtype": "float32",
+        "crs": grid["crs"],
+        "transform": grid["transform"],
+        "nodata": NODATA_FLOAT32,
+        "compress": "deflate",
+        "predictor": 3,
+        "tiled": True,
+        "blockxsize": 256,
+        "blockysize": 256,
+        "BIGTIFF": "IF_SAFER",
+    }
+    temporary = output_tif.with_suffix(".tmp.tif")
+    temporary.unlink(missing_ok=True)
+    common_valid = np.ones(
+        (int(grid["height"]), int(grid["width"])),
+        dtype=bool,
     )
-    if written is not None:
-        with rasterio.open(written, "r+") as tagged:
-            tagged.update_tags(
-                olci_geolocation_method="2d_lat_lon_gcp_direct_to_target_grid",
-                target_grid_fingerprint=target_grid_fingerprint(target_grid),
-            )
-    manifests = _copy_olci_source_manifests(selected_dirs, package_dir)
+    band_records: list[dict[str, Any]] = []
 
+    try:
+        with rasterio.open(temporary, "w", **profile) as dst:
+            for band_index, band_name in enumerate(
+                _olci_expected_band_names(),
+                start=1,
+            ):
+                mosaic, valid, sources_used, source_files, geolocation_files = (
+                    _mosaic_olci_band_from_netcdf(
+                        selected_dirs,
+                        band_name,
+                        grid,
+                    )
+                )
+                dst.write(mosaic.astype(np.float32, copy=False), band_index)
+                dst.set_band_description(band_index, band_name)
+                common_valid &= valid
+                band_records.append(
+                    {
+                        "index": band_index,
+                        "name": band_name,
+                        "source_files": source_files,
+                        "geolocation_files": geolocation_files,
+                        "source_scene_count": len(source_files),
+                        "sources_used": sources_used,
+                        "resampling": "nearest",
+                        "geolocation_method": "2d_lat_lon_gcp_direct_to_target_grid",
+                    }
+                )
+                del mosaic, valid
+
+            valid_coverage_percent = (
+                100.0 * float(common_valid.sum()) / float(common_valid.size)
+                if common_valid.size
+                else 0.0
+            )
+            if (
+                minimum_valid_coverage_percent is not None
+                and valid_coverage_percent + 1e-9
+                < minimum_valid_coverage_percent
+            ):
+                raise Sentinel3PackagingError(
+                    "The mosaicked OLCI package covers only "
+                    f"{valid_coverage_percent:.2f}% of the target AOI grid where "
+                    "all 21 bands are valid; required at least "
+                    f"{minimum_valid_coverage_percent:.2f}%."
+                )
+            dst.update_tags(
+                collection=collection,
+                date=date,
+                band_names=",".join(_olci_expected_band_names()),
+                olci_geolocation_method="2d_lat_lon_gcp_direct_to_target_grid",
+                target_grid_fingerprint=target_grid_fingerprint(grid),
+                package_layout="memory_bounded_21_band_aoi_mosaic",
+                native_olci_resolution_m="300",
+            )
+        temporary.replace(output_tif)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+    manifests = _copy_olci_source_manifests(selected_dirs, package_dir)
     metadata = {
         "package_type": "sentinel3_olci_l1_efr_aoi_mosaic",
         "collection": collection,
         "date": date,
         "bbox_epsg4326": [float(value) for value in bbox],
-        "target_grid": target_grid_metadata(target_grid),
-        "target_grid_fingerprint": target_grid_fingerprint(target_grid),
+        "target_grid": target_grid_metadata(grid),
+        "target_grid_fingerprint": target_grid_fingerprint(grid),
         "aligned_to_explicit_target_grid": explicit_target_grid,
         "native_olci_resolution_m": 300.0,
         "source_product_dirs": [str(path) for path in selected_dirs],
@@ -1984,46 +2026,33 @@ def package_olci_l1_mosaic(
         "band_count": 21,
         "band_names": _olci_expected_band_names(),
         "bands": band_records,
-        "missing_product_bands": missing_product_bands,
         "valid_coverage_percent": valid_coverage_percent,
         "minimum_valid_coverage_percent": minimum_valid_coverage_percent,
         "resampling": "nearest",
         "source_manifests": manifests,
-        "notes": [
-            "Only the 21 OLCI Level-1 EFR radiance bands are packaged.",
-            "When multiple selected OLCI scenes are required, each band is reprojected to one common AOI target grid and first-valid-pixel mosaicked.",
-            "An explicit cross-sensor reference grid may be 10 m; this only repeats native ~300 m OLCI observations and does not create 10 m OLCI detail.",
-            "The package contains one AOI-wide raster, not one raster per intersecting STAC item.",
-            "qualityFlags.nc is used only during temporary date/cloud screening and is not retained here.",
-            "Nearest-neighbour avoids inventing interpolated radiance values.",
-        ],
+        "memory_policy": "one target band at a time; 21 full bands are never retained in RAM",
+        "output_tif": str(output_tif),
     }
-    metadata_path = package_dir / "package_metadata.json"
     metadata_path.write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False, default=_json_default),
         encoding="utf-8",
     )
 
-    # Verify the completed final package before any destructive source cleanup.
-    expected_descriptions = tuple(_olci_expected_band_names())
     with rasterio.open(output_tif) as check:
         package_verified = bool(
             check.count == 21
-            and check.descriptions == expected_descriptions
-            and check.crs == target_grid["crs"]
-            and check.transform == target_grid["transform"]
-            and check.width == target_grid["width"]
-            and check.height == target_grid["height"]
+            and check.descriptions == tuple(_olci_expected_band_names())
+            and check.crs == grid["crs"]
+            and check.transform == grid["transform"]
+            and check.width == grid["width"]
+            and check.height == grid["height"]
         )
-    if not package_verified or not metadata_path.is_file():
+    if not package_verified:
+        output_tif.unlink(missing_ok=True)
         raise Sentinel3PackagingError(
-            "Post-write verification failed for the AOI-wide OLCI package; "
-            "source products were retained."
+            "Post-write verification failed for the AOI-wide OLCI package."
         )
 
-    # Remove old per-scene final packages (_00, _01, ...) once the new
-    # multi-scene AOI mosaic has been written successfully. The downloaded
-    # source product folders are separate and are not affected by this.
     removed_legacy_package_dirs: list[str] = []
     if len(selected_dirs) > 1:
         legacy_pattern = re.compile(r"^S3_OLCI_L1_EFR_\d{2}$", re.IGNORECASE)
@@ -2039,32 +2068,31 @@ def package_olci_l1_mosaic(
     deleted_netcdfs: list[str] = []
     deleted_source_product_dirs: list[str] = []
     if cleanup_source_products:
-        # This mirrors the successful-package cleanup used by the S1/S2 flows:
-        # the final package is self-contained, so selected intermediate download
-        # folders can be removed only after the 21-band package is verified.
-        for product_dir in selected_dirs:
+        for source_dir in selected_dirs:
             try:
-                if product_dir.exists():
-                    shutil.rmtree(product_dir)
-                    deleted_source_product_dirs.append(str(product_dir))
+                if source_dir.exists():
+                    shutil.rmtree(source_dir)
+                    deleted_source_product_dirs.append(str(source_dir))
             except OSError:
                 continue
-        # Remove the now-empty collection/date download folder if possible.
-        parents = {path.parent for path in selected_dirs}
-        for parent in sorted(parents, key=lambda path: len(path.parts), reverse=True):
+        for parent in sorted(
+            {path.parent for path in selected_dirs},
+            key=lambda path: len(path.parts),
+            reverse=True,
+        ):
             try:
                 if parent.exists() and not any(parent.iterdir()):
                     parent.rmdir()
             except OSError:
                 pass
     elif cleanup_source_netcdfs:
-        for product_dir in selected_dirs:
-            deleted_netcdfs.extend(remove_source_netcdfs(product_dir))
+        for source_dir in selected_dirs:
+            deleted_netcdfs.extend(remove_source_netcdfs(source_dir))
 
     return {
         "status": "packaged",
         "package_dir": str(package_dir),
-        "output_tif": str(written) if written else None,
+        "output_tif": str(output_tif),
         "output_metadata": str(metadata_path),
         "package_count": 1,
         "band_count": 21,
@@ -2075,12 +2103,12 @@ def package_olci_l1_mosaic(
         "valid_coverage_percent": valid_coverage_percent,
         "minimum_valid_coverage_percent": minimum_valid_coverage_percent,
         "aligned_to_explicit_target_grid": explicit_target_grid,
-        "target_grid_fingerprint": target_grid_fingerprint(target_grid),
-        "target_crs": str(target_grid["crs"]),
-        "target_width": int(target_grid["width"]),
-        "target_height": int(target_grid["height"]),
-        "target_resolution_m": float(target_grid["resolution_m"]),
-        "target_transform": [float(value) for value in list(target_grid["transform"])[:6]],
+        "target_grid_fingerprint": target_grid_fingerprint(grid),
+        "target_crs": str(grid["crs"]),
+        "target_width": int(grid["width"]),
+        "target_height": int(grid["height"]),
+        "target_resolution_m": float(grid["resolution_m"]),
+        "target_transform": [float(value) for value in list(grid["transform"])[:6]],
         "package_verified": package_verified,
         "deleted_netcdf_count": len(deleted_netcdfs),
         "deleted_netcdfs": deleted_netcdfs,
@@ -2392,3 +2420,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

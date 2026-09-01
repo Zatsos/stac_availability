@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import tempfile
@@ -1197,19 +1198,35 @@ def _evaluate_candidate_aoi_cloud(
         )
         evaluated_products.append(product)
 
-    # Multiple STAC records can occasionally describe the same MGRS tile.
-    # Such records add no spatial coverage, so keep only the best cloud/size
-    # product for each tile before solving the set-cover problem.
-    by_tile: dict[str, list[dict[str, Any]]] = {}
+    # A single MGRS tile can be intersected by more than one Sentinel-2
+    # relative orbit on the same calendar date. Those products DO NOT always
+    # have identical usable footprints: each orbit can contribute a different
+    # partial slice of the tile. Collapsing only by MGRS tile therefore loses
+    # real geometry and was the reason a full-Crete geometry combination could
+    # reach >=98% before cloud evaluation but drop below the target afterwards.
+    #
+    # Deduplicate only products that represent the same spatial acquisition
+    # family: MGRS tile + relative orbit. If the orbit cannot be determined,
+    # keep the item independently rather than risk deleting unique coverage.
+    by_spatial_source: dict[str, list[dict[str, Any]]] = {}
     for row in evaluated_products:
         tile = row.get("selected_mgrs_tile")
-        key = str(tile) if tile else f"ITEM::{row.get('selected_l2a_item_id')}"
-        by_tile.setdefault(key, []).append(row)
+        item = row.get("item") if isinstance(row.get("item"), dict) else {}
+        relative_orbit = _extract_sentinel2_relative_orbit(item)
+        item_id = str(row.get("selected_l2a_item_id") or "")
+        if tile and relative_orbit:
+            key = f"{str(tile).upper()}::{relative_orbit}"
+        else:
+            key = f"ITEM::{item_id}"
+        row["selected_relative_orbit"] = relative_orbit
+        row["spatial_source_key"] = key
+        by_spatial_source.setdefault(key, []).append(row)
 
     tile_rows = [
         min(rows, key=lambda row: _tile_product_sort_key(row, max_cloud_cover))
-        for _, rows in sorted(by_tile.items())
+        for _, rows in sorted(by_spatial_source.items())
     ]
+    output["distinct_spatial_source_count"] = len(tile_rows)
 
     if measurable:
         combination = _choose_minimal_tile_combination(
@@ -1296,6 +1313,7 @@ def _evaluate_candidate_aoi_cloud(
             {
                 "item_id": row.get("selected_l2a_item_id"),
                 "mgrs_tile": row.get("selected_mgrs_tile"),
+                "relative_orbit": row.get("selected_relative_orbit"),
                 "coverage_tier": row.get("coverage_tier"),
                 "aoi_coverage_percent": row.get("aoi_coverage_percent"),
                 "buffered_aoi_coverage_percent": row.get("buffered_aoi_coverage_percent"),
@@ -1311,6 +1329,7 @@ def _evaluate_candidate_aoi_cloud(
         {
             "item_id": row.get("selected_l2a_item_id"),
             "mgrs_tile": row.get("selected_mgrs_tile"),
+            "relative_orbit": row.get("selected_relative_orbit"),
             "aoi_coverage_percent": row.get("aoi_coverage_percent"),
             "buffered_aoi_coverage_percent": row.get("buffered_aoi_coverage_percent"),
             "aoi_cloud_fraction": row.get("aoi_cloud_fraction"),
@@ -1565,6 +1584,761 @@ def _selection_record(
 
 
 
+
+def _extract_sentinel2_relative_orbit(item: dict[str, Any]) -> str | None:
+    """Return a stable Sentinel-2 relative-orbit token when available."""
+    properties = item.get("properties")
+    if isinstance(properties, dict):
+        for key in (
+            "sat:relative_orbit",
+            "sat:relative_orbit_number",
+            "s2:relative_orbit",
+            "relative_orbit",
+            "relativeOrbitNumber",
+        ):
+            value = properties.get(key)
+            if value is None or str(value).strip() == "":
+                continue
+            try:
+                return f"R{int(value):03d}"
+            except (TypeError, ValueError):
+                token = str(value).strip().upper()
+                match = re.search(r"(?:^|[^0-9])R?(\d{1,3})(?:$|[^0-9])", token)
+                if match:
+                    return f"R{int(match.group(1)):03d}"
+
+    match = re.search(r"_R(\d{3})_", str(item.get("id") or "").upper())
+    return f"R{match.group(1)}" if match else None
+
+
+def _sentinel2_candidate_family(candidate: dict[str, Any]) -> str:
+    """Group dates that describe the same ground-track/footprint family."""
+    items = list(candidate.get("items") or [])
+    orbits = sorted(
+        {
+            value
+            for item in items
+            if (value := _extract_sentinel2_relative_orbit(item)) is not None
+        }
+    )
+    if orbits:
+        return "orbit:" + ",".join(orbits)
+
+    tiles = sorted(
+        {
+            value
+            for item in items
+            if (value := _extract_mgrs_tile(item)) is not None
+        }
+    )
+    if tiles:
+        return "tiles:" + ",".join(tiles)
+
+    # Last-resort grouping. Keeping dates separate is safer than merging
+    # unknown acquisition footprints into one artificial family.
+    date_value = candidate.get("date")
+    return "date:" + (
+        date_value.isoformat()
+        if isinstance(date_value, date_type)
+        else str(date_value)
+    )
+
+
+def _sentinel2_union_metrics_for_items(
+    items: Sequence[dict[str, Any]],
+    bbox: list[float],
+    *,
+    excellent_aoi_coverage: float,
+    preferred_aoi_coverage: float,
+    minimum_aoi_coverage: float,
+    aoi_edge_buffer_meters: float,
+) -> dict[str, Any]:
+    return _candidate_union_coverage_metrics(
+        items,
+        bbox,
+        excellent_aoi_coverage=excellent_aoi_coverage,
+        preferred_aoi_coverage=preferred_aoi_coverage,
+        minimum_aoi_coverage=minimum_aoi_coverage,
+        aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+    )
+
+
+def _selected_sentinel2_items(row: dict[str, Any]) -> list[dict[str, Any]]:
+    wanted = {
+        str(value)
+        for value in row.get("selected_l2a_item_ids", [])
+        if str(value).strip()
+    }
+    return [
+        item
+        for item in row.get("items", [])
+        if str(item.get("id") or "") in wanted
+    ]
+
+
+def _choose_required_sentinel2_families(
+    candidates: Sequence[dict[str, Any]],
+    bbox: list[float],
+    target: date_type,
+    *,
+    coverage_target: float,
+    excellent_aoi_coverage: float,
+    preferred_aoi_coverage: float,
+    minimum_aoi_coverage: float,
+    aoi_edge_buffer_meters: float,
+) -> dict[str, Any]:
+    """Find the minimum ground-track families needed to cover a large AOI."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for candidate in candidates:
+        if not candidate.get("items"):
+            continue
+        grouped.setdefault(_sentinel2_candidate_family(candidate), []).append(candidate)
+
+    representatives: list[dict[str, Any]] = []
+    for family, rows in grouped.items():
+        ranked: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        for row in rows:
+            union = _sentinel2_union_metrics_for_items(
+                row.get("items", []),
+                bbox,
+                excellent_aoi_coverage=excellent_aoi_coverage,
+                preferred_aoi_coverage=preferred_aoi_coverage,
+                minimum_aoi_coverage=minimum_aoi_coverage,
+                aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+            )
+            coverage = float(union.get("date_aoi_union_coverage_percent") or 0.0)
+            buffered = float(
+                union.get("date_buffered_aoi_union_coverage_percent") or 0.0
+            )
+            cloud = row.get("stac_min_cloud_cover")
+            date_value = row["date"]
+            ranked.append(
+                (
+                    (
+                        -coverage,
+                        -buffered,
+                        abs((date_value - target).days),
+                        float(cloud) if isinstance(cloud, (int, float)) else 1e9,
+                        date_value.toordinal(),
+                    ),
+                    {**row, "family": family},
+                )
+            )
+        if ranked:
+            representatives.append(min(ranked, key=lambda value: value[0])[1])
+
+    if not representatives:
+        return {
+            "families": [],
+            "coverage_percent": 0.0,
+            "coverage_target_met": False,
+            "selection_algorithm": "none",
+        }
+
+    best_unmet: dict[str, Any] | None = None
+    max_exact = min(len(representatives), 8)
+    for size in range(1, max_exact + 1):
+        qualifying: list[dict[str, Any]] = []
+        for combo in combinations(representatives, size):
+            items = [
+                item
+                for candidate in combo
+                for item in candidate.get("items", [])
+            ]
+            union = _sentinel2_union_metrics_for_items(
+                items,
+                bbox,
+                excellent_aoi_coverage=excellent_aoi_coverage,
+                preferred_aoi_coverage=preferred_aoi_coverage,
+                minimum_aoi_coverage=minimum_aoi_coverage,
+                aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+            )
+            coverage = float(union.get("date_aoi_union_coverage_percent") or 0.0)
+            record = {
+                "families": [str(row["family"]) for row in combo],
+                "coverage_percent": coverage,
+                "buffered_coverage_percent": union.get(
+                    "date_buffered_aoi_union_coverage_percent"
+                ),
+                "coverage_target_met": coverage + 1e-9 >= float(coverage_target),
+                "representative_dates": [row["date"] for row in combo],
+                "selection_algorithm": "exact_minimum_ground_track_set",
+            }
+            if best_unmet is None or coverage > float(
+                best_unmet.get("coverage_percent") or 0.0
+            ):
+                best_unmet = record
+            if record["coverage_target_met"]:
+                qualifying.append(record)
+
+        if qualifying:
+            return min(
+                qualifying,
+                key=lambda row: (
+                    max(abs((value - target).days) for value in row["representative_dates"]),
+                    sum(abs((value - target).days) for value in row["representative_dates"]),
+                    -float(row["coverage_percent"]),
+                    tuple(row["families"]),
+                ),
+            )
+
+    return best_unmet or {
+        "families": [],
+        "coverage_percent": 0.0,
+        "coverage_target_met": False,
+        "selection_algorithm": "none",
+    }
+
+
+def _cross_date_candidate_pool(
+    candidates: Sequence[dict[str, Any]],
+    required_families: Sequence[str],
+    target: date_type,
+    *,
+    cloud_detail_candidates: int,
+) -> list[dict[str, Any]]:
+    """Choose nearby and low-metadata-cloud alternatives per ground track."""
+    by_family: dict[str, list[dict[str, Any]]] = {
+        str(value): [] for value in required_families
+    }
+    for candidate in candidates:
+        family = _sentinel2_candidate_family(candidate)
+        if family in by_family:
+            by_family[family].append(candidate)
+
+    family_count = max(1, len(by_family))
+    per_family = max(
+        2,
+        min(4, int(math.ceil(max(1, int(cloud_detail_candidates)) / family_count)) + 1),
+    )
+    selected: dict[date_type, dict[str, Any]] = {}
+
+    for family, rows in by_family.items():
+        temporal = sorted(
+            rows,
+            key=lambda row: (
+                abs((row["date"] - target).days),
+                row["date"].toordinal(),
+            ),
+        )[:per_family]
+        cloud_ranked = sorted(
+            rows,
+            key=lambda row: (
+                float(row["stac_min_cloud_cover"])
+                if isinstance(row.get("stac_min_cloud_cover"), (int, float))
+                else 1e9,
+                abs((row["date"] - target).days),
+                row["date"].toordinal(),
+            ),
+        )[:per_family]
+        coverage_ranked = sorted(
+            rows,
+            key=lambda row: (
+                -float(row.get("date_aoi_union_coverage_percent") or 0.0),
+                abs((row["date"] - target).days),
+            ),
+        )[:1]
+
+        for row in [*temporal, *cloud_ranked, *coverage_ranked]:
+            selected[row["date"]] = {**row, "acquisition_family": family}
+
+    return sorted(
+        selected.values(),
+        key=lambda row: (
+            abs((row["date"] - target).days),
+            row["date"].toordinal(),
+        ),
+    )
+
+
+def _choose_cross_date_sentinel2_combination(
+    evaluated: Sequence[dict[str, Any]],
+    bbox: list[float],
+    target: date_type,
+    *,
+    coverage_target: float,
+    max_cloud_cover: float | None,
+    excellent_aoi_coverage: float,
+    preferred_aoi_coverage: float,
+    minimum_aoi_coverage: float,
+    aoi_edge_buffer_meters: float,
+) -> dict[str, Any]:
+    rows = [
+        row
+        for row in evaluated
+        if row.get("selected_l2a_item_ids")
+        and _selected_sentinel2_items(row)
+    ]
+    if not rows:
+        return {
+            "selected_rows": [],
+            "coverage_percent": 0.0,
+            "coverage_target_met": False,
+            "selection_algorithm": "none",
+        }
+
+    best_unmet: dict[str, Any] | None = None
+    max_size = min(len(rows), 5)
+    for size in range(1, max_size + 1):
+        qualifying: list[dict[str, Any]] = []
+        for combo in combinations(rows, size):
+            families = [str(row.get("acquisition_family") or "") for row in combo]
+            if len(set(families)) != len(families):
+                continue
+
+            items = [
+                item
+                for row in combo
+                for item in _selected_sentinel2_items(row)
+            ]
+            union = _sentinel2_union_metrics_for_items(
+                items,
+                bbox,
+                excellent_aoi_coverage=excellent_aoi_coverage,
+                preferred_aoi_coverage=preferred_aoi_coverage,
+                minimum_aoi_coverage=minimum_aoi_coverage,
+                aoi_edge_buffer_meters=aoi_edge_buffer_meters,
+            )
+            coverage = float(union.get("date_aoi_union_coverage_percent") or 0.0)
+
+            row_clouds = [
+                float(row["aoi_cloud_fraction"])
+                for row in combo
+                if isinstance(row.get("aoi_cloud_fraction"), (int, float))
+            ]
+            max_cloud_values = [
+                float(row["max_selected_tile_cloud_fraction"])
+                for row in combo
+                if isinstance(
+                    row.get("max_selected_tile_cloud_fraction"), (int, float)
+                )
+            ]
+            weighted_sum = 0.0
+            weighted_denominator = 0.0
+            for row in combo:
+                value = row.get("aoi_cloud_fraction")
+                if not isinstance(value, (int, float)):
+                    continue
+                weight = max(float(row.get("aoi_coverage_percent") or 0.0), 1e-9)
+                weighted_sum += float(value) * weight
+                weighted_denominator += weight
+            weighted_cloud = (
+                weighted_sum / weighted_denominator
+                if weighted_denominator > 0.0
+                else None
+            )
+            all_pass = bool(combo) and all(
+                row.get("all_selected_tiles_pass_cloud_threshold") is True
+                for row in combo
+            )
+            if max_cloud_cover is None:
+                all_pass = True
+
+            dates = [row["date"] for row in combo]
+            record = {
+                "selected_rows": list(combo),
+                "coverage_percent": coverage,
+                "buffered_coverage_percent": union.get(
+                    "date_buffered_aoi_union_coverage_percent"
+                ),
+                "coverage_target_met": coverage + 1e-9 >= float(coverage_target),
+                "weighted_cloud_fraction": weighted_cloud,
+                "max_selected_tile_cloud_fraction": (
+                    max(max_cloud_values)
+                    if max_cloud_values
+                    else max(row_clouds)
+                    if row_clouds
+                    else None
+                ),
+                "all_selected_tiles_pass_cloud_threshold": all_pass,
+                "dates": dates,
+                "selection_algorithm": "exact_minimum_multi_date_ground_track_set",
+            }
+            if best_unmet is None or coverage > float(
+                best_unmet.get("coverage_percent") or 0.0
+            ):
+                best_unmet = record
+            if record["coverage_target_met"]:
+                qualifying.append(record)
+
+        if qualifying:
+            return min(
+                qualifying,
+                key=lambda row: (
+                    0 if row["all_selected_tiles_pass_cloud_threshold"] else 1,
+                    float(row["max_selected_tile_cloud_fraction"])
+                    if isinstance(
+                        row.get("max_selected_tile_cloud_fraction"), (int, float)
+                    )
+                    else 1e9,
+                    float(row["weighted_cloud_fraction"])
+                    if isinstance(row.get("weighted_cloud_fraction"), (int, float))
+                    else 1e9,
+                    max(abs((value - target).days) for value in row["dates"]),
+                    sum(abs((value - target).days) for value in row["dates"]),
+                    (max(row["dates"]) - min(row["dates"])).days,
+                    sum(
+                        int(candidate.get("selected_tile_count") or 0)
+                        for candidate in row["selected_rows"]
+                    ),
+                    -float(row["coverage_percent"]),
+                    tuple(value.isoformat() for value in row["dates"]),
+                ),
+            )
+
+    return best_unmet or {
+        "selected_rows": [],
+        "coverage_percent": 0.0,
+        "coverage_target_met": False,
+        "selection_algorithm": "none",
+    }
+
+
+def _merge_cross_date_sentinel2_selection(
+    combination: dict[str, Any],
+    target: date_type,
+    *,
+    coverage_target: float,
+    excellent_aoi_coverage: float,
+    preferred_aoi_coverage: float,
+    minimum_aoi_coverage: float,
+) -> dict[str, Any]:
+    rows = list(combination.get("selected_rows") or [])
+    if not rows:
+        raise EventDatasetError("No multi-date Sentinel-2 source set was selected.")
+
+    ids: list[str] = []
+    tiles: list[str] = []
+    selected_products: list[dict[str, Any]] = []
+    selected_item_dates: dict[str, str] = {}
+    for row in rows:
+        row_date = row["date"].isoformat()
+        for item_id in row.get("selected_l2a_item_ids", []):
+            token = str(item_id)
+            if token and token not in ids:
+                ids.append(token)
+                selected_item_dates[token] = row_date
+        for tile in row.get("selected_mgrs_tiles", []):
+            token = str(tile)
+            if token and token not in tiles:
+                tiles.append(token)
+        for product in row.get("selected_products", []):
+            selected_products.append(
+                {
+                    **product,
+                    "source_date": row_date,
+                    "acquisition_family": row.get("acquisition_family"),
+                }
+            )
+
+    source_dates = sorted({row["date"] for row in rows})
+    representative_date = min(
+        source_dates,
+        key=lambda value: (
+            abs((value - target).days),
+            0 if value <= target else 1,
+            value.toordinal(),
+        ),
+    )
+    coverage = float(combination.get("coverage_percent") or 0.0)
+    tier, rank = _coverage_tier(
+        coverage,
+        excellent_aoi_coverage=excellent_aoi_coverage,
+        preferred_aoi_coverage=preferred_aoi_coverage,
+        minimum_aoi_coverage=minimum_aoi_coverage,
+    )
+    weighted_cloud = combination.get("weighted_cloud_fraction")
+
+    return {
+        "date": representative_date,
+        "selected_dates": source_dates,
+        "selected_item_dates": selected_item_dates,
+        "source_date_count": len(source_dates),
+        "multi_date_mosaic": len(source_dates) > 1,
+        "selected_l2a_item_id": ids[0] if len(ids) == 1 else None,
+        "selected_l2a_item_ids": ids,
+        "selected_mgrs_tile": tiles[0] if len(tiles) == 1 else None,
+        "selected_mgrs_tiles": tiles,
+        "selected_tile_count": len(ids),
+        "selection_mode": "multi_date_multi_track_mosaic",
+        "aoi_coverage_percent": coverage,
+        "buffered_aoi_coverage_percent": combination.get(
+            "buffered_coverage_percent"
+        ),
+        "coverage_tier": tier,
+        "coverage_tier_rank": rank,
+        "multi_tile_coverage_target": float(coverage_target),
+        "coverage_target_met": bool(combination.get("coverage_target_met")),
+        "combination_selection_algorithm": combination.get("selection_algorithm"),
+        "combination_count_evaluated": 0,
+        "aoi_cloud_fraction": weighted_cloud,
+        "max_selected_tile_cloud_fraction": combination.get(
+            "max_selected_tile_cloud_fraction"
+        ),
+        "all_selected_tiles_pass_cloud_threshold": combination.get(
+            "all_selected_tiles_pass_cloud_threshold"
+        ),
+        "aoi_mean_cloud_probability": None,
+        "aoi_p90_cloud_probability": None,
+        "aoi_valid_cloud_pixels": sum(
+            int(row.get("aoi_valid_cloud_pixels") or 0) for row in rows
+        ),
+        "selected_item_stac_cloud_cover": _weighted_product_cloud(rows, stac_only=True),
+        "cloud_evaluation_source": "multi-date AOI MSK_CLDPRB_20m evaluation",
+        "clear_aoi_percent": (
+            coverage * (1.0 - float(weighted_cloud) / 100.0)
+            if isinstance(weighted_cloud, (int, float))
+            else None
+        ),
+        "product_candidate_count": sum(
+            int(row.get("product_candidate_count") or 0) for row in rows
+        ),
+        "coverage_tier_pool_count": len(rows),
+        "coverage_pool_count": len(rows),
+        "buffered_margin_preferred": float(
+            combination.get("buffered_coverage_percent") or 0.0
+        ) >= float(preferred_aoi_coverage),
+        "product_candidates": [
+            {
+                **candidate,
+                "source_date": row["date"].isoformat(),
+                "acquisition_family": row.get("acquisition_family"),
+            }
+            for row in rows
+            for candidate in row.get("product_candidates", [])
+        ],
+        "selected_products": selected_products,
+        "selected_raw_size_bytes": sum(
+            int(row.get("selected_raw_size_bytes") or 0) for row in rows
+        ),
+        "product_selection_reason": (
+            "No single Sentinel-2 ground track covered the large AOI. Selected "
+            f"the minimum {len(source_dates)}-date ground-track set whose real "
+            f"footprint union reaches {coverage:.2f}% of the AOI."
+        ),
+        "selection_reason": (
+            "multi-date Sentinel-2 ground-track mosaic; minimum date count, "
+            "cloud threshold, temporal distance, then union coverage"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Large-AOI Sentinel-2 selector
+# ---------------------------------------------------------------------------
+# A single Sentinel-2 relative orbit does not necessarily cover a long AOI
+# (for example the full west-east extent of Crete) on one calendar date.  The
+# legacy selector required one date to reach the AOI-union target, which made
+# complementary R007/R050 acquisitions look like two independent ~half-AOI
+# failures.  The replacement below keeps the original single-date behavior
+# when possible, then falls back to the minimum cloud-aware set of nearby
+# acquisition dates whose footprint union reaches the requested target.
+
+
+def _s2_candidate_projected_geometry(
+    candidate: dict[str, Any],
+    *,
+    project,
+    aoi_projected,
+):
+    geometries = []
+    for item in candidate.get("items", []):
+        geometry = _item_geometry_wgs84(item)
+        if geometry is None:
+            continue
+        try:
+            projected = shapely_transform(project, geometry)
+            intersection = projected.intersection(aoi_projected)
+        except Exception:
+            continue
+        if not intersection.is_empty:
+            geometries.append(intersection)
+    if not geometries:
+        return None
+    union = unary_union(geometries).intersection(aoi_projected)
+    return None if union.is_empty else union
+
+
+def _s2_geometry_coverage_percent(geometry, aoi_projected) -> float:
+    if geometry is None or aoi_projected.is_empty or float(aoi_projected.area) <= 0.0:
+        return 0.0
+    return max(
+        0.0,
+        min(
+            100.0,
+            100.0 * float(geometry.intersection(aoi_projected).area)
+            / float(aoi_projected.area),
+        ),
+    )
+
+
+def _s2_minimum_date_combinations(
+    candidates: Sequence[dict[str, Any]],
+    bbox: list[float],
+    target: date_type,
+    *,
+    coverage_target: float,
+    max_exact_dates: int = 4,
+    combination_limit: int = 12,
+) -> tuple[list[dict[str, Any]], float]:
+    """Return top minimum-date geometry combinations and best achieved coverage."""
+    local_crs = _local_projected_crs(bbox)
+    transformer = Transformer.from_crs("EPSG:4326", local_crs, always_xy=True)
+    project = transformer.transform
+    aoi_projected = shapely_transform(project, shapely_box(*bbox))
+
+    rows: list[dict[str, Any]] = []
+    for candidate in candidates:
+        geometry = _s2_candidate_projected_geometry(
+            candidate,
+            project=project,
+            aoi_projected=aoi_projected,
+        )
+        coverage = _s2_geometry_coverage_percent(geometry, aoi_projected)
+        if geometry is None or coverage <= 0.0:
+            continue
+        rows.append(
+            {
+                "candidate": candidate,
+                "geometry": geometry,
+                "coverage_percent": coverage,
+                "date": candidate["date"],
+            }
+        )
+
+    if not rows:
+        return [], 0.0
+
+    rows.sort(
+        key=lambda row: (
+            abs((row["date"] - target).days),
+            0 if row["date"] <= target else 1,
+            row["date"].toordinal(),
+        )
+    )
+
+    best_coverage = max(float(row["coverage_percent"]) for row in rows)
+    qualifying: list[dict[str, Any]] = []
+    max_size = min(max(1, int(max_exact_dates)), len(rows))
+
+    def make_record(indices: Sequence[int], algorithm: str) -> dict[str, Any]:
+        nonlocal best_coverage
+        geometry = unary_union([rows[index]["geometry"] for index in indices])
+        coverage = _s2_geometry_coverage_percent(geometry, aoi_projected)
+        best_coverage = max(best_coverage, coverage)
+        selected_rows = [rows[index] for index in indices]
+        deltas = [abs((row["date"] - target).days) for row in selected_rows]
+        stac_cloud_values = [
+            float(row["candidate"]["stac_mean_cloud_cover"])
+            for row in selected_rows
+            if isinstance(row["candidate"].get("stac_mean_cloud_cover"), (int, float))
+        ]
+        return {
+            "indices": tuple(indices),
+            "rows": selected_rows,
+            "coverage_percent": coverage,
+            "coverage_target_met": coverage + 1e-9 >= float(coverage_target),
+            "max_abs_delta_days": max(deltas) if deltas else 10**9,
+            "sum_abs_delta_days": sum(deltas),
+            "stac_mean_cloud_cover": (
+                sum(stac_cloud_values) / len(stac_cloud_values)
+                if stac_cloud_values
+                else None
+            ),
+            "selection_algorithm": algorithm,
+        }
+
+    for size in range(1, max_size + 1):
+        for indices in combinations(range(len(rows)), size):
+            record = make_record(indices, "exact_minimum_acquisition_dates")
+            if record["coverage_target_met"]:
+                qualifying.append(record)
+        if qualifying:
+            break
+
+    # Very large/awkward AOIs can require more than the exact-search cap.
+    # Continue with a deterministic greedy set-cover fallback rather than
+    # reverting to one partial acquisition.
+    if not qualifying:
+        remaining = set(range(len(rows)))
+        chosen: list[int] = []
+        current_coverage = 0.0
+        while remaining and current_coverage + 1e-9 < float(coverage_target):
+            options = []
+            for index in sorted(remaining):
+                record = make_record(
+                    [*chosen, index],
+                    "greedy_acquisition_date_fallback",
+                )
+                gain = float(record["coverage_percent"]) - current_coverage
+                date_delta = abs((rows[index]["date"] - target).days)
+                options.append((gain, record, date_delta, index))
+            gain, best_record, _, best_index = max(
+                options,
+                key=lambda value: (
+                    value[0],
+                    value[1]["coverage_percent"],
+                    -value[2],
+                    -rows[value[3]]["date"].toordinal(),
+                ),
+            )
+            if gain <= 1e-9:
+                break
+            chosen.append(best_index)
+            remaining.remove(best_index)
+            current_coverage = float(best_record["coverage_percent"])
+
+        if chosen:
+            record = make_record(chosen, "greedy_acquisition_date_fallback")
+            if record["coverage_target_met"]:
+                qualifying.append(record)
+
+    qualifying.sort(
+        key=lambda record: (
+            int(record["max_abs_delta_days"]),
+            int(record["sum_abs_delta_days"]),
+            float(record["stac_mean_cloud_cover"])
+            if isinstance(record.get("stac_mean_cloud_cover"), (int, float))
+            else 1e9,
+            -float(record["coverage_percent"]),
+            tuple(row["date"].toordinal() for row in record["rows"]),
+        )
+    )
+    return qualifying[: max(1, int(combination_limit))], best_coverage
+
+
+def _s2_item_lookup(candidates: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    output: dict[str, dict[str, Any]] = {}
+    for candidate in candidates:
+        for item in candidate.get("items", []):
+            item_id = str(item.get("id") or "")
+            if item_id:
+                output[item_id] = item
+    return output
+
+
+def _s2_combined_selected_item_coverage(
+    evaluated_rows: Sequence[dict[str, Any]],
+    item_lookup: dict[str, dict[str, Any]],
+    bbox: list[float],
+) -> float:
+    items = []
+    for row in evaluated_rows:
+        for item_id in row.get("selected_l2a_item_ids", []):
+            item = item_lookup.get(str(item_id))
+            if item is not None:
+                items.append(item)
+    metrics = _candidate_union_coverage_metrics(
+        items,
+        bbox,
+        excellent_aoi_coverage=DEFAULT_EXCELLENT_AOI_COVERAGE,
+        preferred_aoi_coverage=DEFAULT_PREFERRED_AOI_COVERAGE,
+        minimum_aoi_coverage=DEFAULT_MINIMUM_AOI_COVERAGE,
+        aoi_edge_buffer_meters=DEFAULT_AOI_EDGE_BUFFER_METERS,
+    )
+    return float(metrics.get("date_aoi_union_coverage_percent") or 0.0)
+
+
 def select_sentinel2_near_date(
     bbox: BBox,
     target_date: DateValue,
@@ -1578,20 +2352,14 @@ def select_sentinel2_near_date(
     minimum_aoi_coverage: float = DEFAULT_MINIMUM_AOI_COVERAGE,
     aoi_edge_buffer_meters: float = DEFAULT_AOI_EDGE_BUFFER_METERS,
     coverage_target: float = DEFAULT_MULTI_TILE_COVERAGE_TARGET,
+    allow_multi_date_mosaic: bool = True,
 ) -> dict[str, Any]:
-    """Select the closest cloud-aware Sentinel-2 COMBINED acquisition.
+    """Select one or more nearby S2 acquisition dates that cover the AOI.
 
-    This is the reusable, non-EMSR wrapper around the same selection machinery
-    used by :func:`plan_event_dataset`.  It measures the real AOI footprint
-    union, solves for the minimum distinct-MGRS tile set that reaches
-    ``coverage_target``, evaluates the retained 20 m cloud-probability mask
-    over the requested AOI, and prefers the date closest to ``target_date``.
-
-    Unlike the event planner's historical fallback behavior, this helper is
-    strict about spatial coverage because it is intended to anchor the
-    cross-sensor ``get_ALL`` workflow.  If no checked Sentinel-2 date reaches
-    ``coverage_target``, an :class:`EventDatasetError` is raised instead of
-    silently accepting a smaller footprint.
+    One date remains preferred.  If no single Sentinel-2 relative-orbit pass
+    covers the large AOI, the function selects the minimum set of nearby dates
+    (normally two complementary orbits) whose real footprint union reaches the
+    target.  Cloud masks are evaluated only for the top geometry combinations.
     """
     normalized_bbox = _normalize_bbox(bbox)
     target = _normalize_date(target_date)
@@ -1608,63 +2376,234 @@ def select_sentinel2_near_date(
         search_start,
         search_end,
     )
-    selected = _select_best_candidate(
+    if not candidates:
+        raise EventDatasetError(
+            f"No Sentinel-2 COMBINED acquisition was found within +/-{radius} "
+            f"days of {target.isoformat()}."
+        )
+
+    geometry_combinations, best_geometry_coverage = _s2_minimum_date_combinations(
         candidates,
         normalized_bbox,
         target,
-        prefer="nearest",
-        max_cloud_cover=max_cloud_cover,
-        label=f"Sentinel-2 near {target.isoformat()}",
-        cloud_probability_threshold=float(cloud_probability_threshold),
-        cloud_detail_candidates=int(cloud_detail_candidates),
-        excellent_aoi_coverage=float(excellent_aoi_coverage),
-        preferred_aoi_coverage=float(preferred_aoi_coverage),
-        minimum_aoi_coverage=float(minimum_aoi_coverage),
-        aoi_edge_buffer_meters=float(aoi_edge_buffer_meters),
-        multi_tile_coverage_target=float(coverage_target),
+        coverage_target=float(coverage_target),
+        combination_limit=max(5, int(cloud_detail_candidates)),
     )
-
-    if not selected.get("coverage_target_met"):
-        achieved = float(selected.get("aoi_coverage_percent") or 0.0)
+    if not geometry_combinations:
         raise EventDatasetError(
-            "No cloud-evaluated Sentinel-2 COMBINED date within +/-"
+            "No Sentinel-2 acquisition-date combination within +/-"
             f"{radius} days of {target.isoformat()} reached the required "
-            f"{float(coverage_target):.2f}% AOI union coverage. Best selected "
-            f"candidate reached {achieved:.2f}%."
+            f"{float(coverage_target):.2f}% AOI union coverage. Best geometry "
+            f"combination reached {best_geometry_coverage:.2f}%."
         )
 
-    selected_date = selected["date"]
-    delta_days = (selected_date - target).days
-    record = _selection_record(
-        selected,
-        event_date=target,
-        search_start=search_start,
-        search_end=search_end,
-        candidate_count=len(candidates),
-        target_date=target,
+    if not allow_multi_date_mosaic:
+        geometry_combinations = [
+            row for row in geometry_combinations if len(row.get("rows", [])) == 1
+        ]
+        if not geometry_combinations:
+            raise EventDatasetError(
+                "No single cloud-aware Sentinel-2 acquisition date reached the "
+                f"required {float(coverage_target):.2f}% AOI coverage and "
+                "multi-date mosaicking is disabled."
+            )
+
+    if (
+        not allow_multi_date_mosaic
+        and geometry_combinations
+        and len(geometry_combinations[0].get("rows", [])) > 1
+    ):
+        raise EventDatasetError(
+            "No single Sentinel-2 acquisition reached the AOI coverage target, "
+            "and multi-date mosaicking is disabled."
+        )
+
+    # Detailed cloud-mask evaluation is expensive. Evaluate only dates that
+    # occur in the best minimum-date geometry combinations.
+    candidate_by_date = {row["date"]: row for row in candidates}
+    dates_to_evaluate: list[date_type] = []
+    for combination in geometry_combinations:
+        for row in combination["rows"]:
+            value = row["date"]
+            if value not in dates_to_evaluate:
+                dates_to_evaluate.append(value)
+
+    evaluated_by_date: dict[date_type, dict[str, Any]] = {}
+    for index, acquisition_date in enumerate(dates_to_evaluate, start=1):
+        print(
+            f"    S2 acquisition detail {index}/{len(dates_to_evaluate)}: "
+            f"{acquisition_date.isoformat()}"
+        )
+        evaluated_by_date[acquisition_date] = _evaluate_candidate_aoi_cloud(
+            candidate_by_date[acquisition_date],
+            normalized_bbox,
+            max_cloud_cover=max_cloud_cover,
+            cloud_probability_threshold=float(cloud_probability_threshold),
+            excellent_aoi_coverage=float(excellent_aoi_coverage),
+            preferred_aoi_coverage=float(preferred_aoi_coverage),
+            minimum_aoi_coverage=float(minimum_aoi_coverage),
+            aoi_edge_buffer_meters=float(aoi_edge_buffer_meters),
+            multi_tile_coverage_target=float(coverage_target),
+        )
+
+    item_lookup = _s2_item_lookup(candidates)
+    detailed_combinations: list[dict[str, Any]] = []
+    best_retained_coverage = 0.0
+    for geometry_record in geometry_combinations:
+        rows = [
+            evaluated_by_date[row["date"]]
+            for row in geometry_record["rows"]
+            if row["date"] in evaluated_by_date
+        ]
+        if not rows or any(not row.get("selected_l2a_item_ids") for row in rows):
+            continue
+        combined_coverage = _s2_combined_selected_item_coverage(
+            rows,
+            item_lookup,
+            normalized_bbox,
+        )
+        best_retained_coverage = max(best_retained_coverage, combined_coverage)
+        if combined_coverage + 1e-9 < float(coverage_target):
+            continue
+
+        cloud_values = [
+            float(row["aoi_cloud_fraction"])
+            for row in rows
+            if isinstance(row.get("aoi_cloud_fraction"), (int, float))
+        ]
+        cloud_weights = [
+            max(float(row.get("aoi_coverage_percent") or 0.0), 1e-9)
+            for row in rows
+            if isinstance(row.get("aoi_cloud_fraction"), (int, float))
+        ]
+        weighted_cloud = (
+            sum(value * weight for value, weight in zip(cloud_values, cloud_weights))
+            / sum(cloud_weights)
+            if cloud_values and cloud_weights
+            else None
+        )
+        max_scene_cloud_values = [
+            float(row["max_selected_tile_cloud_fraction"])
+            for row in rows
+            if isinstance(row.get("max_selected_tile_cloud_fraction"), (int, float))
+        ]
+        max_scene_cloud = max(max_scene_cloud_values) if max_scene_cloud_values else None
+        all_pass = bool(rows) and all(
+            row.get("all_selected_tiles_pass_cloud_threshold") is True
+            for row in rows
+        )
+        deltas = [(row["date"] - target).days for row in rows]
+        detailed_combinations.append(
+            {
+                "rows": rows,
+                "coverage_percent": combined_coverage,
+                "weighted_cloud_fraction": weighted_cloud,
+                "max_selected_tile_cloud_fraction": max_scene_cloud,
+                "all_selected_tiles_pass_cloud_threshold": all_pass,
+                "max_abs_delta_days": max(abs(value) for value in deltas),
+                "sum_abs_delta_days": sum(abs(value) for value in deltas),
+                "selection_algorithm": geometry_record["selection_algorithm"],
+            }
+        )
+
+    if not detailed_combinations:
+        raise EventDatasetError(
+            "Sentinel-2 geometry combinations were found, but no detailed "
+            f"product combination retained {float(coverage_target):.2f}% AOI "
+            f"coverage. Best retained detailed combination reached "
+            f"{best_retained_coverage:.2f}%."
+        )
+
+    detailed_combinations.sort(
+        key=lambda record: (
+            0 if record["all_selected_tiles_pass_cloud_threshold"] else 1,
+            float(record["max_selected_tile_cloud_fraction"])
+            if isinstance(record.get("max_selected_tile_cloud_fraction"), (int, float))
+            else 1e9,
+            float(record["weighted_cloud_fraction"])
+            if isinstance(record.get("weighted_cloud_fraction"), (int, float))
+            else 1e9,
+            int(record["max_abs_delta_days"]),
+            int(record["sum_abs_delta_days"]),
+            len(record["rows"]),
+            sum(int(row.get("selected_tile_count") or 0) for row in record["rows"]),
+            -float(record["coverage_percent"]),
+        )
     )
+    selected_combo = detailed_combinations[0]
+    selected_rows = sorted(
+        selected_combo["rows"],
+        key=lambda row: (
+            abs((row["date"] - target).days),
+            0 if row["date"] <= target else 1,
+            float(row.get("aoi_cloud_fraction"))
+            if isinstance(row.get("aoi_cloud_fraction"), (int, float))
+            else 1e9,
+            row["date"].toordinal(),
+        ),
+    )
+    primary = selected_rows[0]
+    primary_date = primary["date"]
+
+    acquisitions: list[dict[str, Any]] = []
+    flat_item_ids: list[str] = []
+    flat_tiles: list[str] = []
+    for priority, row in enumerate(selected_rows):
+        item_ids = [str(value) for value in row.get("selected_l2a_item_ids", []) if value]
+        tiles = [str(value) for value in row.get("selected_mgrs_tiles", []) if value]
+        flat_item_ids.extend(value for value in item_ids if value not in flat_item_ids)
+        flat_tiles.extend(value for value in tiles if value not in flat_tiles)
+        acquisitions.append(
+            {
+                "priority": priority,
+                "date": row["date"].isoformat(),
+                "delta_days": int((row["date"] - target).days),
+                "selected_l2a_item_ids": item_ids,
+                "selected_mgrs_tiles": tiles,
+                "selected_tile_count": len(item_ids),
+                "standalone_coverage_percent": float(row.get("aoi_coverage_percent") or 0.0),
+                "weighted_cloud_fraction": row.get("aoi_cloud_fraction"),
+                "max_selected_tile_cloud_fraction": row.get("max_selected_tile_cloud_fraction"),
+                "all_selected_tiles_pass_cloud_threshold": row.get(
+                    "all_selected_tiles_pass_cloud_threshold"
+                ),
+            }
+        )
 
     return {
         "target_date": target.isoformat(),
-        "selected_date": selected_date.isoformat(),
-        "delta_days": int(delta_days),
-        "selected_l2a_item_id": selected.get("selected_l2a_item_id"),
-        "selected_l2a_item_ids": list(selected.get("selected_l2a_item_ids") or []),
-        "selected_mgrs_tile": selected.get("selected_mgrs_tile"),
-        "selected_mgrs_tiles": list(selected.get("selected_mgrs_tiles") or []),
-        "selected_tile_count": int(selected.get("selected_tile_count") or 0),
+        "selected_date": primary_date.isoformat(),
+        "selected_dates": [row["date"].isoformat() for row in selected_rows],
+        "delta_days": int((primary_date - target).days),
+        "multi_date_selection": len(selected_rows) > 1,
+        "selected_acquisition_count": len(selected_rows),
+        "acquisitions": acquisitions,
+        "selected_l2a_item_id": flat_item_ids[0] if len(flat_item_ids) == 1 else None,
+        "selected_l2a_item_ids": flat_item_ids,
+        "selected_l2a_item_ids_by_date": {
+            row["date"]: list(row["selected_l2a_item_ids"])
+            for row in acquisitions
+        },
+        "selected_mgrs_tile": flat_tiles[0] if len(flat_tiles) == 1 else None,
+        "selected_mgrs_tiles": flat_tiles,
+        "selected_tile_count": len(flat_item_ids),
         "coverage_target_percent": float(coverage_target),
-        "coverage_percent": float(selected.get("aoi_coverage_percent") or 0.0),
-        "buffered_coverage_percent": selected.get("buffered_aoi_coverage_percent"),
-        "weighted_cloud_fraction": selected.get("aoi_cloud_fraction"),
-        "max_selected_tile_cloud_fraction": selected.get("max_selected_tile_cloud_fraction"),
-        "all_selected_tiles_pass_cloud_threshold": selected.get(
+        "coverage_percent": float(selected_combo["coverage_percent"]),
+        "weighted_cloud_fraction": selected_combo["weighted_cloud_fraction"],
+        "max_selected_tile_cloud_fraction": selected_combo[
+            "max_selected_tile_cloud_fraction"
+        ],
+        "all_selected_tiles_pass_cloud_threshold": selected_combo[
             "all_selected_tiles_pass_cloud_threshold"
-        ),
+        ],
         "max_cloud_cover_percent": max_cloud_cover,
-        "selection_reason": selected.get("selection_reason"),
-        "product_selection_reason": selected.get("product_selection_reason"),
-        "selection": record,
+        "selection_algorithm": selected_combo["selection_algorithm"],
+        "selection_reason": (
+            "single cloud-aware Sentinel-2 acquisition reached the AOI target"
+            if len(selected_rows) == 1
+            else "minimum cloud-aware set of complementary nearby Sentinel-2 "
+                 "acquisition dates reached the AOI target"
+        ),
     }
 
 def plan_event_dataset(
@@ -3365,3 +4304,4 @@ __all__ = [
     "audit_existing_event_alignment",
     "build_event_batch",
 ]
+

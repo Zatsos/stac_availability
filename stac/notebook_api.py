@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 from itertools import combinations
 
@@ -20,6 +21,7 @@ from stac.sentinel2_packager import (
     build_target_grid,
     normalize_target_grid,
     target_grid_fingerprint,
+    mosaic_sentinel2_package_stacks,
 )
 from stac.sentinel3_selector import select_closest_cloud_aware_olci_l1
 
@@ -256,6 +258,9 @@ def _run_download(
     preferred_l2a_item_ids: Sequence[str] | None = None,
     single_largest_item: bool = False,
     sentinel2_target_grid: dict[str, Any] | None = None,
+    source_start_date: DateValue | None = None,
+    source_end_date: DateValue | None = None,
+    sentinel2_package_date: DateValue | None = None,
     selected_item_ids: Sequence[str] | None = None,
     sentinel1_target_grid: dict[str, Any] | None = None,
     sentinel3_target_grid: dict[str, Any] | None = None,
@@ -265,6 +270,15 @@ def _run_download(
 ) -> dict[str, Any]:
     normalized_bbox = _normalize_bbox(bbox)
     normalized_date = _normalize_date(date)
+    normalized_start_date = _normalize_date(source_start_date) if source_start_date is not None else normalized_date
+    normalized_end_date = _normalize_date(source_end_date) if source_end_date is not None else normalized_date
+    if normalized_start_date > normalized_end_date:
+        raise ValueError("source_start_date must be <= source_end_date.")
+    normalized_package_date = (
+        _normalize_date(sentinel2_package_date)
+        if sentinel2_package_date is not None
+        else normalized_date
+    )
     normalized_assets = _normalize_assets(assets)
     workers = _validate_common_options(
         clip=clip,
@@ -274,8 +288,8 @@ def _run_download(
 
     result = download_available_assets_from_s3(
         bbox=normalized_bbox,
-        start_date=normalized_date,
-        end_date=normalized_date,
+        start_date=normalized_start_date,
+        end_date=normalized_end_date,
         collections=[collection],
         requested_assets=normalized_assets,
         output_dir=output_dir,
@@ -296,6 +310,7 @@ def _run_download(
         ),
         single_largest_item=single_largest_item,
         sentinel2_target_grid=sentinel2_target_grid,
+        sentinel2_package_date=normalized_package_date,
         selected_item_ids=(
             [str(value) for value in selected_item_ids]
             if selected_item_ids is not None
@@ -5838,6 +5853,9 @@ def get_s2(
     preferred_l2a_item_ids: Sequence[str] | None = None,
     single_largest_item: bool = False,
     target_grid: dict[str, Any] | None = None,
+    source_start_date: DateValue | None = None,
+    source_end_date: DateValue | None = None,
+    package_date: DateValue | None = None,
 ) -> dict[str, Any]:
     """
     Download Sentinel-2 data.
@@ -5883,6 +5901,14 @@ def get_s2(
             "target_grid is only supported with mission='COMBINED'."
         )
 
+    if not combined and any(
+        value is not None
+        for value in (source_start_date, source_end_date, package_date)
+    ):
+        raise ValueError(
+            "source date ranges/package_date are only supported with mission='COMBINED'."
+        )
+
     if combined and _normalize_assets(assets) is not None:
         raise ValueError(
             "Custom assets are not supported with mission='COMBINED'. "
@@ -5914,6 +5940,9 @@ def get_s2(
         preferred_l2a_item_ids=preferred_l2a_item_ids if combined else None,
         single_largest_item=single_largest_item if combined else False,
         sentinel2_target_grid=target_grid if combined else None,
+        source_start_date=source_start_date if combined else None,
+        source_end_date=source_end_date if combined else None,
+        sentinel2_package_date=package_date if combined else None,
     )
 
 
@@ -6081,6 +6110,522 @@ def get_s3(
         )
     return result
 
+
+
+def _select_s1_acquisition_set_near_date(
+    bbox: BBox,
+    target_date: DateValue,
+    *,
+    target_grid: dict[str, Any],
+    search_days: int,
+    coverage_target: float,
+    limit: int,
+    verbose: bool,
+    max_exact_acquisitions: int = 4,
+) -> dict[str, Any]:
+    """Select the minimum nearby S1 pass/date set covering a large AOI."""
+    normalized_bbox = _normalize_bbox(bbox)
+    normalized_target = _normalize_date(target_date)
+    target = date_type.fromisoformat(normalized_target)
+    radius = int(search_days)
+    target_pct = float(coverage_target)
+    if radius < 0:
+        raise ValueError("search_days must be >= 0.")
+    if not 0.0 < target_pct <= 100.0:
+        raise ValueError("coverage_target must be in (0, 100].")
+
+    raw_items = search_stac_items(
+        bbox=normalized_bbox,
+        start_date=(target - timedelta(days=radius)).isoformat(),
+        end_date=(target + timedelta(days=radius)).isoformat(),
+        collections=["sentinel-1-grd"],
+        limit=int(limit),
+        verbose=verbose,
+    )
+    if not raw_items:
+        raise FileNotFoundError(
+            f"No Sentinel-1 GRD items were found within +/-{radius} days of "
+            f"{normalized_target}."
+        )
+
+    grid = normalize_target_grid(target_grid)
+    target_crs = rasterio.crs.CRS.from_user_input(grid["crs"])
+    target_polygon = _s1_aoi_polygon_in_target_crs(normalized_bbox, target_crs)
+
+    groups: dict[tuple[str, tuple[str, str, str]], list[dict[str, Any]]] = {}
+    for item in raw_items:
+        date_value = _s1_item_datetime(item)[:10]
+        try:
+            date_type.fromisoformat(date_value)
+        except ValueError:
+            continue
+        groups.setdefault((date_value, _s1_pass_key(item)), []).append(item)
+
+    candidates: list[dict[str, Any]] = []
+    for (date_value, pass_key), items in groups.items():
+        chosen = _choose_minimal_s1_scene_set(
+            items,
+            target_polygon=target_polygon,
+            target_crs=target_crs,
+            coverage_target=target_pct,
+        )
+        if not chosen["items"] or float(chosen["coverage_percent"]) <= 0.0:
+            continue
+        candidate_date = date_type.fromisoformat(date_value)
+        candidates.append(
+            {
+                "date": date_value,
+                "date_value": candidate_date,
+                "delta_days": int((candidate_date - target).days),
+                "pass_key": pass_key,
+                "items": list(chosen["items"]),
+                "coverage_percent": float(chosen["coverage_percent"]),
+                "single_pass_target_met": bool(chosen["coverage_target_met"]),
+            }
+        )
+
+    if not candidates:
+        raise FileNotFoundError(
+            f"Sentinel-1 items were found, but no VV/VH pass intersected {normalized_bbox}."
+        )
+
+    candidates.sort(
+        key=lambda row: (
+            abs(int(row["delta_days"])),
+            0 if int(row["delta_days"]) <= 0 else 1,
+            row["date"],
+            str(row["pass_key"]),
+        )
+    )
+
+    evaluated_count = 0
+    best_coverage = 0.0
+
+    def record(indices: Sequence[int], algorithm: str) -> dict[str, Any]:
+        nonlocal evaluated_count, best_coverage
+        evaluated_count += 1
+        rows = [candidates[index] for index in indices]
+        items = [item for row in rows for item in row["items"]]
+        coverage = _coverage_percent_for_s1_items(
+            items,
+            target_polygon,
+            target_crs,
+        )
+        best_coverage = max(best_coverage, coverage)
+        deltas = [abs(int(row["delta_days"])) for row in rows]
+        return {
+            "rows": rows,
+            "coverage_percent": float(coverage),
+            "coverage_target_met": coverage + 1e-9 >= target_pct,
+            "max_abs_delta_days": max(deltas) if deltas else 10**9,
+            "sum_abs_delta_days": sum(deltas),
+            "selected_scene_count": len(items),
+            "selection_algorithm": algorithm,
+        }
+
+    selected: dict[str, Any] | None = None
+    for size in range(1, min(max_exact_acquisitions, len(candidates)) + 1):
+        qualifying = []
+        for indices in combinations(range(len(candidates)), size):
+            value = record(indices, "exact_minimum_pass_date_set")
+            if value["coverage_target_met"]:
+                qualifying.append(value)
+        if qualifying:
+            selected = min(
+                qualifying,
+                key=lambda value: (
+                    int(value["max_abs_delta_days"]),
+                    int(value["sum_abs_delta_days"]),
+                    int(value["selected_scene_count"]),
+                    -float(value["coverage_percent"]),
+                    tuple(
+                        (row["date"], str(row["pass_key"]))
+                        for row in value["rows"]
+                    ),
+                ),
+            )
+            break
+
+    if selected is None:
+        remaining = set(range(len(candidates)))
+        chosen: list[int] = []
+        current_coverage = 0.0
+        while remaining and current_coverage + 1e-9 < target_pct:
+            options = []
+            for index in sorted(remaining):
+                value = record([*chosen, index], "greedy_pass_date_fallback")
+                gain = float(value["coverage_percent"]) - current_coverage
+                options.append((gain, value, index))
+            gain, value, index = max(
+                options,
+                key=lambda row: (
+                    row[0],
+                    row[1]["coverage_percent"],
+                    -row[1]["max_abs_delta_days"],
+                ),
+            )
+            if gain <= 1e-9:
+                break
+            chosen.append(index)
+            remaining.remove(index)
+            current_coverage = float(value["coverage_percent"])
+        if chosen:
+            value = record(chosen, "greedy_pass_date_fallback")
+            if value["coverage_target_met"]:
+                selected = value
+
+    if selected is None:
+        raise FileNotFoundError(
+            "No Sentinel-1 pass/date combination within +/-"
+            f"{radius} days of {normalized_target} covered at least "
+            f"{target_pct:.2f}% of the target AOI. Best union reached "
+            f"{best_coverage:.2f}%."
+        )
+
+    rows = sorted(
+        selected["rows"],
+        key=lambda row: (
+            abs(int(row["delta_days"])),
+            0 if int(row["delta_days"]) <= 0 else 1,
+            row["date"],
+        ),
+    )
+    acquisitions = []
+    for priority, row in enumerate(rows):
+        acquisitions.append(
+            {
+                "priority": priority,
+                "date": row["date"],
+                "delta_days": int(row["delta_days"]),
+                "pass": {
+                    "platform": row["pass_key"][0],
+                    "orbit_state": row["pass_key"][1],
+                    "orbit": row["pass_key"][2],
+                },
+                "selected_item_ids": [
+                    str(item.get("id") or "") for item in row["items"]
+                ],
+                "standalone_coverage_percent": float(row["coverage_percent"]),
+            }
+        )
+    return {
+        "target_date": normalized_target,
+        "selected_date": acquisitions[0]["date"],
+        "selected_dates": list(dict.fromkeys(row["date"] for row in acquisitions)),
+        "delta_days": int(acquisitions[0]["delta_days"]),
+        "multi_acquisition_selection": len(acquisitions) > 1,
+        "acquisitions": acquisitions,
+        "coverage_target_percent": target_pct,
+        "coverage_percent": float(selected["coverage_percent"]),
+        "selection_algorithm": selected["selection_algorithm"],
+        "combination_count_evaluated": evaluated_count,
+    }
+
+
+def _mosaic_s1_package_stacks(
+    package_paths: Sequence[str | Path],
+    *,
+    target_grid: dict[str, Any],
+    anchor_date: str,
+    source_acquisitions: Sequence[dict[str, Any]],
+    output_dir: str | Path,
+    minimum_valid_coverage: float,
+    overwrite: bool,
+    block_size: int = 512,
+) -> dict[str, Any]:
+    paths = list(dict.fromkeys(Path(value).expanduser().resolve() for value in package_paths))
+    if not paths:
+        raise RuntimeError("No Sentinel-1 packages were supplied for mosaicking.")
+    for path in paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"Sentinel-1 package not found: {path}")
+
+    grid = normalize_target_grid(target_grid)
+    output_root = (
+        Path(output_dir).parent
+        / "packages"
+        / "sentinel-1"
+        / anchor_date
+        / f"S1_MULTI_ACQUISITION_{len(paths):02d}"
+    )
+    output_root.mkdir(parents=True, exist_ok=True)
+    output_tif = output_root / "vv_vh_stacked_clipped.tif"
+    metadata_path = output_root / "package_metadata.json"
+
+    with rasterio.open(paths[0]) as first:
+        dtype = np.dtype(first.dtypes[0])
+        nodata = first.nodata if first.nodata is not None else 0
+    for path in paths:
+        with rasterio.open(path) as src:
+            actual = normalize_target_grid(
+                {
+                    "crs": src.crs,
+                    "transform": src.transform,
+                    "width": src.width,
+                    "height": src.height,
+                    "resolution_m": abs(float(src.transform.a)),
+                }
+            )
+            if (
+                actual["crs"] != grid["crs"]
+                or actual["transform"] != grid["transform"]
+                or actual["width"] != grid["width"]
+                or actual["height"] != grid["height"]
+                or src.count != 2
+                or src.descriptions != ("VV", "VH")
+            ):
+                raise RuntimeError(f"S1 partial package grid/layout mismatch: {path}")
+
+    if output_tif.is_file() and not overwrite:
+        with rasterio.open(output_tif) as existing:
+            valid_count = 0
+            total = int(existing.width) * int(existing.height)
+            for _, window in existing.block_windows(1):
+                vv = existing.read(1, window=window)
+                vh = existing.read(2, window=window)
+                valid_count += int(((vv != nodata) & (vh != nodata)).sum())
+        coverage = 100.0 * float(valid_count) / float(total) if total else 0.0
+        if coverage + 1e-9 < float(minimum_valid_coverage):
+            output_tif.unlink()
+        else:
+            return {
+                "status": "skipped_existing",
+                "output_tif": str(output_tif),
+                "output_metadata": str(metadata_path) if metadata_path.is_file() else None,
+                "valid_coverage_percent": coverage,
+                "source_package_count": len(paths),
+            }
+
+    profile = {
+        "driver": "GTiff",
+        "height": int(grid["height"]),
+        "width": int(grid["width"]),
+        "count": 2,
+        "dtype": dtype.name,
+        "crs": grid["crs"],
+        "transform": grid["transform"],
+        "nodata": nodata,
+        "compress": "deflate",
+        "predictor": 2,
+        "tiled": True,
+        "blockxsize": 256,
+        "blockysize": 256,
+        "BIGTIFF": "IF_SAFER",
+    }
+    temporary = output_tif.with_suffix(".tmp.tif")
+    temporary.unlink(missing_ok=True)
+    size = max(128, int(block_size))
+    valid_count = 0
+    total = int(grid["width"]) * int(grid["height"])
+    sources = [rasterio.open(path) for path in paths]
+    try:
+        with rasterio.open(temporary, "w", **profile) as dst:
+            dst.set_band_description(1, "VV")
+            dst.set_band_description(2, "VH")
+            for row_off in range(0, int(grid["height"]), size):
+                height = min(size, int(grid["height"]) - row_off)
+                for col_off in range(0, int(grid["width"]), size):
+                    width = min(size, int(grid["width"]) - col_off)
+                    window = rasterio.windows.Window(col_off, row_off, width, height)
+                    output = np.full((2, height, width), nodata, dtype=dtype)
+                    filled = np.zeros((height, width), dtype=bool)
+                    for src in sources:
+                        data = src.read(window=window)
+                        source_valid = (
+                            np.isfinite(data[0])
+                            & np.isfinite(data[1])
+                            & (data[0] != nodata)
+                            & (data[1] != nodata)
+                        )
+                        fill = source_valid & ~filled
+                        if np.any(fill):
+                            output[:, fill] = data[:, fill]
+                            filled[fill] = True
+                    valid_count += int(filled.sum())
+                    dst.write(output, window=window)
+            dst.update_tags(
+                collection="sentinel-1-grd",
+                anchor_sentinel2_date=anchor_date,
+                source_dates=",".join(
+                    str(row.get("date")) for row in source_acquisitions
+                ),
+                source_packages="|".join(str(path) for path in paths),
+                band_names="VV,VH",
+                package_layout="multi_pass_multi_date_aoi_mosaic",
+                target_grid_fingerprint=target_grid_fingerprint(grid),
+                resampling="none_inputs_already_on_exact_grid",
+            )
+        coverage = 100.0 * float(valid_count) / float(total) if total else 0.0
+        if coverage + 1e-9 < float(minimum_valid_coverage):
+            raise RuntimeError(
+                "The combined Sentinel-1 package covers only "
+                f"{coverage:.2f}% of the target grid; required at least "
+                f"{float(minimum_valid_coverage):.2f}%."
+            )
+        temporary.replace(output_tif)
+    finally:
+        for src in sources:
+            src.close()
+        temporary.unlink(missing_ok=True)
+
+    metadata = {
+        "package_type": "sentinel1_grd_multi_acquisition_mosaic",
+        "anchor_sentinel2_date": anchor_date,
+        "source_packages": [str(path) for path in paths],
+        "source_acquisitions": list(source_acquisitions),
+        "valid_coverage_percent": coverage,
+        "minimum_valid_coverage_percent": float(minimum_valid_coverage),
+        "target_grid_fingerprint": target_grid_fingerprint(grid),
+        "target_grid": {
+            "crs": str(grid["crs"]),
+            "transform": [float(value) for value in list(grid["transform"])[:6]],
+            "width": int(grid["width"]),
+            "height": int(grid["height"]),
+            "resolution_m": float(grid["resolution_m"]),
+        },
+        "output_tif": str(output_tif),
+    }
+    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    return {
+        "status": "packaged",
+        "output_tif": str(output_tif),
+        "output_metadata": str(metadata_path),
+        "valid_coverage_percent": coverage,
+        "source_package_count": len(paths),
+        "source_packages": [str(path) for path in paths],
+        "package_verified": True,
+    }
+
+
+def get_s1_coverage_mosaic_for_s2(
+    bbox: BBox,
+    s2_date: DateValue,
+    *,
+    s2_stack: str | Path,
+    search_days: int,
+    coverage_target: float,
+    minimum_packaged_coverage: float,
+    output_dir: str,
+    threads: int,
+    overwrite: bool,
+    verbose: bool,
+    limit: int,
+) -> dict[str, Any]:
+    reference_stack = Path(s2_stack).expanduser().resolve()
+    target_grid = _target_grid_from_raster(reference_stack)
+    selection = _select_s1_acquisition_set_near_date(
+        bbox,
+        s2_date,
+        target_grid=target_grid,
+        search_days=int(search_days),
+        coverage_target=float(coverage_target),
+        limit=int(limit),
+        verbose=verbose,
+    )
+
+    by_date: dict[str, list[str]] = {}
+    for acquisition in selection["acquisitions"]:
+        by_date.setdefault(str(acquisition["date"]), [])
+        for item_id in acquisition["selected_item_ids"]:
+            if item_id not in by_date[str(acquisition["date"])]:
+                by_date[str(acquisition["date"])].append(item_id)
+
+    package_paths: list[Path] = []
+    component_results: list[dict[str, Any]] = []
+    raw_source_dirs: list[Path] = []
+    for acquisition_date in sorted(
+        by_date,
+        key=lambda value: (
+            abs((date_type.fromisoformat(value) - date_type.fromisoformat(_normalize_date(s2_date))).days),
+            value,
+        ),
+    ):
+        result = get_s1(
+            bbox,
+            acquisition_date,
+            mission="GRD",
+            assets=["VV", "VH"],
+            package=True,
+            output_dir=output_dir,
+            clip=True,
+            threads=int(threads),
+            overwrite=overwrite,
+            dry_run=False,
+            verbose=verbose,
+            target_grid=target_grid,
+            selected_item_ids=by_date[acquisition_date],
+            smart_coverage_selection=False,
+            cleanup_sources=False,
+            minimum_valid_coverage_percent=None,
+            limit=int(limit),
+        )
+        failed = int(result.get("package_counts", {}).get("failed_packages", 0) or 0)
+        if failed:
+            raise RuntimeError(
+                f"Sentinel-1 partial packaging failed for {acquisition_date}: "
+                f"{result.get('package_results', [])}"
+            )
+        package_path = _sentinel1_package_tif_from_result(result)
+        if package_path is None or not package_path.is_file():
+            raise RuntimeError(
+                f"Sentinel-1 partial package missing for {acquisition_date}."
+            )
+        package_paths.append(package_path)
+        component_results.append(result)
+        for date_result in result.get("package_results", []):
+            for package in date_result.get("packages", []):
+                for value in package.get("source_product_dirs", []) or []:
+                    path = Path(str(value))
+                    if path not in raw_source_dirs:
+                        raw_source_dirs.append(path)
+
+    primary_date = str(selection["selected_date"])
+    final_package = _mosaic_s1_package_stacks(
+        package_paths,
+        target_grid=target_grid,
+        anchor_date=_normalize_date(s2_date),
+        source_acquisitions=selection["acquisitions"],
+        output_dir=output_dir,
+        minimum_valid_coverage=float(minimum_packaged_coverage),
+        overwrite=overwrite,
+    )
+    final_tif = Path(final_package["output_tif"]).resolve()
+
+    # Cleanup only after the final multi-acquisition package is verified.
+    for path in raw_source_dirs:
+        try:
+            if path.exists():
+                shutil.rmtree(path)
+        except OSError:
+            pass
+    for path in package_paths:
+        if path.resolve() == final_tif:
+            continue
+        try:
+            parent = path.parent
+            if parent.exists():
+                shutil.rmtree(parent)
+        except OSError:
+            pass
+
+    return {
+        "status": "packaged",
+        "selected_sentinel1_date": primary_date,
+        "selected_sentinel1_dates": list(selection["selected_dates"]),
+        "sentinel1_date_delta_days": int(selection["delta_days"]),
+        "selected_sentinel1_item_ids": [
+            item_id
+            for acquisition in selection["acquisitions"]
+            for item_id in acquisition["selected_item_ids"]
+        ],
+        "sentinel1_coverage_selection": selection,
+        "sentinel1_package_tif": str(final_tif),
+        "pixel_grid_alignment_verified": True,
+        "shared_target_grid_fingerprint": target_grid_fingerprint(target_grid),
+        "valid_coverage_percent": final_package["valid_coverage_percent"],
+        "component_download_results": component_results,
+    }
+
 def get_all(
     bbox: BBox,
     date: DateValue,
@@ -6105,22 +6650,37 @@ def get_all(
     s3_max_cloud_cover: float | None = 20.0,
     s3_cloud_detail_candidates: int = 5,
     coverage_target: float = 98.0,
+    s1_coverage_target: float = 95.0,
+    s3_coverage_target: float | None = None,
     minimum_packaged_coverage: float = 95.0,
+    target_resolution_m: float = 10.0,
+    allow_s2_multi_date_mosaic: bool = True,
     limit: int = 100,
 ) -> dict[str, Any]:
     """Build one spatially aligned S1/S2/S3 acquisition set.
 
     Sentinel-2 COMBINED is the temporal and pixel-grid anchor. A cloud-aware
-    S2 date near ``date`` is selected first. Sentinel-1 GRD and Sentinel-3
-    OLCI L1 are then selected as close as possible to the *actual* S2 date,
-    subject to the same AOI footprint-union target. S1 and S3 are finally
-    packaged on the exact final Sentinel-2 CRS/transform/width/height.
+    S2 source data near ``date`` is selected first. Large AOIs may use the
+    minimum set of neighbouring ground-track dates needed to cover the bbox.
+    Sentinel-1 GRD and Sentinel-3 OLCI L1 are then selected near the representative
+    S2 anchor date and packaged on the exact final S2 grid.
     """
     normalized_bbox = _normalize_bbox(bbox)
     normalized_date = _normalize_date(date)
     workers = int(threads)
     if workers < 1:
         raise ValueError("threads must be at least 1.")
+    if float(target_resolution_m) <= 0.0:
+        raise ValueError("target_resolution_m must be positive.")
+    if not 0.0 < float(s1_coverage_target) <= 100.0:
+        raise ValueError("s1_coverage_target must be in (0, 100].")
+    resolved_s3_coverage_target = (
+        float(coverage_target)
+        if s3_coverage_target is None
+        else float(s3_coverage_target)
+    )
+    if not 0.0 < resolved_s3_coverage_target <= 100.0:
+        raise ValueError("s3_coverage_target must be in (0, 100].")
     if not clip:
         raise ValueError("get_ALL requires clip=True for cross-sensor alignment.")
     if package is False:
@@ -6165,34 +6725,102 @@ def get_all(
             coverage_target=float(coverage_target),
         )
         selected_s2_date = str(s2_selection["selected_date"])
-        selected_l2a_ids = [
+        selected_s2_dates = [
             str(value)
-            for value in s2_selection.get("selected_l2a_item_ids", [])
-            if value
+            for value in s2_selection.get("selected_dates", [selected_s2_date])
         ]
-        if not selected_l2a_ids:
-            raise RuntimeError("Sentinel-2 selector returned no L2A item IDs.")
-
-        shared_grid = build_target_grid(normalized_bbox, resolution_m=10.0)
-        if verbose:
-            delta = int(s2_selection.get("delta_days") or 0)
-            relation = (
-                "same day"
-                if delta == 0
-                else f"{abs(delta)} day(s) {'after' if delta > 0 else 'before'} requested"
+        acquisitions = list(s2_selection.get("acquisitions") or [])
+        if not acquisitions:
+            selected_ids = [
+                str(value)
+                for value in s2_selection.get("selected_l2a_item_ids", [])
+                if value
+            ]
+            acquisitions = [
+                {
+                    "priority": 0,
+                    "date": selected_s2_date,
+                    "delta_days": int(s2_selection.get("delta_days") or 0),
+                    "selected_l2a_item_ids": selected_ids,
+                    "selected_tile_count": len(selected_ids),
+                    "weighted_cloud_fraction": s2_selection.get(
+                        "weighted_cloud_fraction"
+                    ),
+                }
+            ]
+        if any(not row.get("selected_l2a_item_ids") for row in acquisitions):
+            raise RuntimeError(
+                "Sentinel-2 selector returned an acquisition without L2A item IDs."
             )
+
+        if len(acquisitions) > 1 and not bool(allow_s2_multi_date_mosaic):
+            raise RuntimeError(
+                "No single Sentinel-2 acquisition covered the requested AOI. "
+                "Set allow_s2_multi_date_mosaic=True to combine complementary "
+                "nearby Sentinel-2 ground tracks."
+            )
+
+        shared_grid = build_target_grid(
+            normalized_bbox,
+            resolution_m=float(target_resolution_m),
+        )
+        if verbose:
             print("\nSentinel-2 anchor selection")
             print("---------------------------")
-            print(f"Requested date:     {normalized_date}")
-            print(f"Selected S2 date:   {selected_s2_date} ({relation})")
-            print(f"Selected S2 tiles:  {len(selected_l2a_ids)}")
-            print(f"AOI union coverage: {float(s2_selection['coverage_percent']):.2f}%")
+            print(f"Requested date:      {normalized_date}")
+            print(
+                "Selected S2 date(s): "
+                + ", ".join(selected_s2_dates)
+            )
+            print(f"Primary S2 date:     {selected_s2_date}")
+            print(f"Acquisition count:   {len(acquisitions)}")
+            print(
+                f"Selected S2 tiles:   "
+                f"{sum(len(row.get('selected_l2a_item_ids', [])) for row in acquisitions)}"
+            )
+            print(
+                f"AOI union coverage:  "
+                f"{float(s2_selection['coverage_percent']):.2f}%"
+            )
             cloud = s2_selection.get("weighted_cloud_fraction")
             print(
-                "AOI cloudy pixels:  "
-                + (f"{float(cloud):.2f}%" if isinstance(cloud, (int, float)) else "unknown")
+                "AOI cloudy pixels:   "
+                + (
+                    f"{float(cloud):.2f}%"
+                    if isinstance(cloud, (int, float))
+                    else "unknown"
+                )
+            )
+            if len(acquisitions) > 1:
+                print(
+                    "Coverage mode:       complementary nearby S2 acquisition "
+                    "dates/orbits mosaicked on one grid"
+                )
+
+        selected_l2a_ids = [
+            str(item_id)
+            for acquisition in acquisitions
+            for item_id in acquisition.get("selected_l2a_item_ids", [])
+            if item_id
+        ]
+        # Preserve selector priority while removing accidental duplicate IDs.
+        selected_l2a_ids = list(dict.fromkeys(selected_l2a_ids))
+        source_start_date = min(selected_s2_dates)
+        source_end_date = max(selected_s2_dates)
+
+        if verbose and len(acquisitions) > 1:
+            print(
+                "\nDownloading the selected complementary S2 acquisitions "
+                "as one cross-date source set."
+            )
+            print(
+                f"Source search range:  {source_start_date} -> {source_end_date}"
             )
 
+        # One COMBINED request downloads exactly the selected L2A items across
+        # the selected date range, finds same-date/same-tile L1C B10 products,
+        # and writes one blockwise AOI mosaic. This avoids creating several
+        # full-size partial packages before mosaicking them again.
         s2_result = get_s2(
             normalized_bbox,
             selected_s2_date,
@@ -6208,24 +6836,38 @@ def get_all(
             preferred_l2a_item_ids=selected_l2a_ids,
             single_largest_item=False,
             target_grid=shared_grid,
+            source_start_date=source_start_date,
+            source_end_date=source_end_date,
+            package_date=selected_s2_date,
         )
         _assert_sentinel2_package_complete(s2_result)
         s2_tif = _single_package_tif_from_result(
             s2_result,
-            label="Sentinel-2 COMBINED",
+            label="Sentinel-2 COMBINED cross-date anchor",
         )
-        if s2_tif is None or not s2_tif.is_file():
-            raise RuntimeError("Sentinel-2 anchor package was not produced.")
+        if s2_tif is None:
+            raise RuntimeError("Sentinel-2 anchor mosaic was not produced.")
+        s2_tif = s2_tif.resolve()
+        if not s2_tif.is_file():
+            raise RuntimeError("Sentinel-2 anchor mosaic was not produced.")
 
-        # The real package is the source of truth for the remaining missions.
         shared_grid = _target_grid_from_raster(s2_tif)
         s2_result["get_all_selection"] = s2_selection
         s2_result["get_all_anchor_tif"] = str(s2_tif)
+        s2_result["get_all_component_tifs"] = [str(s2_tif)]
+        s2_result["get_all_source_dates"] = selected_s2_dates
         results["sentinel_2"] = {"status": "success", "result": s2_result}
         results["sentinel2_selection"] = s2_selection
         results["sentinel2_reference_stack"] = str(s2_tif)
         results["selected_sentinel2_date"] = selected_s2_date
-        results["shared_target_grid_fingerprint"] = target_grid_fingerprint(shared_grid)
+        results["selected_sentinel2_dates"] = selected_s2_dates
+        # Explicit alias used by downstream dataset manifests: these are the
+        # actual acquisition dates contributing pixels to the final S2 anchor,
+        # not merely alternative candidate dates.
+        results["selected_sentinel2_source_dates"] = selected_s2_dates
+        results["shared_target_grid_fingerprint"] = target_grid_fingerprint(
+            shared_grid
+        )
     except Exception as exc:
         results["sentinel_2"] = {"status": "failed", "error": str(exc)}
         results["sentinel_1"] = {
@@ -6244,19 +6886,17 @@ def get_all(
     print("2/3 Selecting closest Sentinel-1 and aligning to Sentinel-2")
     print("=" * 72)
     try:
-        s1_result = get_s1_for_s2(
+        s1_result = get_s1_coverage_mosaic_for_s2(
             normalized_bbox,
             selected_s2_date,
             s2_stack=s2_tif,
             search_days=int(s1_search_days),
-            coverage_target=float(coverage_target),
+            coverage_target=float(s1_coverage_target),
             minimum_packaged_coverage=float(minimum_packaged_coverage),
             output_dir=output_dir,
             threads=workers,
             overwrite=overwrite,
-            dry_run=False,
             verbose=verbose,
-            cleanup_sources=True,
             limit=int(limit),
         )
         results["sentinel_1"] = {"status": "success", "result": s1_result}
@@ -6279,7 +6919,7 @@ def get_all(
             dry_run=False,
             verbose=verbose,
             search_days=int(s3_search_days),
-            coverage_target=float(coverage_target),
+            coverage_target=resolved_s3_coverage_target,
             max_cloud_cover=s3_max_cloud_cover,
             cloud_detail_candidates=int(s3_cloud_detail_candidates),
             minimum_packaged_coverage=float(minimum_packaged_coverage),
@@ -6313,13 +6953,18 @@ def get_all(
     print("\nThree-mission result")
     print("--------------------")
     print(f"Requested date:  {normalized_date}")
-    print(f"S2 selected:     {selected_s2_date}")
+    print(f"S2 anchor:       {selected_s2_date}")
+    print("S2 source dates: " + ", ".join(selected_s2_dates))
     if results.get("sentinel_1", {}).get("status") == "success":
         s1r = results["sentinel_1"]["result"]
-        print(
-            f"S1 selected:     {s1r.get('selected_sentinel1_date')} "
-            f"({int(s1r.get('sentinel1_date_delta_days') or 0):+d} day(s) from S2)"
-        )
+        s1_dates = list(s1r.get("selected_sentinel1_dates") or [])
+        if s1_dates:
+            print("S1 source dates: " + ", ".join(str(value) for value in s1_dates))
+        else:
+            print(
+                f"S1 selected:     {s1r.get('selected_sentinel1_date')} "
+                f"({int(s1r.get('sentinel1_date_delta_days') or 0):+d} day(s) from S2)"
+            )
     else:
         print("S1 selected:     FAILED")
         s1_error = results.get("sentinel_1", {}).get("error")
