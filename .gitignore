@@ -9,4 +9,4 @@ __pycache__/
 !CLAUDE.md
 # Ignore output directories
 tests/bbox_output/
-stac/bbox_output/
+notebook/output/
