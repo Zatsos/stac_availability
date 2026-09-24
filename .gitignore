@@ -1,12 +1,83 @@
-venv/
-.env
-output/
+# ============================================================
+# Python
+# ============================================================
 __pycache__/
-.claude/
-*.pyc
-*.md
-!PROJECT_LOG.md
-!CLAUDE.md
-# Ignore output directories
-tests/bbox_output/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python tooling / caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Build / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+
+# ============================================================
+# Environment variables / secrets
+# ============================================================
+.env
+.env.*
+!.env.example
+
+# Credentials / keys
+*.pem
+*.key
+credentials.json
+
+
+# ============================================================
+# Project-generated output
+# ============================================================
+output/
+outputs/
+
 notebook/output/
+tests/bbox_output/
+
+# Common generated data
+downloads/
+tmp/
+temp/
+
+
+# ============================================================
+# Raster / satellite generated files
+# ============================================================
+*.tif
+*.tiff
+*.nc
+*.jp2
+*.SAFE
+*.zip
+
+
+
+
+# ============================================================
+# Logs
+# ============================================================
+*.log
+
+
+# ============================================================
+# Temporary files
+# ============================================================
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
