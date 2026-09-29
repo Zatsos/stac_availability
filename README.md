@@ -12,6 +12,19 @@ The project is built around the **Copernicus Data Space Ecosystem (CDSE)**:
 
 ---
 
+## Using this repo as a dependency
+
+The `stac` package is installable straight from GitHub, so other repos never need a local clone (requires read access to this private repo):
+
+```bash
+pip install "stac-availability @ git+ssh://git@github.com/Zatsos/stac_availability.git@<tag-or-commit>"
+# optional extras: [notebook] for inline previews, [api], [test]
+```
+
+Then `from stac.notebook_api import get_all` etc. Pin a tag or commit SHA, not a branch.
+
+---
+
 ## High-level architecture
 
 ```text
