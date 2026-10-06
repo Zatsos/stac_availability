@@ -1,4 +1,5 @@
 from __future__ import annotations
+from stac.pipeline_runtime import profiled
 
 import json
 import re
@@ -5371,6 +5372,7 @@ def _closest_sentinel1_date(
     )
 
 
+@profiled("get_s1")
 def get_s1(
     bbox: BBox,
     date: DateValue,
@@ -5954,6 +5956,7 @@ def _cross_sensor_alignment_and_coverage(
     }
 
 
+@profiled("get_s2")
 def get_s2(
     bbox: BBox,
     date: DateValue,
@@ -6221,6 +6224,7 @@ def get_s2(
     )
 
 
+@profiled("get_s3")
 def get_s3(
     bbox: BBox,
     date: DateValue,
@@ -7137,6 +7141,7 @@ def get_s1_coverage_mosaic_for_s2(
         "component_download_results": component_results,
     }
 
+@profiled("get_all")
 def get_all(
     bbox: BBox,
     date: DateValue,

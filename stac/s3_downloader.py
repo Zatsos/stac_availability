@@ -888,6 +888,7 @@ def download_s3_object(
     verbose: bool = False,
     journal: DownloadJournal | None = None,
     s3_client: Any | None = None,
+    transfer_config: Any | None = None,
 ) -> dict[str, Any]:
     """
     Download one S3 object.
@@ -926,6 +927,7 @@ def download_s3_object(
 
     s3 = s3_client or create_cdse_s3_client()
     filename = Path(key).name
+    transfer_options = {"Config": transfer_config} if transfer_config is not None else {}
     part_path = Path(str(output_path) + ".part")
 
     try:
@@ -944,12 +946,14 @@ def download_s3_object(
                     Key=key,
                     Filename=str(part_path),
                     Callback=pbar.update,
+                    **transfer_options,
                 )
         else:
             s3.download_file(
                 Bucket=bucket,
                 Key=key,
                 Filename=str(part_path),
+                **transfer_options,
             )
 
         # Atomic rename: final file only appears once download is complete.

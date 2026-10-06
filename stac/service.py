@@ -1,4 +1,5 @@
 from __future__ import annotations
+from stac.pipeline_runtime import optimized_enabled, profiled, stage
 import queue
 import re
 import shutil
@@ -1217,7 +1218,7 @@ def _download_virtual_sentinel2_package_from_s3(
     return result
 
 
-def download_convert_clip_manifest(
+def _download_convert_clip_manifest_legacy(
     manifest: list[dict[str, Any]],
     bbox: list[float],
     overwrite: bool,
@@ -1407,6 +1408,35 @@ def download_convert_clip_manifest(
     return download_results, conversion_results, clip_results
 
 
+@profiled("download_convert_clip_manifest")
+def download_convert_clip_manifest(
+    manifest: list[dict[str, Any]], bbox: list[float], overwrite: bool,
+    convert_to_geotiff: bool, delete_source_jp2: bool, clip_to_bbox: bool,
+    delete_full_raster_after_clip: bool, verbose: bool,
+    journal: DownloadJournal | None, max_workers: int = 1,
+    *, target_grid: dict[str, Any] | None = None,
+    pipeline_metrics: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep the public result tuple; opt into bounded stage overlap via settings."""
+    if optimized_enabled():
+        from stac.pipeline import run_manifest_pipeline
+        result = run_manifest_pipeline(
+            manifest, bbox, overwrite=overwrite, convert_to_geotiff=convert_to_geotiff,
+            delete_source_jp2=delete_source_jp2, clip_to_bbox=clip_to_bbox,
+            delete_full_raster_after_clip=delete_full_raster_after_clip,
+            verbose=verbose, journal=journal, max_workers=max_workers,
+            sentinel1_target_grid=target_grid,
+        )
+        if pipeline_metrics is not None:
+            pipeline_metrics.update(result.metrics)
+        return result.download_results, result.conversion_results, result.clip_results
+    return _download_convert_clip_manifest_legacy(
+        manifest, bbox, overwrite, convert_to_geotiff, delete_source_jp2,
+        clip_to_bbox, delete_full_raster_after_clip, verbose, journal, max_workers,
+    )
+
+
+@profiled("download_available_assets_from_s3")
 def download_available_assets_from_s3(
     bbox: list[float],
     start_date: str,
@@ -1602,18 +1632,35 @@ def download_available_assets_from_s3(
     fused_convert = convert_to_geotiff and not has_sentinel3_collection
     fused_clip = clip_to_bbox and fused_convert
 
-    download_results, conversion_results, fused_clip_results = download_convert_clip_manifest(
-        manifest=manifest,
-        bbox=bbox,
-        overwrite=overwrite,
-        convert_to_geotiff=fused_convert,
-        delete_source_jp2=delete_source_jp2,
-        clip_to_bbox=fused_clip,
-        delete_full_raster_after_clip=delete_full_raster_after_clip,
-        verbose=verbose,
-        journal=journal,
-        max_workers=max_workers,
-    )
+    ready_netcdf_clips = None
+    pipeline_metrics: dict[str, Any] = {}
+    if optimized_enabled() and has_sentinel3_collection and clip_to_bbox:
+        from stac.pipeline import run_manifest_pipeline
+        pipeline_result = run_manifest_pipeline(
+            manifest, bbox, overwrite=overwrite, convert_to_geotiff=False,
+            clip_to_bbox=False, olci_clipping=True, max_workers=max_workers,
+            verbose=verbose, journal=journal,
+        )
+        download_results = pipeline_result.download_results
+        conversion_results, fused_clip_results = [], []
+        ready_netcdf_clips = pipeline_result.netcdf_clip_results
+        pipeline_metrics.update(pipeline_result.metrics)
+    else:
+        download_results, conversion_results, fused_clip_results = download_convert_clip_manifest(
+            manifest=manifest,
+            bbox=bbox,
+            overwrite=overwrite,
+            convert_to_geotiff=fused_convert,
+            delete_source_jp2=delete_source_jp2,
+            clip_to_bbox=fused_clip,
+            delete_full_raster_after_clip=delete_full_raster_after_clip,
+            verbose=verbose,
+            journal=journal,
+            max_workers=max_workers,
+            target_grid=sentinel1_target_grid,
+            pipeline_metrics=pipeline_metrics,
+        )
+    result["pipeline_metrics"] = pipeline_metrics
 
     result["download_results"] = download_results
     result["download_counts"] = {
@@ -1721,13 +1768,16 @@ def download_available_assets_from_s3(
             }
 
         if has_sentinel3_collection:
-            netcdf_clip_results = clip_download_results_to_netcdf_bbox(
-                download_results=download_results,
-                bbox=bbox,
-                overwrite=overwrite,
-                delete_source=True,
-                pad_pixels=0,
-            )
+            if ready_netcdf_clips is not None:
+                netcdf_clip_results = ready_netcdf_clips
+            else:
+                netcdf_clip_results = clip_download_results_to_netcdf_bbox(
+                    download_results=download_results,
+                    bbox=bbox,
+                    overwrite=overwrite,
+                    delete_source=True,
+                    pad_pixels=0,
+                )
 
             netcdf_clip_metadata_path = write_netcdf_clip_metadata(
                 output_dir=output_dir,
@@ -1752,14 +1802,20 @@ def download_available_assets_from_s3(
             # pixel correctly on the final map grid. The Sentinel-3 packager
             # removes the selected source product folders only after the final
             # 21-band package passes verification.
-            netcdf_geotiff_results = convert_netcdf_clip_results_to_geotiffs(
-                netcdf_clip_results=netcdf_clip_results,
-                overwrite=overwrite,
-                delete_source_nc=not (
-                    package_bands
-                    and _is_sentinel3_package_request(collections)
-                ),
-            )
+            if optimized_enabled() and package_bands and _is_sentinel3_package_request(collections):
+                # The active OLCI package reads the retained NetCDFs directly.
+                # Do not warp all 21 bands to unused EPSG:4326 intermediate TIFFs.
+                netcdf_geotiff_results = []
+                result["netcdf_geotiff_skipped_reason"] = "OLCI package warps NetCDF directly to the final grid"
+            else:
+                netcdf_geotiff_results = convert_netcdf_clip_results_to_geotiffs(
+                    netcdf_clip_results=netcdf_clip_results,
+                    overwrite=overwrite,
+                    delete_source_nc=not (
+                        package_bands
+                        and _is_sentinel3_package_request(collections)
+                    ),
+                )
 
             result["netcdf_geotiff_results"] = netcdf_geotiff_results
             result["netcdf_geotiff_counts"] = (

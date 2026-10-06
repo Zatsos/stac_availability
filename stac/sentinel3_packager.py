@@ -1,4 +1,5 @@
 from __future__ import annotations
+from stac.pipeline_runtime import optimized_enabled, profiled
 
 import argparse
 import json
@@ -1945,47 +1946,60 @@ def package_olci_l1_mosaic(
     }
     temporary = output_tif.with_suffix(".tmp.tif")
     temporary.unlink(missing_ok=True)
-    common_valid = np.ones(
-        (int(grid["height"]), int(grid["width"])),
-        dtype=bool,
+    # IMPORTANT: keep OLCI packaging on the reference GCP reprojection path.
+    # The experimental windowed WarpedVRT implementation is faster, but it is
+    # not guaranteed to be pixel-identical to the established full-band GCP
+    # reprojection.  Until that path passes exact raster-equivalence tests,
+    # correctness takes priority.  Download and NetCDF clipping can still use
+    # the optimized pipeline; only the final OLCI mosaic writer stays on the
+    # verified implementation.
+    accelerated = False
+    execution = {}
+    common_valid = None if accelerated else np.ones(
+        (int(grid["height"]), int(grid["width"])), dtype=bool
     )
     band_records: list[dict[str, Any]] = []
 
     try:
         with rasterio.open(temporary, "w", **profile) as dst:
-            for band_index, band_name in enumerate(
-                _olci_expected_band_names(),
-                start=1,
-            ):
-                mosaic, valid, sources_used, source_files, geolocation_files = (
-                    _mosaic_olci_band_from_netcdf(
-                        selected_dirs,
-                        band_name,
-                        grid,
+            if accelerated:
+                from stac.fast_packaging import stream_olci_mosaic
+                band_records, execution = stream_olci_mosaic(dst, selected_dirs, grid)
+                valid_coverage_percent = execution["common_valid_coverage_percent"]
+            else:
+                for band_index, band_name in enumerate(
+                    _olci_expected_band_names(),
+                    start=1,
+                ):
+                    mosaic, valid, sources_used, source_files, geolocation_files = (
+                        _mosaic_olci_band_from_netcdf(
+                            selected_dirs,
+                            band_name,
+                            grid,
+                        )
                     )
+                    dst.write(mosaic.astype(np.float32, copy=False), band_index)
+                    dst.set_band_description(band_index, band_name)
+                    common_valid &= valid
+                    band_records.append(
+                        {
+                            "index": band_index,
+                            "name": band_name,
+                            "source_files": source_files,
+                            "geolocation_files": geolocation_files,
+                            "source_scene_count": len(source_files),
+                            "sources_used": sources_used,
+                            "resampling": "nearest",
+                            "geolocation_method": "2d_lat_lon_gcp_direct_to_target_grid",
+                        }
+                    )
+                    del mosaic, valid
+    
+                valid_coverage_percent = (
+                    100.0 * float(common_valid.sum()) / float(common_valid.size)
+                    if common_valid.size
+                    else 0.0
                 )
-                dst.write(mosaic.astype(np.float32, copy=False), band_index)
-                dst.set_band_description(band_index, band_name)
-                common_valid &= valid
-                band_records.append(
-                    {
-                        "index": band_index,
-                        "name": band_name,
-                        "source_files": source_files,
-                        "geolocation_files": geolocation_files,
-                        "source_scene_count": len(source_files),
-                        "sources_used": sources_used,
-                        "resampling": "nearest",
-                        "geolocation_method": "2d_lat_lon_gcp_direct_to_target_grid",
-                    }
-                )
-                del mosaic, valid
-
-            valid_coverage_percent = (
-                100.0 * float(common_valid.sum()) / float(common_valid.size)
-                if common_valid.size
-                else 0.0
-            )
             if (
                 minimum_valid_coverage_percent is not None
                 and valid_coverage_percent + 1e-9
@@ -2030,7 +2044,9 @@ def package_olci_l1_mosaic(
         "minimum_valid_coverage_percent": minimum_valid_coverage_percent,
         "resampling": "nearest",
         "source_manifests": manifests,
-        "memory_policy": "one target band at a time; 21 full bands are never retained in RAM",
+        "memory_policy": ("bounded target windows and per-worker native-source cache" if accelerated
+                          else "one target band at a time; 21 full bands are never retained in RAM"),
+        "execution": execution,
         "output_tif": str(output_tif),
     }
     metadata_path.write_text(
@@ -2154,6 +2170,7 @@ def package_sentinel3_product(
     )
 
 
+@profiled("package_sentinel3_date")
 def package_sentinel3_date(
     input_dir: str | Path,
     collection: str,

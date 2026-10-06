@@ -1,4 +1,5 @@
 from __future__ import annotations
+from stac.pipeline_runtime import optimized_enabled, profiled
 
 import argparse
 from contextlib import ExitStack
@@ -1305,14 +1306,15 @@ def package_sentinel2_combined_product(
     output_tif_path = output_root / f"{base_name}_stack.tif"
     output_json_path = output_root / f"{base_name}_stack_metadata.json"
 
+    accelerated = optimized_enabled()
+    stream_band_sources: list[dict[str, Any]] = []
     arrays: list[np.ndarray] = []
     output_band_names: list[str] = []
     band_records: list[dict[str, Any]] = []
     missing_bands: list[str] = []
 
-    valid_data_union = np.zeros(
-        (target_grid["height"], target_grid["width"]),
-        dtype=bool,
+    valid_data_union = None if accelerated else np.zeros(
+        (target_grid["height"], target_grid["width"]), dtype=bool
     )
 
     for source_spec in SENTINEL2_COMBINED_BAND_SOURCES:
@@ -1341,19 +1343,16 @@ def package_sentinel2_combined_product(
             missing_bands.append(output_name)
             continue
 
-        band_array = reproject_one_source_to_target(
-            source_path=source_file,
-            band=source_band,
-            target_grid=target_grid,
-        )
-
-        band_valid = valid_pixels(band_array)
-
-        arrays.append(band_array)
+        if accelerated:
+            stream_band_sources.append({"output_name": output_name,
+                                        "source_band": source_band,
+                                        "source_files": [source_file]})
+        else:
+            band_array = reproject_one_source_to_target(source_file, source_band, target_grid)
+            arrays.append(band_array)
+            if output_name not in MASK_OR_CLASS_BANDS:
+                valid_data_union |= valid_pixels(band_array)
         output_band_names.append(output_name)
-
-        if output_name not in MASK_OR_CLASS_BANDS:
-            valid_data_union |= band_valid
 
         band_records.append(
             {
@@ -1367,13 +1366,8 @@ def package_sentinel2_combined_product(
         )
 
     if add_valid_data_mask:
-        valid_mask_array = np.where(
-            valid_data_union,
-            1,
-            0,
-        ).astype(np.uint16)
-
-        arrays.append(valid_mask_array)
+        if not accelerated:
+            arrays.append(valid_data_union.astype(np.uint16))
         output_band_names.append("VALID_DATA_MASK")
 
         band_records.append(
@@ -1392,7 +1386,7 @@ def package_sentinel2_combined_product(
             }
         )
 
-    if not arrays:
+    if not output_band_names:
         raise Sentinel2PackagingError(
             f"No matching clipped rasters found for product: {l2a_product_dir}"
         )
@@ -1456,14 +1450,20 @@ def package_sentinel2_combined_product(
     metadata["source_clip_metadata"] = clip_metadata_records
     metadata["merged_source_metadata"] = merged_xml_summary
 
-    written_tif = write_multiband_geotiff(
-        output_path=output_tif_path,
-        arrays=arrays,
-        band_names=output_band_names,
-        target_grid=target_grid,
-        metadata=metadata,
-        overwrite=overwrite,
-    )
+    if accelerated:
+        written_tif, output_band_names = _write_streamed_sentinel2_mosaic(
+            output_tif_path, stream_band_sources, target_grid, metadata,
+            add_valid_data_mask=add_valid_data_mask, overwrite=overwrite,
+        )
+    else:
+        written_tif = write_multiband_geotiff(
+            output_path=output_tif_path,
+            arrays=arrays,
+            band_names=output_band_names,
+            target_grid=target_grid,
+            metadata=metadata,
+            overwrite=overwrite,
+        )
 
     metadata["output_tif"] = str(written_tif)
 
@@ -1584,6 +1584,12 @@ def _write_streamed_sentinel2_mosaic(
     overwrite: bool,
 ) -> tuple[Path, list[str]]:
     """Write a large multi-source stack with bounded memory usage."""
+    if optimized_enabled():
+        from stac.fast_packaging import write_s2_mosaic
+        return write_s2_mosaic(
+            output_path, band_sources, target_grid, metadata,
+            add_valid_data_mask=add_valid_data_mask, overwrite=overwrite,
+        )
     output_band_names = [str(row["output_name"]) for row in band_sources]
     if add_valid_data_mask:
         output_band_names.append("VALID_DATA_MASK")
@@ -1958,6 +1964,7 @@ def package_sentinel2_combined_mosaic(
         "nodata": NODATA_UINT16,
     }
 
+@profiled("package_sentinel2_combined_date")
 def package_sentinel2_combined_date(
     input_dir: str | Path,
     date: str,

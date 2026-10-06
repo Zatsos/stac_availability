@@ -1,4 +1,5 @@
 from __future__ import annotations
+from stac.pipeline_runtime import optimized_enabled, profiled
 
 import re
 import shutil
@@ -285,6 +286,7 @@ def _cleanup_product_dirs(product_dirs: Sequence[Path], date_dir: Path) -> list[
     return deleted
 
 
+@profiled("package_sentinel1_grd_date")
 def package_sentinel1_grd_date(
     input_dir: str | Path,
     date: str,
@@ -378,6 +380,16 @@ def package_sentinel1_grd_date(
         target_grid = _reference_grid_from_source(all_source_paths[0])
     else:
         target_grid = normalize_target_grid(target_grid)
+
+    if optimized_enabled():
+        from stac.fast_packaging import package_s1_windowed
+        return package_s1_windowed(
+            sources=sources, target_grid=target_grid, dtype=dtype,
+            selected_product_dirs=selected_product_dirs, date_dir=date_dir,
+            date=date, output_dir=output_dir, explicit_target_grid=explicit_target_grid,
+            overwrite=overwrite, cleanup_source=cleanup_source,
+            minimum_valid_coverage_percent=minimum_valid_coverage_percent,
+        )
 
     vv, vv_sources_used = _mosaic_polarization(
         sources["VV"], target_grid=target_grid, dtype=dtype
