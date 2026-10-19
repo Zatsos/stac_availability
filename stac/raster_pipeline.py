@@ -157,22 +157,47 @@ def clip_source_direct(
 
 
 def process_raster_task(task: dict[str, Any]) -> dict[str, Any]:
-    """Importable spawn-worker target. Return legacy-compatible stage records."""
+    """Importable spawn-worker target with detailed stage timings.
+
+    In the optimized direct-crop path, JP2 decode/conversion and AOI clipping
+    are intentionally fused. That work is reported as ``clip`` (or
+    ``clip_reproject`` when an explicit target grid is supplied) rather than
+    inventing a separate conversion time that does not exist on disk.
+    """
     from stac.geotiff_converter import convert_one_download_result, is_jp2_file
     from stac.raster_clipper import build_clipped_output_path, clip_one_conversion_result
     import rasterio
-    started = time.perf_counter()
+
+    task_started = time.perf_counter()
     row = task["download"]
     path = Path(str(row.get("output_path") or ""))
     settings = task["settings"]
     context = {key: row.get(key) for key in ("collection", "date", "item_id", "asset_name")}
     converted = clipped = None
+    timing_events: list[dict[str, Any]] = []
+
+    def timed(stage_name: str, fn):
+        started = time.perf_counter()
+        value = fn()
+        timing_events.append({
+            "stage": stage_name,
+            "start": started,
+            "duration": time.perf_counter() - started,
+        })
+        return value
+
     try:
         if not task["convert"]:
-            return {"conversion": None, "clip": None}
+            return {"conversion": None, "clip": None, "timing_events": timing_events}
+
         is_raster = path.suffix.lower() in {".jp2", ".j2k", ".j2c", ".tif", ".tiff"}
-        fast_crop = (is_raster and row.get("status") in {"downloaded", "skipped_existing"}
-                     and task["clip"] and task["delete_full"])
+        fast_crop = (
+            is_raster
+            and row.get("status") in {"downloaded", "skipped_existing"}
+            and task["clip"]
+            and task["delete_full"]
+        )
+
         if fast_crop:
             is_jp2 = is_jp2_file(path)
             target_grid = task.get("target_grid")
@@ -180,30 +205,70 @@ def process_raster_task(task: dict[str, Any]) -> dict[str, Any]:
             if already:
                 with rasterio.open(path) as src:
                     already = target_grid is None or _grid_matches(src, target_grid)
+
             if already:
-                clip_result = {"status": "already_clipped", "input_path": str(path),
-                               "output_path": str(path), "source_deleted": False}
+                clip_result = {
+                    "status": "already_clipped",
+                    "input_path": str(path),
+                    "output_path": str(path),
+                    "source_deleted": False,
+                }
             else:
-                output = path if path.stem.lower().endswith("_clipped") else build_clipped_output_path(
-                    path.with_suffix(".tif") if is_jp2 else path)
-                clip_result = clip_source_direct(
-                    path, output, task["bbox"], overwrite=task["overwrite"],
-                    delete_source=task["delete_jp2"] if is_jp2 else task["delete_full"],
-                    target_grid=target_grid, settings=settings)
-            converted = {"status": "converted", "input_path": str(path),
-                         "output_path": clip_result["output_path"],
-                         "source_format": "jp2" if is_jp2 else "existing_geotiff",
-                         "fused_with_clipping": True, **context}
+                output = (
+                    path
+                    if path.stem.lower().endswith("_clipped")
+                    else build_clipped_output_path(path.with_suffix(".tif") if is_jp2 else path)
+                )
+                stage_name = "clip_reproject" if target_grid is not None else "clip"
+                clip_result = timed(
+                    stage_name,
+                    lambda: clip_source_direct(
+                        path,
+                        output,
+                        task["bbox"],
+                        overwrite=task["overwrite"],
+                        delete_source=task["delete_jp2"] if is_jp2 else task["delete_full"],
+                        target_grid=target_grid,
+                        settings=settings,
+                    ),
+                )
+
+            converted = {
+                "status": "converted",
+                "input_path": str(path),
+                "output_path": clip_result["output_path"],
+                "source_format": "jp2" if is_jp2 else "existing_geotiff",
+                "fused_with_clipping": True,
+                **context,
+            }
             clipped = {**clip_result, **context}
         else:
-            converted = convert_one_download_result(row, task["overwrite"], task["delete_jp2"])
+            converted = timed(
+                "convert",
+                lambda: convert_one_download_result(
+                    row, task["overwrite"], task["delete_jp2"]
+                ),
+            )
             if task["clip"]:
-                clipped = clip_one_conversion_result(
-                    converted, task["bbox"], task["overwrite"], task["delete_full"],
-                    target_grid=task.get("target_grid"))
+                clipped = timed(
+                    "clip_reproject" if task.get("target_grid") is not None else "clip",
+                    lambda: clip_one_conversion_result(
+                        converted,
+                        task["bbox"],
+                        task["overwrite"],
+                        task["delete_full"],
+                        target_grid=task.get("target_grid"),
+                    ),
+                )
     except Exception as exc:
         converted = {"status": "failed", "input_path": str(path), "error": str(exc), **context}
         if task["clip"]:
             clipped = {"status": "failed", "input_path": str(path), "error": str(exc), **context}
-    return {"conversion": converted, "clip": clipped,
-            "timing_start": started, "timing_seconds": time.perf_counter() - started}
+
+    return {
+        "conversion": converted,
+        "clip": clipped,
+        "timing_events": timing_events,
+        "timing_start": task_started,
+        "timing_seconds": time.perf_counter() - task_started,
+    }

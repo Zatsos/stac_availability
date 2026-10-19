@@ -1,8 +1,9 @@
 from __future__ import annotations
-from stac.pipeline_runtime import optimized_enabled, profiled, stage
+from stac.pipeline_runtime import optimized_enabled, profiled, stage, record_timing
 import queue
 import re
 import shutil
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -600,11 +601,12 @@ def estimate_stac_item_download_sizes(
     if not raw_items:
         return {}
 
-    manifest = build_s3_download_manifest(
-        raw_items=raw_items,
-        requested_assets=requested_assets,
-        output_dir=output_dir,
-    )
+    with stage("manifest_build", item_count=len(raw_items)):
+        manifest = build_s3_download_manifest(
+            raw_items=raw_items,
+            requested_assets=requested_assets,
+            output_dir=output_dir,
+        )
 
     totals: dict[str, int] = {}
     for row in manifest:
@@ -1126,11 +1128,13 @@ def _download_virtual_sentinel2_package_from_s3(
                 mosaic_products=True,
             )
             package_results.append(package_result)
-            cleanup_result = _cleanup_packaged_sentinel2_sources(
-                package_result,
-                output_dir=output_dir,
-                verbose=verbose,
-            )
+            with stage("source_cleanup", mission="S2"):
+                with stage("source_cleanup", mission="S2"):
+                    cleanup_result = _cleanup_packaged_sentinel2_sources(
+                        package_result,
+                        output_dir=output_dir,
+                        verbose=verbose,
+                    )
             result["source_cleanup"].append(
                 {
                     "date": package_date,
@@ -1285,30 +1289,43 @@ def _download_convert_clip_manifest_legacy(
         label = f"{record.get('date', '?')} {record.get('asset_name', '?')}"
         slot_bars[slot].set_description_str(f"  [worker {slot}] {stage}: {label}")
 
-    def process_one(record: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    def process_one(record: dict[str, Any]):
         slot = slot_queue.get() if slot_queue is not None else None
+        timing_events: list[dict[str, Any]] = []
+
+        def timed(stage_name: str, fn):
+            started = time.perf_counter()
+            value = fn()
+            timing_events.append({
+                "stage": stage_name,
+                "start": started,
+                "duration": time.perf_counter() - started,
+            })
+            return value
+
         try:
             try:
                 set_slot_status(slot, "downloading", record)
-                download_result = download_s3_object(
-                    bucket=record["bucket"],
-                    key=record["key"],
-                    output_path=Path(record["output_path"]),
-                    overwrite=overwrite,
-                    total_size=record.get("size_bytes"),
-                    verbose=False,
-                    journal=journal,
-                    s3_client=s3_client,
+                download_result = timed(
+                    "download",
+                    lambda: download_s3_object(
+                        bucket=record["bucket"],
+                        key=record["key"],
+                        output_path=Path(record["output_path"]),
+                        overwrite=overwrite,
+                        total_size=record.get("size_bytes"),
+                        verbose=False,
+                        journal=journal,
+                        s3_client=s3_client,
+                    ),
                 )
-                download_result.update(
-                    {
-                        "collection": record["collection"],
-                        "date": record["date"],
-                        "item_id": record["item_id"],
-                        "asset_name": record["asset_name"],
-                        "product_prefix": record.get("product_prefix"),
-                    }
-                )
+                download_result.update({
+                    "collection": record["collection"],
+                    "date": record["date"],
+                    "item_id": record["item_id"],
+                    "asset_name": record["asset_name"],
+                    "product_prefix": record.get("product_prefix"),
+                })
             except Exception as exc:
                 download_result = {
                     "status": "failed",
@@ -1327,33 +1344,39 @@ def _download_convert_clip_manifest_legacy(
                 set_slot_status(slot, "skipped (exists)", record)
 
             if not convert_to_geotiff:
-                return download_result, None, None
+                return download_result, None, None, timing_events
 
             set_slot_status(slot, "converting", record)
-            conversion_result = convert_one_download_result(
-                result=download_result,
-                overwrite=overwrite,
-                delete_source=delete_source_jp2,
+            conversion_result = timed(
+                "convert",
+                lambda: convert_one_download_result(
+                    result=download_result,
+                    overwrite=overwrite,
+                    delete_source=delete_source_jp2,
+                ),
             )
 
             if conversion_result.get("status") == "skipped_existing":
                 set_slot_status(slot, "skipped (exists)", record)
 
             if not clip_to_bbox:
-                return download_result, conversion_result, None
+                return download_result, conversion_result, None, timing_events
 
             set_slot_status(slot, "clipping", record)
-            clip_result = clip_one_conversion_result(
-                result=conversion_result,
-                bbox=bbox,
-                overwrite=overwrite,
-                delete_source=delete_full_raster_after_clip,
+            clip_result = timed(
+                "clip",
+                lambda: clip_one_conversion_result(
+                    result=conversion_result,
+                    bbox=bbox,
+                    overwrite=overwrite,
+                    delete_source=delete_full_raster_after_clip,
+                ),
             )
 
             if clip_result.get("status") in ("skipped_existing", "already_clipped"):
                 set_slot_status(slot, "skipped (exists)", record)
 
-            return download_result, conversion_result, clip_result
+            return download_result, conversion_result, clip_result, timing_events
         finally:
             if slot is not None:
                 slot_bars[slot].set_description_str(f"  [worker {slot}] idle")
@@ -1377,7 +1400,10 @@ def _download_convert_clip_manifest_legacy(
 
     if max_workers <= 1:
         for record in manifest:
-            d, c, cl = process_one(record)
+            d, c, cl, timing_events = process_one(record)
+            for event in timing_events:
+                record_timing(event["stage"], event["start"], event["duration"],
+                              asset=record.get("asset_name"), collection=record.get("collection"))
             download_results.append(d)
             if c is not None:
                 conversion_results.append(c)
@@ -1389,7 +1415,10 @@ def _download_convert_clip_manifest_legacy(
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = [executor.submit(process_one, record) for record in manifest]
             for future in as_completed(futures):
-                d, c, cl = future.result()
+                d, c, cl, timing_events = future.result()
+                for event in timing_events:
+                    record_timing(event["stage"], event["start"], event["duration"],
+                                  asset=d.get("asset_name"), collection=d.get("collection"))
                 download_results.append(d)
                 if c is not None:
                     conversion_results.append(c)
@@ -1525,14 +1554,15 @@ def download_available_assets_from_s3(
         requested_assets=requested_assets,
     )
 
-    stac_items = search_stac_items(
-        bbox=bbox,
-        start_date=start_date,
-        end_date=end_date,
-        collections=collections,
-        limit=limit,
-        verbose=verbose,
-    )
+    with stage("stac_search", collections=",".join(collections)):
+        stac_items = search_stac_items(
+            bbox=bbox,
+            start_date=start_date,
+            end_date=end_date,
+            collections=collections,
+            limit=limit,
+            verbose=verbose,
+        )
 
     raw_items = _filter_items_by_ids(stac_items, selected_item_ids)
 
@@ -1771,13 +1801,14 @@ def download_available_assets_from_s3(
             if ready_netcdf_clips is not None:
                 netcdf_clip_results = ready_netcdf_clips
             else:
-                netcdf_clip_results = clip_download_results_to_netcdf_bbox(
-                    download_results=download_results,
-                    bbox=bbox,
-                    overwrite=overwrite,
-                    delete_source=True,
-                    pad_pixels=0,
-                )
+                with stage("netcdf_clip", mission="S3"):
+                    netcdf_clip_results = clip_download_results_to_netcdf_bbox(
+                        download_results=download_results,
+                        bbox=bbox,
+                        overwrite=overwrite,
+                        delete_source=True,
+                        pad_pixels=0,
+                    )
 
             netcdf_clip_metadata_path = write_netcdf_clip_metadata(
                 output_dir=output_dir,
@@ -1808,14 +1839,15 @@ def download_available_assets_from_s3(
                 netcdf_geotiff_results = []
                 result["netcdf_geotiff_skipped_reason"] = "OLCI package warps NetCDF directly to the final grid"
             else:
-                netcdf_geotiff_results = convert_netcdf_clip_results_to_geotiffs(
-                    netcdf_clip_results=netcdf_clip_results,
-                    overwrite=overwrite,
-                    delete_source_nc=not (
-                        package_bands
-                        and _is_sentinel3_package_request(collections)
-                    ),
-                )
+                with stage("netcdf_to_geotiff", mission="S3"):
+                    netcdf_geotiff_results = convert_netcdf_clip_results_to_geotiffs(
+                        netcdf_clip_results=netcdf_clip_results,
+                        overwrite=overwrite,
+                        delete_source_nc=not (
+                            package_bands
+                            and _is_sentinel3_package_request(collections)
+                        ),
+                    )
 
             result["netcdf_geotiff_results"] = netcdf_geotiff_results
             result["netcdf_geotiff_counts"] = (

@@ -221,9 +221,25 @@ def run_manifest_pipeline(
                         # Broken workers are not treated as successful skipped files.
                         result = future.result()
                         processed[index] = result
-                        record_timing("netcdf_clip" if kind.startswith("olci") else "convert_clip",
-                                      result.get("timing_start", time.perf_counter()),
-                                      result.get("timing_seconds", 0.0), asset=manifest[index].get("asset_name"))
+                        worker_events = list(result.get("timing_events") or [])
+                        if worker_events:
+                            for event in worker_events:
+                                record_timing(
+                                    str(event.get("stage") or "preprocess"),
+                                    float(event.get("start", time.perf_counter())),
+                                    float(event.get("duration", 0.0)),
+                                    asset=manifest[index].get("asset_name"),
+                                    collection=manifest[index].get("collection"),
+                                )
+                        else:
+                            # Backward-compatible fallback for workers without
+                            # detailed timing metadata.
+                            record_timing(
+                                "netcdf_clip" if kind.startswith("olci") else "convert_clip",
+                                result.get("timing_start", time.perf_counter()),
+                                result.get("timing_seconds", 0.0),
+                                asset=manifest[index].get("asset_name"),
+                            )
                         if kind == "olci_geo":
                             if result.get("netcdf_clip", {}).get("status") == "failed":
                                 geo_errors[group(index)] = str(result["netcdf_clip"].get("error"))

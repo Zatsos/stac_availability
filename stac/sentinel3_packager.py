@@ -1,5 +1,5 @@
 from __future__ import annotations
-from stac.pipeline_runtime import optimized_enabled, profiled
+from stac.pipeline_runtime import optimized_enabled, profiled, record_timing
 
 import argparse
 import json
@@ -7,6 +7,8 @@ import math
 import re
 import shutil
 import traceback
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -1928,40 +1930,31 @@ def package_olci_l1_mosaic(
         except Exception:
             effective_overwrite = True
 
-    profile = {
-        "driver": "GTiff",
-        "height": int(grid["height"]),
-        "width": int(grid["width"]),
-        "count": 21,
-        "dtype": "float32",
-        "crs": grid["crs"],
-        "transform": grid["transform"],
-        "nodata": NODATA_FLOAT32,
-        "compress": "deflate",
-        "predictor": 3,
-        "tiled": True,
-        "blockxsize": 256,
-        "blockysize": 256,
-        "BIGTIFF": "IF_SAFER",
-    }
-    temporary = output_tif.with_suffix(".tmp.tif")
+    # The reference algorithm produces complete bands sequentially. The TIFF
+    # storage must match that access pattern; otherwise pixel-interleaved
+    # compressed tiles can be revisited for each of the 21 band passes.
+    from stac.s3_tiff_writer import (
+        make_s3_writer_profile, open_s3_writer, verify_s3_writer_output,
+    )
+    profile, storage = make_s3_writer_profile(grid)
+    temporary = output_tif.with_name(f".{output_tif.stem}.{uuid.uuid4().hex}.tmp.tif")
     temporary.unlink(missing_ok=True)
     # IMPORTANT: keep OLCI packaging on the reference GCP reprojection path.
     # The experimental windowed WarpedVRT implementation is faster, but it is
     # not guaranteed to be pixel-identical to the established full-band GCP
     # reprojection.  Until that path passes exact raster-equivalence tests,
     # correctness takes priority.  Download and NetCDF clipping can still use
-    # the optimized pipeline; only the final OLCI mosaic writer stays on the
-    # verified implementation.
+    # the optimized pipeline. Only TIFF storage options are tuned below;
+    # the reference mosaic/GCP computation remains the verified implementation.
     accelerated = False
-    execution = {}
+    execution = {"storage": storage}
     common_valid = None if accelerated else np.ones(
         (int(grid["height"]), int(grid["width"])), dtype=bool
     )
     band_records: list[dict[str, Any]] = []
 
     try:
-        with rasterio.open(temporary, "w", **profile) as dst:
+        with open_s3_writer(temporary, profile) as dst:
             if accelerated:
                 from stac.fast_packaging import stream_olci_mosaic
                 band_records, execution = stream_olci_mosaic(dst, selected_dirs, grid)
@@ -1971,6 +1964,7 @@ def package_olci_l1_mosaic(
                     _olci_expected_band_names(),
                     start=1,
                 ):
+                    warp_started = time.perf_counter()
                     mosaic, valid, sources_used, source_files, geolocation_files = (
                         _mosaic_olci_band_from_netcdf(
                             selected_dirs,
@@ -1978,7 +1972,21 @@ def package_olci_l1_mosaic(
                             grid,
                         )
                     )
+                    record_timing(
+                        "s3_warp_mosaic",
+                        warp_started,
+                        time.perf_counter() - warp_started,
+                        band=band_name,
+                    )
+                    write_started = time.perf_counter()
                     dst.write(mosaic.astype(np.float32, copy=False), band_index)
+                    record_timing(
+                        "package_write",
+                        write_started,
+                        time.perf_counter() - write_started,
+                        band=band_name,
+                        mission="S3",
+                    )
                     dst.set_band_description(band_index, band_name)
                     common_valid &= valid
                     band_records.append(
@@ -2019,7 +2027,14 @@ def package_olci_l1_mosaic(
                 target_grid_fingerprint=target_grid_fingerprint(grid),
                 package_layout="memory_bounded_21_band_aoi_mosaic",
                 native_olci_resolution_m="300",
+                s3_writer_version=storage["writer_version"],
+                s3_writer_mode=storage["writer_mode"],
+                s3_writer_storage=json.dumps(storage, sort_keys=True),
             )
+        # Verification happens after close/flush and before atomic publication.
+        # A bad temporary output must never replace an existing good package.
+        verify_s3_writer_output(temporary, grid, _olci_expected_band_names(), storage)
+        package_verified = True
         temporary.replace(output_tif)
     finally:
         temporary.unlink(missing_ok=True)
@@ -2047,27 +2062,13 @@ def package_olci_l1_mosaic(
         "memory_policy": ("bounded target windows and per-worker native-source cache" if accelerated
                           else "one target band at a time; 21 full bands are never retained in RAM"),
         "execution": execution,
+        "storage": storage,
         "output_tif": str(output_tif),
     }
     metadata_path.write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False, default=_json_default),
         encoding="utf-8",
     )
-
-    with rasterio.open(output_tif) as check:
-        package_verified = bool(
-            check.count == 21
-            and check.descriptions == tuple(_olci_expected_band_names())
-            and check.crs == grid["crs"]
-            and check.transform == grid["transform"]
-            and check.width == grid["width"]
-            and check.height == grid["height"]
-        )
-    if not package_verified:
-        output_tif.unlink(missing_ok=True)
-        raise Sentinel3PackagingError(
-            "Post-write verification failed for the AOI-wide OLCI package."
-        )
 
     removed_legacy_package_dirs: list[str] = []
     if len(selected_dirs) > 1:
@@ -2126,6 +2127,8 @@ def package_olci_l1_mosaic(
         "target_resolution_m": float(grid["resolution_m"]),
         "target_transform": [float(value) for value in list(grid["transform"])[:6]],
         "package_verified": package_verified,
+        "storage": storage,
+        "execution": execution,
         "deleted_netcdf_count": len(deleted_netcdfs),
         "deleted_netcdfs": deleted_netcdfs,
         "deleted_source_product_dirs": deleted_source_product_dirs,

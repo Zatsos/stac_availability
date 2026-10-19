@@ -1,5 +1,6 @@
 from __future__ import annotations
-from stac.pipeline_runtime import profiled
+from stac.pipeline_runtime import profiled, stage
+from stac.sentinel1_packager import cleanup_empty_sentinel1_dates
 
 import json
 import re
@@ -5478,15 +5479,16 @@ def get_s1(
         # New standalone smart mode: use the same large-AOI, multi-acquisition
         # selector that get_ALL uses. Explicit item IDs still bypass selection.
         if effective_ids is None and smart_coverage_selection:
-            selection = _select_s1_acquisition_set_near_date(
-                normalized_bbox,
-                normalized_date,
-                target_grid=effective_grid,
-                search_days=radius,
-                coverage_target=float(coverage_target),
-                limit=int(limit),
-                verbose=verbose,
-            )
+            with stage("s1_selection"):
+                selection = _select_s1_acquisition_set_near_date(
+                    normalized_bbox,
+                    normalized_date,
+                    target_grid=effective_grid,
+                    search_days=radius,
+                    coverage_target=float(coverage_target),
+                    limit=int(limit),
+                    verbose=verbose,
+                )
             acquisitions = list(selection.get("acquisitions") or [])
             if not acquisitions:
                 raise RuntimeError("Sentinel-1 selector returned no acquisitions.")
@@ -6075,16 +6077,17 @@ def get_s2(
         # Lazy import avoids the notebook_api <-> event_dataset import cycle.
         from stac.event_dataset import select_sentinel2_near_date
 
-        selection = select_sentinel2_near_date(
-            normalized_bbox,
-            normalized_date,
-            search_days=int(search_days),
-            max_cloud_cover=max_cloud_cover,
-            cloud_probability_threshold=float(cloud_probability_threshold),
-            cloud_detail_candidates=int(cloud_detail_candidates),
-            coverage_target=float(coverage_target),
-            allow_multi_date_mosaic=bool(allow_multi_date_mosaic),
-        )
+        with stage("s2_selection"):
+            selection = select_sentinel2_near_date(
+                normalized_bbox,
+                normalized_date,
+                search_days=int(search_days),
+                max_cloud_cover=max_cloud_cover,
+                cloud_probability_threshold=float(cloud_probability_threshold),
+                cloud_detail_candidates=int(cloud_detail_candidates),
+                coverage_target=float(coverage_target),
+                allow_multi_date_mosaic=bool(allow_multi_date_mosaic),
+            )
 
         selected_date = str(selection["selected_date"])
         selected_dates = [
@@ -6267,18 +6270,19 @@ def get_s3(
         else None
     )
 
-    selection = select_closest_cloud_aware_olci_l1(
-        normalized_bbox,
-        normalized_target_date,
-        search_days=int(search_days),
-        coverage_target=float(coverage_target),
-        max_cloud_cover=max_cloud_cover,
-        cloud_detail_candidates=int(cloud_detail_candidates),
-        target_grid=normalized_target_grid,
-        limit=int(limit),
-        verbose=verbose,
-        evaluate_cloud=not dry_run,
-    )
+    with stage("s3_selection"):
+        selection = select_closest_cloud_aware_olci_l1(
+            normalized_bbox,
+            normalized_target_date,
+            search_days=int(search_days),
+            coverage_target=float(coverage_target),
+            max_cloud_cover=max_cloud_cover,
+            cloud_detail_candidates=int(cloud_detail_candidates),
+            target_grid=normalized_target_grid,
+            limit=int(limit),
+            verbose=verbose,
+            evaluate_cloud=not dry_run,
+        )
 
     selected_date = str(selection["selected_date"])
     selected_item_ids = [str(value) for value in selection.get("selected_item_ids", [])]
@@ -6601,6 +6605,7 @@ def _select_s1_acquisition_set_near_date(
     }
 
 
+@profiled("s1_final_mosaic")
 def _mosaic_s1_package_stacks(
     package_paths: Sequence[str | Path],
     *,
@@ -6699,7 +6704,16 @@ def _mosaic_s1_package_stacks(
     total = int(grid["width"]) * int(grid["height"])
     sources = [rasterio.open(path) for path in paths]
     try:
-        with rasterio.open(temporary, "w", **profile) as dst:
+        from contextlib import ExitStack
+        with ExitStack() as writer_stack:
+            with stage("package_open", mission="S1", phase="final_multi_date_mosaic"):
+                dst = rasterio.open(temporary, "w", **profile)
+
+            def close_writer() -> None:
+                with stage("package_finalize", mission="S1", phase="final_multi_date_mosaic"):
+                    dst.close()
+
+            writer_stack.callback(close_writer)
             dst.set_band_description(1, "VV")
             dst.set_band_description(2, "VH")
             for row_off in range(0, int(grid["height"]), size):
@@ -6707,22 +6721,24 @@ def _mosaic_s1_package_stacks(
                 for col_off in range(0, int(grid["width"]), size):
                     width = min(size, int(grid["width"]) - col_off)
                     window = rasterio.windows.Window(col_off, row_off, width, height)
-                    output = np.full((2, height, width), nodata, dtype=dtype)
-                    filled = np.zeros((height, width), dtype=bool)
-                    for src in sources:
-                        data = src.read(window=window)
-                        source_valid = (
-                            np.isfinite(data[0])
-                            & np.isfinite(data[1])
-                            & (data[0] != nodata)
-                            & (data[1] != nodata)
-                        )
-                        fill = source_valid & ~filled
-                        if np.any(fill):
-                            output[:, fill] = data[:, fill]
-                            filled[fill] = True
-                    valid_count += int(filled.sum())
-                    dst.write(output, window=window)
+                    with stage("mosaic_compute", mission="S1", phase="final_multi_date_mosaic"):
+                        output = np.full((2, height, width), nodata, dtype=dtype)
+                        filled = np.zeros((height, width), dtype=bool)
+                        for src in sources:
+                            data = src.read(window=window)
+                            source_valid = (
+                                np.isfinite(data[0])
+                                & np.isfinite(data[1])
+                                & (data[0] != nodata)
+                                & (data[1] != nodata)
+                            )
+                            fill = source_valid & ~filled
+                            if np.any(fill):
+                                output[:, fill] = data[:, fill]
+                                filled[fill] = True
+                        valid_count += int(filled.sum())
+                    with stage("package_write", mission="S1", phase="final_multi_date_mosaic"):
+                        dst.write(output, window=window)
             tag_values = {
                 "collection": "sentinel-1-grd",
                 "anchor_date": anchor_date,
@@ -6965,23 +6981,33 @@ def _get_s1_standalone_coverage_mosaic(
         final_tif = Path(final_package["output_tif"]).resolve()
         coverage = float(final_package["valid_coverage_percent"])
 
+    empty_date_cleanup = None
     if cleanup_sources:
-        for path in raw_source_dirs:
-            try:
-                if path.exists():
-                    shutil.rmtree(path)
-            except OSError:
-                pass
-        if len(package_paths) > 1:
-            for path in package_paths:
-                if path.resolve() == final_tif:
-                    continue
+        if not final_tif.is_file():
+            raise RuntimeError("Final Sentinel-1 package is missing; sources retained.")
+        with stage("source_cleanup", mission="S1"):
+            for path in raw_source_dirs:
                 try:
-                    parent = path.parent
-                    if parent.exists():
-                        shutil.rmtree(parent)
+                    if path.exists():
+                        shutil.rmtree(path)
                 except OSError:
                     pass
+            if len(package_paths) > 1:
+                for path in package_paths:
+                    if path.resolve() == final_tif:
+                        continue
+                    try:
+                        parent = path.parent
+                        if parent.exists():
+                            shutil.rmtree(parent)
+                    except OSError:
+                        pass
+            empty_date_cleanup = cleanup_empty_sentinel1_dates(
+                Path(output_dir).parent / "packages" / "sentinel-1",
+                dates=list(by_date),
+                protected_dates=[final_tif.parent.parent.name],
+                dry_run=False,
+            )
 
     selected_ids = [
         str(item_id)
@@ -7003,6 +7029,7 @@ def _get_s1_standalone_coverage_mosaic(
         "valid_coverage_percent": coverage,
         "minimum_packaged_coverage_percent": float(minimum_packaged_coverage),
         "component_download_results": component_results,
+        "sentinel1_empty_date_cleanup": empty_date_cleanup,
         "final_package": final_package,
         "package_counts": {
             "dates": 1,
@@ -7028,15 +7055,16 @@ def get_s1_coverage_mosaic_for_s2(
 ) -> dict[str, Any]:
     reference_stack = Path(s2_stack).expanduser().resolve()
     target_grid = _target_grid_from_raster(reference_stack)
-    selection = _select_s1_acquisition_set_near_date(
-        bbox,
-        s2_date,
-        target_grid=target_grid,
-        search_days=int(search_days),
-        coverage_target=float(coverage_target),
-        limit=int(limit),
-        verbose=verbose,
-    )
+    with stage("s1_selection"):
+        selection = _select_s1_acquisition_set_near_date(
+            bbox,
+            s2_date,
+            target_grid=target_grid,
+            search_days=int(search_days),
+            coverage_target=float(coverage_target),
+            limit=int(limit),
+            verbose=verbose,
+        )
 
     by_date: dict[str, list[str]] = {}
     for acquisition in selection["acquisitions"]:
@@ -7107,21 +7135,30 @@ def get_s1_coverage_mosaic_for_s2(
     final_tif = Path(final_package["output_tif"]).resolve()
 
     # Cleanup only after the final multi-acquisition package is verified.
-    for path in raw_source_dirs:
-        try:
-            if path.exists():
-                shutil.rmtree(path)
-        except OSError:
-            pass
-    for path in package_paths:
-        if path.resolve() == final_tif:
-            continue
-        try:
-            parent = path.parent
-            if parent.exists():
-                shutil.rmtree(parent)
-        except OSError:
-            pass
+    if not final_tif.is_file():
+        raise RuntimeError("Final Sentinel-1 package is missing; sources retained.")
+    with stage("source_cleanup", mission="S1"):
+        for path in raw_source_dirs:
+            try:
+                if path.exists():
+                    shutil.rmtree(path)
+            except OSError:
+                pass
+        for path in package_paths:
+            if path.resolve() == final_tif:
+                continue
+            try:
+                parent = path.parent
+                if parent.exists():
+                    shutil.rmtree(parent)
+            except OSError:
+                pass
+        empty_date_cleanup = cleanup_empty_sentinel1_dates(
+            Path(output_dir).parent / "packages" / "sentinel-1",
+            dates=list(by_date),
+            protected_dates=[final_tif.parent.parent.name],
+            dry_run=False,
+        )
 
     return {
         "status": "packaged",
@@ -7139,6 +7176,7 @@ def get_s1_coverage_mosaic_for_s2(
         "shared_target_grid_fingerprint": target_grid_fingerprint(target_grid),
         "valid_coverage_percent": final_package["valid_coverage_percent"],
         "component_download_results": component_results,
+        "sentinel1_empty_date_cleanup": empty_date_cleanup,
     }
 
 @profiled("get_all")
@@ -7231,15 +7269,16 @@ def get_all(
     print("1/3 Selecting and downloading Sentinel-2 anchor")
     print("=" * 72)
     try:
-        s2_selection = select_sentinel2_near_date(
-            normalized_bbox,
-            normalized_date,
-            search_days=int(s2_search_days),
-            max_cloud_cover=s2_max_cloud_cover,
-            cloud_probability_threshold=float(s2_cloud_probability_threshold),
-            cloud_detail_candidates=int(s2_cloud_detail_candidates),
-            coverage_target=float(coverage_target),
-        )
+        with stage("get_all_s2_selection"):
+            s2_selection = select_sentinel2_near_date(
+                normalized_bbox,
+                normalized_date,
+                search_days=int(s2_search_days),
+                max_cloud_cover=s2_max_cloud_cover,
+                cloud_probability_threshold=float(s2_cloud_probability_threshold),
+                cloud_detail_candidates=int(s2_cloud_detail_candidates),
+                coverage_target=float(coverage_target),
+            )
         selected_s2_date = str(s2_selection["selected_date"])
         selected_s2_dates = [
             str(value)
@@ -7337,10 +7376,11 @@ def get_all(
         # the selected date range, finds same-date/same-tile L1C B10 products,
         # and writes one blockwise AOI mosaic. This avoids creating several
         # full-size partial packages before mosaicking them again.
-        s2_result = get_s2(
-            normalized_bbox,
-            selected_s2_date,
-            mission="COMBINED",
+        with stage("get_all_s2_acquisition"):
+            s2_result = get_s2(
+                normalized_bbox,
+                selected_s2_date,
+                mission="COMBINED",
             assets=None,
             package=True,
             output_dir=output_dir,
@@ -7402,9 +7442,10 @@ def get_all(
     print("2/3 Selecting closest Sentinel-1 and aligning to Sentinel-2")
     print("=" * 72)
     try:
-        s1_result = get_s1_coverage_mosaic_for_s2(
-            normalized_bbox,
-            selected_s2_date,
+        with stage("get_all_s1_acquisition"):
+            s1_result = get_s1_coverage_mosaic_for_s2(
+                normalized_bbox,
+                selected_s2_date,
             s2_stack=s2_tif,
             search_days=int(s1_search_days),
             coverage_target=float(s1_coverage_target),
@@ -7424,9 +7465,10 @@ def get_all(
     print("3/3 Selecting closest Sentinel-3 OLCI and aligning to Sentinel-2")
     print("=" * 72)
     try:
-        s3_result = get_s3(
-            normalized_bbox,
-            selected_s2_date,
+        with stage("get_all_s3_acquisition"):
+            s3_result = get_s3(
+                normalized_bbox,
+                selected_s2_date,
             package=True,
             output_dir=output_dir,
             clip=True,
@@ -7457,11 +7499,12 @@ def get_all(
     if results["status"] == "success":
         s1_tif = Path(str(results["sentinel_1"]["result"]["sentinel1_package_tif"]))
         s3_tif = Path(str(results["sentinel_3"]["result"]["sentinel3_package_tif"]))
-        cross_sensor = _cross_sensor_alignment_and_coverage(
-            s2_tif,
-            s1_tif,
-            s3_tif,
-        )
+        with stage("cross_sensor_validation"):
+            cross_sensor = _cross_sensor_alignment_and_coverage(
+                s2_tif,
+                s1_tif,
+                s3_tif,
+            )
         results["cross_sensor"] = cross_sensor
     else:
         cross_sensor = None

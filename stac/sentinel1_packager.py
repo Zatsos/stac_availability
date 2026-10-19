@@ -1,8 +1,10 @@
 from __future__ import annotations
-from stac.pipeline_runtime import optimized_enabled, profiled
+from stac.pipeline_runtime import optimized_enabled, profiled, record_timing
 
+import time
 import re
 import shutil
+from datetime import date
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -269,6 +271,100 @@ def _output_product_folder_name(product_dirs: Sequence[Path]) -> str:
     return f"S1_IW_GRD_MOSAIC_{len(product_dirs):02d}"
 
 
+# Empty package-date cleanup (kept with the Sentinel-1 packaging helpers).
+def _is_date_name(value: str) -> bool:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_link(path: Path) -> bool:
+    # is_junction is available on Python 3.12+ (the project's Windows target).
+    return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
+
+
+def cleanup_empty_sentinel1_dates(
+    package_root: str | Path,
+    dates: Sequence[str] | None = None,
+    *,
+    protected_dates: Sequence[str] = (),
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Remove only empty YYYY-MM-DD directories directly under packages/sentinel-1.
+
+    Automatic callers pass only this acquisition's component dates and protect
+    the final package date. For an existing output tree, dates=None considers
+    all date directories immediately below the explicitly supplied root.
+
+    No recursion, unlink, or rmtree is used. A nonempty directory (including
+    one containing only metadata or hidden files) is never removed. Symlinks
+    and Windows junctions are left alone. Missing/locked paths are reported,
+    not converted into an acquisition failure. Use one output root per job.
+    """
+    root = Path(package_root).expanduser().absolute()
+    if root.name.lower() != "sentinel-1" or root.parent.name.lower() != "packages":
+        raise ValueError("package_root must be the exact .../packages/sentinel-1 directory.")
+
+    report: dict[str, Any] = {
+        "package_root": str(root), "dry_run": bool(dry_run),
+        "removed": [], "would_remove": [], "skipped": [], "errors": [],
+    }
+    if _is_link(root):
+        report["skipped"].append({"path": str(root), "reason": "linked package root"})
+        return report
+    if not root.exists():
+        report["skipped"].append({"path": str(root), "reason": "package root missing"})
+        return report
+    if not root.is_dir():
+        raise ValueError("package_root is not a directory.")
+    if isinstance(dates, (str, bytes)) or isinstance(protected_dates, (str, bytes)):
+        raise TypeError("dates and protected_dates must be sequences of date strings, not a string.")
+
+    protected = {str(value) for value in protected_dates}
+    if dates is None:
+        try:
+            names = sorted(path.name for path in root.iterdir() if _is_date_name(path.name))
+        except OSError as exc:
+            report["errors"].append({"path": str(root), "error": str(exc)})
+            return report
+    else:
+        names = sorted({str(value) for value in dates})
+        if any(not _is_date_name(value) for value in names):
+            raise ValueError("Every requested date must be a YYYY-MM-DD directory name.")
+
+    for name in names:
+        path = root / name
+        if name in protected:
+            report["skipped"].append({"path": str(path), "reason": "protected final package date"})
+            continue
+        try:
+            if _is_link(path):
+                reason = "symlink or junction"
+            elif not path.exists():
+                reason = "already absent"
+            elif not path.is_dir():
+                reason = "not a directory"
+            elif next(path.iterdir(), None) is not None:
+                reason = "nonempty"
+            else:
+                if dry_run:
+                    report["would_remove"].append(str(path))
+                else:
+                    # rmdir also refuses deletion if a new file appeared after
+                    # the emptiness check. Never replace this with rmtree.
+                    path.rmdir()
+                    report["removed"].append(str(path))
+                continue
+            report["skipped"].append({"path": str(path), "reason": reason})
+        except OSError as exc:
+            report["errors"].append({"path": str(path), "error": str(exc)})
+    return report
+
+
 def _cleanup_product_dirs(product_dirs: Sequence[Path], date_dir: Path) -> list[str]:
     deleted: list[str] = []
     for product_dir in product_dirs:
@@ -391,12 +487,16 @@ def package_sentinel1_grd_date(
             minimum_valid_coverage_percent=minimum_valid_coverage_percent,
         )
 
+    vv_started = time.perf_counter()
     vv, vv_sources_used = _mosaic_polarization(
         sources["VV"], target_grid=target_grid, dtype=dtype
     )
+    record_timing("mosaic_legacy", vv_started, time.perf_counter() - vv_started, mission="S1", band="VV")
+    vh_started = time.perf_counter()
     vh, vh_sources_used = _mosaic_polarization(
         sources["VH"], target_grid=target_grid, dtype=dtype
     )
+    record_timing("mosaic_legacy", vh_started, time.perf_counter() - vh_started, mission="S1", band="VH")
 
     if not np.any(vv != S1_NODATA):
         raise Sentinel1PackagingError("VV has no valid pixels on the target grid.")
@@ -496,8 +596,10 @@ def package_sentinel1_grd_date(
     temporary.unlink(missing_ok=True)
     try:
         with rasterio.open(temporary, "w", **profile) as dst:
+            write_started = time.perf_counter()
             dst.write(vv, 1)
             dst.write(vh, 2)
+            record_timing("package_write", write_started, time.perf_counter() - write_started, mission="S1")
             dst.set_band_description(1, "VV")
             dst.set_band_description(2, "VH")
             dst.update_tags(

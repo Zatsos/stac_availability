@@ -1,6 +1,7 @@
 from __future__ import annotations
-from stac.pipeline_runtime import optimized_enabled, profiled
+from stac.pipeline_runtime import optimized_enabled, profiled, record_timing
 
+import time
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -1635,6 +1636,7 @@ def _write_streamed_sentinel2_mosaic(
         with rasterio.open(temporary, "w+", **profile) as dst:
             science_band_ids: list[int] = []
             for band_index, row in enumerate(band_sources, start=1):
+                mosaic_started = time.perf_counter()
                 _stream_sentinel2_band_mosaic(
                     dst,
                     band_index,
@@ -1642,12 +1644,20 @@ def _write_streamed_sentinel2_mosaic(
                     str(row["source_band"]),
                     target_grid,
                 )
+                record_timing(
+                    "mosaic_legacy",
+                    mosaic_started,
+                    time.perf_counter() - mosaic_started,
+                    mission="S2",
+                    band=str(row["output_name"]),
+                )
                 output_name = str(row["output_name"])
                 dst.set_band_description(band_index, output_name)
                 if output_name not in MASK_OR_CLASS_BANDS:
                     science_band_ids.append(band_index)
 
             if add_valid_data_mask:
+                valid_started = time.perf_counter()
                 valid_band_index = len(output_band_names)
                 for _, window in dst.block_windows(valid_band_index):
                     common = np.zeros(
@@ -1664,6 +1674,13 @@ def _write_streamed_sentinel2_mosaic(
                         window=window,
                     )
                 dst.set_band_description(valid_band_index, "VALID_DATA_MASK")
+                record_timing(
+                    "package_write",
+                    valid_started,
+                    time.perf_counter() - valid_started,
+                    mission="S2",
+                    band="VALID_DATA_MASK",
+                )
 
             dst.update_tags(
                 collection=str(metadata.get("collection", "sentinel-2")),

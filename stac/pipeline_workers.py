@@ -45,27 +45,55 @@ def _clip_netcdf_atomic(path: Path, window: dict[str, int], bbox: list[float],
 
 
 def process_olci_task(task: dict[str, Any]) -> dict[str, Any]:
-    """Plan a product's geolocation window once, or clip a ready radiance file."""
+    """Plan OLCI geolocation once and clip NetCDFs with detailed timings."""
     from stac.netcdf_clipper import compute_bbox_window, read_lat_lon_arrays
-    started = time.perf_counter()
+
+    task_started = time.perf_counter()
     row = task["download"]
     path = Path(str(row.get("output_path") or ""))
     context = {key: row.get(key) for key in ("collection", "date", "item_id", "asset_name")}
     context.update(product_dir=str(path.parent), strategy="olci_dependency_pipeline")
     window = task.get("window")
     result: dict[str, Any]
+    timing_events: list[dict[str, Any]] = []
+
     try:
         if task["kind"] == "olci_geo":
+            geo_started = time.perf_counter()
             latitude, longitude = read_lat_lon_arrays(path)
             window = compute_bbox_window(latitude, longitude, task["bbox"], pad_pixels=0)
             del latitude, longitude
+            timing_events.append({
+                "stage": "s3_geolocation",
+                "start": geo_started,
+                "duration": time.perf_counter() - geo_started,
+            })
+
         if window is None:
-            result = {"status": "skipped_no_bbox_overlap", "input_path": str(path),
-                      "source_deleted": False, **context}
+            result = {
+                "status": "skipped_no_bbox_overlap",
+                "input_path": str(path),
+                "source_deleted": False,
+                **context,
+            }
         else:
-            result = _clip_netcdf_atomic(path, window, task["bbox"], task["overwrite"], True)
+            clip_started = time.perf_counter()
+            result = _clip_netcdf_atomic(
+                path, window, task["bbox"], task["overwrite"], True
+            )
+            timing_events.append({
+                "stage": "netcdf_clip",
+                "start": clip_started,
+                "duration": time.perf_counter() - clip_started,
+            })
             result.update(context, bbox_window=window)
     except Exception as exc:
         result = {"status": "failed", "input_path": str(path), "error": str(exc), **context}
-    return {"netcdf_clip": result, "window": window,
-            "timing_start": started, "timing_seconds": time.perf_counter() - started}
+
+    return {
+        "netcdf_clip": result,
+        "window": window,
+        "timing_events": timing_events,
+        "timing_start": task_started,
+        "timing_seconds": time.perf_counter() - task_started,
+    }

@@ -263,6 +263,7 @@ def stream_parallel_mosaic(destination: Any, *, kind: str, specs: list[dict[str,
         if reader is not None:
             reader.close()
         bar.close()
+    record_timing("mosaic_total", started, time.perf_counter() - started, kind=kind, workers=workers)
     return {"common_valid_coverage_percent": 100.0 * common_valid / (width * height),
             "common_valid_pixels": common_valid, "valid_pixels_by_band": valid_counts,
             "sources_used_by_band": [bits.bit_count() for bits in used],
