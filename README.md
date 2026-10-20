@@ -12,16 +12,33 @@ The project is built around the **Copernicus Data Space Ecosystem (CDSE)**:
 
 ---
 
-## Using this repo as a dependency
+## Running the HTTP API (Docker)
 
-The `stac` package is installable straight from GitHub, so other repos never need a local clone (requires read access to this private repo):
+Other components (UI, LLMOps, MLOps) talk to this repo over HTTP. They do not import it as a package.
+The stack has three services. `api` is FastAPI on port 8000. `worker` is an RQ worker that runs downloads and processing. `redis` holds the job queue.
 
 ```bash
-pip install "stac-availability @ git+ssh://git@github.com/Zatsos/stac_availability.git@<tag-or-commit>"
-# optional extras: [notebook] for inline previews, [api], [test]
+cp .env.example .env          # fill in CDSE_S3_ACCESS_KEY / CDSE_S3_SECRET_KEY
+docker compose up -d --build  # API docs: http://localhost:8000/docs
+docker compose up -d --scale worker=2   # optional: more parallel jobs
 ```
 
-Then `from stac.notebook_api import get_all` etc. Pin a tag or commit SHA, not a branch.
+- Synchronous endpoints: `GET /health`, `GET /collections`, `POST /search`, `GET /inventory`, `POST /events/discover`, `POST /indices/event/list-dates`.
+- Asynchronous endpoints return `202 {"job_id", "task", "status"}` and run in the worker: `/download/{s1,s2,s3,all}`, `/indices/*`, `/events/{select-date,plan,build,batch,audit}`, `/supercube/build`.
+- Poll `GET /jobs/{job_id}`. The status is `pending`, `running`, `done` with `result`, `failed` with `error`, or `canceled`.
+- Every file path in a request is confined to the `/data` volume. Relative paths such as `output/downloads` resolve under it.
+- Errors use one envelope: `{"error": {"code", "message", "details"}}`.
+
+```bash
+curl -X POST localhost:8000/download/s2 -H 'content-type: application/json'   -d '{"bbox": [23.60, 37.90, 23.80, 38.05], "date": "2026-06-15"}'
+curl localhost:8000/jobs/<job_id>
+```
+
+Run the tests inside Docker:
+
+```bash
+docker build --target test -t stac-availability:test . && docker run --rm stac-availability:test
+```
 
 ---
 
