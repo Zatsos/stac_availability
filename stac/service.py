@@ -1,5 +1,8 @@
 from __future__ import annotations
 from stac.pipeline_runtime import optimized_enabled, profiled, stage, record_timing
+import math
+import warnings
+from numbers import Real
 import queue
 import re
 import shutil
@@ -267,6 +270,110 @@ def summarize_clip_results(
 
     return summary
 
+# Catalogue cloud percentages apply to complete scenes/tiles, not to the bbox.
+# Alias order matches the existing Sentinel-2 selector's metadata reader.
+_AVAILABILITY_CLOUD_KEYS = (
+    "eo:cloud_cover", "cloudCover", "cloud_cover", "s2:cloud_cover",
+)
+
+
+def normalize_availability_cloud_cover(value: float | None) -> float | None:
+    """Validate an optional inclusive percentage threshold (0..100).
+
+    None disables filtering. Numeric strings are accepted for form/CLI inputs;
+    booleans, non-finite numbers and out-of-range values are rejected.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (Real, str)):
+        raise ValueError("max_cloud_cover must be a number from 0 to 100, or None.")
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            "max_cloud_cover must be a number from 0 to 100, or None."
+        ) from exc
+    if not math.isfinite(threshold) or not 0.0 <= threshold <= 100.0:
+        raise ValueError("max_cloud_cover must be a finite percentage from 0 to 100.")
+    return threshold
+
+
+def _availability_item_cloud_cover(item: dict[str, Any]) -> float | None:
+    """Read the first valid scene-level cloud percentage; never assume zero."""
+    properties = item.get("properties")
+    if not isinstance(properties, dict):
+        return None
+    for name in _AVAILABILITY_CLOUD_KEYS:
+        value = properties.get(name)
+        if value is None:
+            continue
+        try:
+            percentage = normalize_availability_cloud_cover(value)
+        except ValueError:
+            continue
+        if percentage is not None:
+            return percentage
+    return None
+
+
+def _filter_availability_cloud_cover(
+    items: list[dict[str, Any]],
+    threshold: float,
+    collections: list[str],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Filter optical Items before dates/assets are aggregated.
+
+    This deliberately uses already retrieved STAC metadata, not S3/cloud-mask
+    downloads. The existing STAC client's pagination and request API are kept.
+    Radar/non-optical collections are retained without a cloud test.
+    """
+    retained: list[dict[str, Any]] = []
+    stats: dict[str, Any] = {
+        "max_cloud_cover": threshold,
+        "scope": "catalogue_scene_or_tile",
+        "comparison": "<=",
+        "metadata_keys": list(_AVAILABILITY_CLOUD_KEYS),
+        "missing_cloud_cover_policy": "exclude",
+        "items_before_filter": len(items),
+        "optical_items": 0,
+        "matched_optical_items": 0,
+        "excluded_above_threshold": 0,
+        "excluded_missing_or_invalid": 0,
+        "unfiltered_non_optical_items": 0,
+    }
+    default_collection = collections[0] if len(collections) == 1 else ""
+    for item in items:
+        collection = str(item.get("collection") or default_collection).lower()
+        is_optical = collection.startswith(
+            ("sentinel-2-", "sentinel-3-olci-", "sentinel-3-sl-")
+        )
+        if not is_optical:
+            retained.append(item)
+            stats["unfiltered_non_optical_items"] += 1
+            continue
+        stats["optical_items"] += 1
+        cloud_cover = _availability_item_cloud_cover(item)
+        if cloud_cover is None:
+            stats["excluded_missing_or_invalid"] += 1
+        elif cloud_cover <= threshold:
+            retained.append(item)
+            stats["matched_optical_items"] += 1
+        else:
+            stats["excluded_above_threshold"] += 1
+    stats["items_after_filter"] = len(retained)
+    missing = stats["excluded_missing_or_invalid"]
+    if missing:
+        warnings.warn(
+            f"Cloud-cover filter excluded {missing} optical STAC item(s) "
+            "with missing or invalid scene cloud-cover metadata. Unknown "
+            "cloud cover is not treated as 0%. Use max_cloud_cover=None "
+            "to list those items without a cloud constraint.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return retained, stats
+
+
 def get_available_dates(
     bbox: list[float],
     start_date: str,
@@ -274,10 +381,18 @@ def get_available_dates(
     collections: list[str],
     requested_assets: list[str] | None = None,
     limit: int = 100,
+    *,
+    max_cloud_cover: float | None = None,
 ) -> dict[str, Any]:
     """
-    Main service function for checking STAC availability.
+    Check STAC availability, optionally filtering optical scene cloud cover.
+
+    max_cloud_cover is an inclusive 0..100 percentage from Item properties,
+    not a cloud calculation inside bbox. None preserves unfiltered behaviour.
+    Missing/invalid optical values are excluded with a warning when enabled;
+    Sentinel-1 is retained without a cloud test. Filtering precedes grouping.
     """
+    threshold = normalize_availability_cloud_cover(max_cloud_cover)
     collections = normalize_collection_names(collections)
 
     validate_availability_request(
@@ -296,15 +411,22 @@ def get_available_dates(
         limit=limit,
     )
 
+    cloud_filter = None
+    available_items = raw_items
+    if threshold is not None:
+        available_items, cloud_filter = _filter_availability_cloud_cover(
+            raw_items, threshold, collections
+        )
+
     normalized_records = normalize_stac_items(
-        items=raw_items,
+        items=available_items,
         requested_assets=requested_assets,
     )
 
     grouped = group_availability(normalized_records)
     summary = build_summary(grouped)
 
-    return {
+    result = {
         "request": {
             "bbox": bbox,
             "start_date": start_date,
@@ -320,6 +442,11 @@ def get_available_dates(
         "summary": summary,
         "grouped": grouped,
     }
+    if threshold is not None:
+        result["request"]["max_cloud_cover"] = threshold
+        result["counts"]["cloud_matched_items"] = len(available_items)
+        result["cloud_filter"] = cloud_filter
+    return result
 
 
 def get_available_assets_by_date(
@@ -331,9 +458,15 @@ def get_available_assets_by_date(
     include_processing_assets: bool = True,
     use_datetime: bool = False,
     limit: int = 100,
+    *,
+    max_cloud_cover: float | None = None,
 ) -> dict[str, list[str]]:
     """
-    Return a simplified dictionary of available assets by date.
+    Return available assets by date after optional scene cloud filtering.
+
+    max_cloud_cover follows get_available_dates(): None disables the filter,
+    and 0..100 is the inclusive maximum catalogue cloud percentage.
+    A listed date is not a guarantee of complete bbox coverage.
 
     Example:
         {
@@ -348,6 +481,7 @@ def get_available_assets_by_date(
         collections=[collection],
         requested_assets=requested_assets,
         limit=limit,
+        max_cloud_cover=max_cloud_cover,
     )
 
     output: dict[str, set[str]] = {}

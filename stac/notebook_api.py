@@ -16,6 +16,7 @@ from typing import Any, Callable, Sequence
 from stac.service import (
     download_available_assets_from_s3,
     get_available_assets_by_date,
+    normalize_availability_cloud_cover,
 )
 from stac.client import search_stac_items
 from stac.local_inventory import print_local_stac_report
@@ -423,9 +424,22 @@ def search_available_dates(
     assets: AssetInput = None,
     use_datetime: bool = False,
     limit: int = 100,
+    max_cloud_cover: float | None = None,
 ) -> dict[str, list[str]]:
     """
     Search STAC availability without downloading files.
+
+    max_cloud_cover:
+        Inclusive maximum scene/tile cloud percentage (0..100), or None
+        to disable filtering and preserve the previous behaviour. The
+        filter uses catalogue metadata, primarily properties["eo:cloud_cover"].
+        It does not compute cloud cover inside bbox or load cloud masks.
+        Missing/invalid optical values are excluded with a warning when a
+        threshold is set. The option does not filter Sentinel-1 radar data.
+
+    Dates group only retained Items and their available assets. A listed
+    date does not guarantee full bbox coverage, paired tiles, or cloud-free
+    pixels throughout the AOI. The returned dictionary format is unchanged.
 
     Examples:
         search_available_dates(
@@ -443,6 +457,7 @@ def search_available_dates(
             mission="S2",
             product="L2A",
             assets=["B02", "B03", "B04"],
+            max_cloud_cover=20.0,
         )
 
         search_available_dates(
@@ -454,9 +469,12 @@ def search_available_dates(
         )
 
     Sentinel-2 COMBINED is handled specially. It returns only dates for
-    which both an L2A product and the corresponding L1C B10 availability
-    are present.
+    which both L2A and L1C B10 availability are present. With a threshold,
+    both searches are cloud-filtered before the existing date intersection.
+    Exact product pairing and coverage remain the acquisition workflow
+    responsibility; this is still a catalogue-only availability query.
     """
+    threshold = normalize_availability_cloud_cover(max_cloud_cover)
     normalized_bbox = _normalize_bbox(bbox)
     normalized_start, normalized_end = _normalize_date_range(
         start_date,
@@ -485,6 +503,7 @@ def search_available_dates(
             include_processing_assets=True,
             use_datetime=use_datetime,
             limit=int(limit),
+            max_cloud_cover=threshold,
         )
         l1c_b10_result = get_available_assets_by_date(
             bbox=normalized_bbox,
@@ -495,6 +514,7 @@ def search_available_dates(
             include_processing_assets=True,
             use_datetime=use_datetime,
             limit=int(limit),
+            max_cloud_cover=threshold,
         )
 
         common_dates = sorted(
@@ -517,8 +537,17 @@ def search_available_dates(
             include_processing_assets=True,
             use_datetime=use_datetime,
             limit=int(limit),
+            max_cloud_cover=threshold,
         )
 
+    if threshold is not None:
+        if collection.startswith("sentinel-1"):
+            print("Cloud-cover filter: not applied to Sentinel-1 radar data.")
+        else:
+            print(
+                f"Cloud-cover filter: <= {threshold:g}% per catalogue scene/tile "
+                "(not bbox-specific)."
+            )
     _print_availability_result(label, result)
     return result
 
